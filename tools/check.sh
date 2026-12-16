@@ -82,6 +82,7 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-short "$task_dir/short.bin"
   "$task_dir/boot_witness" --write-remap-fault "$task_dir/remap-fault.bin"
   "$task_dir/boot_witness" --write-loop "$task_dir/loop.bin"
+  "$task_dir/boot_witness" --write-full-rom "$task_dir/full-rom.bin"
 
   positive_output=$("$task_dir/trace-firmware" "$task_dir/authored.bin")
   repeat_output=$("$task_dir/trace-firmware" "$task_dir/authored.bin")
@@ -100,6 +101,23 @@ trace_smoke() {
   case "$positive_output" in
     *"$task_dir"*) echo "trace disclosed a host path" >&2; exit 1 ;;
   esac
+
+  "$task_dir/trace-firmware" "$task_dir/full-rom.bin" > "$task_dir/full-rom.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=3 address=030ffff4' \
+    'low-remap tick=4 instruction=030ffff8 address=00000000' \
+    'post-remap-fetch tick=5 address=030ffffc' \
+    'first-stop reason=fetch-unmapped stage=fetch tick=6 address=03100000' \
+    'guest-work attempted=7' > "$task_dir/full-rom.expected"
+  cmp "$task_dir/full-rom.expected" "$task_dir/full-rom.out"
+  printf '\000' >> "$task_dir/full-rom.bin"
+  if oversized_output=$("$task_dir/trace-firmware" "$task_dir/full-rom.bin"); then
+    echo "oversized trace input unexpectedly admitted" >&2
+    exit 1
+  fi
+  [ "$oversized_output" = 'admission invalid' ]
 
   remap_fault_output=$("$task_dir/trace-firmware" "$task_dir/remap-fault.bin")
   printf '%s\n' "$remap_fault_output" > "$task_dir/remap-fault.out"

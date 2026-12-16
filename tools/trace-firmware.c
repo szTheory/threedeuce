@@ -39,7 +39,7 @@ static void trace_event(void *context, const machine_event *event) {
   if (event->kind == MACHINE_EVENT_FETCH &&
       event->bus_status == MACHINE_BUS_OK &&
       event->address >= MACHINE_ROM_BASE &&
-      event->address - MACHINE_ROM_BASE < UINT32_C(524288) &&
+      event->address - MACHINE_ROM_BASE < MACHINE_FZ1_ROM_SIZE &&
       !state->permanent_fetch_seen) {
     state->permanent_fetch_seen = 1;
     (void)printf("permanent-rom-fetch tick=%" PRIu64 " address=%08" PRIx32
@@ -93,9 +93,9 @@ static int read_image(const char *path, uint8_t *bytes, size_t capacity,
 }
 
 int main(int argc, char **argv) {
-  uint8_t bytes[MACHINE_ROM_SIZE + (size_t)1];
+  const size_t capacity = (size_t)MACHINE_FZ1_ROM_SIZE + (size_t)1;
+  uint8_t *bytes = NULL;
   size_t length = (size_t)0;
-  const uint8_t *input = NULL;
   machine *instance = NULL;
   machine_status status;
   machine_stop stop;
@@ -114,13 +114,20 @@ int main(int argc, char **argv) {
     return EXIT_FAILURE;
   }
   if (argc == 2) {
-    if (!read_image(argv[1], bytes, sizeof(bytes), &length)) {
+    bytes = (uint8_t *)malloc(capacity);
+    if (bytes == NULL) {
+      (void)puts("host-buffer-allocation-failed");
       machine_destroy(instance);
       return EXIT_FAILURE;
     }
-    input = bytes;
+    if (!read_image(argv[1], bytes, capacity, &length)) {
+      (void)free(bytes);
+      machine_destroy(instance);
+      return EXIT_FAILURE;
+    }
   }
-  status = machine_load_firmware(instance, input, length);
+  status = machine_load_firmware(instance, bytes, length);
+  (void)free(bytes);
   if (status != MACHINE_STATUS_OK) {
     (void)printf("admission %s\n", machine_status_name(status));
     machine_destroy(instance);

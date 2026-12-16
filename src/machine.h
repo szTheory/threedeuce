@@ -4,7 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MACHINE_ROM_SIZE ((size_t)524288)
+#define MACHINE_ROM_SIZE ((size_t)524288) /* Authored fixture extent. */
+#define MACHINE_FZ1_ROM_SIZE UINT32_C(1048576)
 #define MACHINE_DRAM_SIZE ((size_t)2097152)
 #define MACHINE_VRAM_SIZE ((size_t)1048576)
 #define MACHINE_ROM_BASE UINT32_C(0x03000000)
@@ -124,9 +125,10 @@ typedef struct machine_stop {
 machine_status machine_create(machine **out_machine);
 void machine_destroy(machine *instance);
 
-/* Admission accepts exactly one backed 512 KiB firmware span. A successful
-   load copies it and starts a cold-reset session. Failed loads preserve the
-   active session. NULL plus zero length means absent firmware. */
+/* Admission accepts exactly 512 KiB for the authored profile or 1 MiB
+   for the full FZ-1 ROM map. A successful load owns a copy and starts a
+   cold-reset session. Failed loads preserve the active session.
+   NULL plus zero length means absent firmware. */
 machine_status machine_load_firmware(machine *instance, const uint8_t *bytes,
                                      size_t length);
 machine_status machine_reset(machine *instance);

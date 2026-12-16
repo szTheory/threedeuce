@@ -621,6 +621,74 @@ static int export_fixture(const char *path, size_t length) {
   return okay;
 }
 
+static uint8_t *create_full_rom_fixture(void) {
+  uint8_t *image = (uint8_t *)calloc((size_t)MACHINE_FZ1_ROM_SIZE, (size_t)1);
+  if (image == NULL) {
+    return NULL;
+  }
+  /* Enter the upper reset alias, then execute the last three ROM words. */
+  put_be32(image, (size_t)0, UINT32_C(0xe59ff000));
+  put_be32(image, (size_t)8, UINT32_C(0x00080000));
+  put_be32(image, (size_t)0x80000, UINT32_C(0xe5df2008));
+  put_be32(image, (size_t)0x80004, UINT32_C(0xe59ff000));
+  put_be32(image, (size_t)0x8000c, UINT32_C(0x030ffff4));
+  put_be32(image, (size_t)0x80010, UINT32_C(0x5a000000));
+  put_be32(image, (size_t)0xffff4, UINT32_C(0xe3a00000));
+  put_be32(image, (size_t)0xffff8, UINT32_C(0xe5800000));
+  put_be32(image, (size_t)0xffffc, UINT32_C(0xe3a0105a));
+  return image;
+}
+
+static void test_full_rom_mapping(void) {
+  machine *instance = NULL;
+  uint8_t *image = create_full_rom_fixture();
+  uint32_t value;
+  machine_stop stop;
+  size_t extent = (size_t)MACHINE_FZ1_ROM_SIZE;
+
+  REQUIRE(image != NULL, "full ROM fixture allocation");
+  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK, "full ROM machine");
+  if (instance == NULL || image == NULL) {
+    free(image);
+    machine_destroy(instance);
+    return;
+  }
+  REQUIRE(machine_load_firmware(instance, image, extent) == MACHINE_STATUS_OK,
+          "full ROM is admitted");
+  REQUIRE(machine_load_firmware(instance, image, extent - 1U) ==
+              MACHINE_STATUS_INVALID &&
+              machine_load_firmware(instance, image, extent + 1U) ==
+                  MACHINE_STATUS_INVALID,
+          "short and oversized full ROMs are refused before span access");
+  (void)memset(image, 0, extent);
+  REQUIRE(machine_inspect_word(instance, UINT32_C(0x000ffffc), &value) ==
+              MACHINE_STATUS_OK && value == UINT32_C(0xe3a0105a),
+          "upper reset alias reads owned bytes through its final word");
+  REQUIRE(machine_inspect_word(instance, UINT32_C(0x00100000), &value) ==
+              MACHINE_STATUS_DATA_UNMAPPED,
+          "the reset alias ends at one MiB");
+  REQUIRE(machine_advance(instance, UINT64_C(7), NULL, NULL, &stop) ==
+              MACHINE_STATUS_FETCH_UNMAPPED &&
+              stop.cpu_address == UINT32_C(0x03100000) && stop.tick == 6U,
+          "execution stops immediately outside the permanent ROM window");
+  REQUIRE(machine_read_register(instance, 1U, &value) == MACHINE_STATUS_OK &&
+              value == UINT32_C(0x5a),
+          "last permanent ROM word executes after remap");
+  REQUIRE(machine_read_register(instance, 2U, &value) == MACHINE_STATUS_OK &&
+              value == UINT32_C(0x5a),
+          "upper reset alias supports byte reads");
+  REQUIRE(machine_inspect_word(instance, UINT32_C(0x000ffffc), &value) ==
+              MACHINE_STATUS_OK && value == 0U,
+          "the upper low-ROM alias switches to DRAM");
+  REQUIRE(machine_load_firmware(instance, boot_image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK &&
+              machine_inspect_word(instance, UINT32_C(0x03080000), &value) ==
+                  MACHINE_STATUS_DATA_UNMAPPED,
+          "reloading the authored image restores the shorter backing");
+  free(image);
+  machine_destroy(instance);
+}
+
 static int export_remap_fault(const char *path) {
   uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, (size_t)1);
   int okay;
@@ -663,14 +731,23 @@ int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--write-loop") == 0) {
     return export_loop_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-full-rom") == 0) {
+    uint8_t *image = create_full_rom_fixture();
+    int okay = image != NULL &&
+               write_bytes(argv[2], image, (size_t)MACHINE_FZ1_ROM_SIZE);
+    free(image);
+    return okay ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (argc != 1) {
     (void)fprintf(stderr,
-                  "usage: boot_witness [--write-fixture PATH|--write-short PATH|--write-remap-fault PATH|--write-loop PATH]\n");
+                  "usage: boot_witness [--write-fixture PATH|--write-short PATH|"
+                  "--write-remap-fault PATH|--write-loop PATH|--write-full-rom PATH]\n");
     return EXIT_FAILURE;
   }
 
   test_positive_and_reset();
   test_admission_and_owned_firmware();
+  test_full_rom_mapping();
   test_first_stops_and_budgets();
   test_mapping_sensitive_negative();
   test_upper_low_window_write();

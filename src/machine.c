@@ -5,11 +5,7 @@
 
 #define MACHINE_VRAM_BASE_U32 UINT32_C(0x00200000)
 #define MACHINE_VRAM_SIZE_U32 UINT32_C(0x00100000)
-#define MACHINE_LOW_ROM_SIZE UINT32_C(524288)
-#define MACHINE_LOW_ROM_DECODE_SIZE UINT32_C(1048576)
 #define MACHINE_LOW_DRAM_SIZE UINT32_C(2097152)
-#define MACHINE_PERMANENT_ROM_SIZE UINT32_C(1048576)
-#define MACHINE_BACKED_ROM_SIZE UINT32_C(524288)
 #define MACHINE_MADAM_XBUS_ADDR UINT32_C(0x03300540)
 #define MACHINE_MADAM_XBUS_LENGTH UINT32_C(0x03300544)
 #define MACHINE_MADAM_PBUS_DEST UINT32_C(0x03300570)
@@ -45,6 +41,7 @@ struct machine {
   uint32_t pc;
   uint64_t ticks;
   uint8_t *firmware;
+  uint32_t firmware_extent;
   uint8_t *dram;
   uint8_t *vram;
   uint32_t *frame;
@@ -239,7 +236,7 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   if (instance->mapping == MACHINE_MAPPING_LOW_ROM &&
-      contained_word(address, UINT32_C(0), MACHINE_LOW_ROM_SIZE)) {
+      contained_word(address, UINT32_C(0), instance->firmware_extent)) {
     offset = address;
     *out_value = assemble_be32(&instance->firmware[(size_t)offset]);
     return MACHINE_STATUS_OK;
@@ -250,15 +247,10 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
     *out_value = assemble_be32(&instance->dram[(size_t)offset]);
     return MACHINE_STATUS_OK;
   }
-  if (contained_word(address, MACHINE_ROM_BASE, MACHINE_BACKED_ROM_SIZE)) {
+  if (contained_word(address, MACHINE_ROM_BASE, instance->firmware_extent)) {
     offset = address - MACHINE_ROM_BASE;
     *out_value = assemble_be32(&instance->firmware[(size_t)offset]);
     return MACHINE_STATUS_OK;
-  }
-  /* The decode window is one MiB but the board image backs only its first
-     512 KiB. Keep the unbacked half out of the address map. */
-  if (contained_word(address, MACHINE_ROM_BASE, MACHINE_PERMANENT_ROM_SIZE)) {
-    return MACHINE_STATUS_DATA_UNMAPPED;
   }
   if (address >= MACHINE_DSP_N_BASE &&
       address - MACHINE_DSP_N_BASE < UINT32_C(1024)) {
@@ -404,7 +396,7 @@ static machine_status write_word_at(machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   if (instance->mapping == MACHINE_MAPPING_LOW_ROM &&
-      contained_word(address, UINT32_C(0), MACHINE_LOW_ROM_DECODE_SIZE)) {
+      contained_word(address, UINT32_C(0), MACHINE_FZ1_ROM_SIZE)) {
     machine_mapping previous = instance->mapping;
     instance->mapping = MACHINE_MAPPING_LOW_DRAM;
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
@@ -424,17 +416,11 @@ static machine_status write_word_at(machine *instance, uint32_t address,
                instance->mapping, instance->mapping);
     return MACHINE_STATUS_OK;
   }
-  if (contained_word(address, MACHINE_ROM_BASE, MACHINE_BACKED_ROM_SIZE)) {
+  if (contained_word(address, MACHINE_ROM_BASE, instance->firmware_extent)) {
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_READ_ONLY,
                instance->mapping, instance->mapping);
     return MACHINE_STATUS_READ_ONLY;
-  }
-  if (contained_word(address, MACHINE_ROM_BASE, MACHINE_PERMANENT_ROM_SIZE)) {
-    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
-               instruction_address, address, value, MACHINE_BUS_UNMAPPED,
-               instance->mapping, instance->mapping);
-    return MACHINE_STATUS_DATA_UNMAPPED;
   }
   emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
              instruction_address, address, value, MACHINE_BUS_UNMAPPED,
@@ -493,7 +479,7 @@ static machine_status read_byte_at(const machine *instance, uint32_t address,
   if (out_value == NULL) {
     return MACHINE_STATUS_INVALID;
   }
-  if (address < MACHINE_LOW_ROM_SIZE &&
+  if (address < instance->firmware_extent &&
       instance->mapping == MACHINE_MAPPING_LOW_ROM) {
     *out_value = instance->firmware[(size_t)address];
     return MACHINE_STATUS_OK;
@@ -504,7 +490,7 @@ static machine_status read_byte_at(const machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   if (address >= MACHINE_ROM_BASE &&
-      address - MACHINE_ROM_BASE < MACHINE_BACKED_ROM_SIZE) {
+      address - MACHINE_ROM_BASE < instance->firmware_extent) {
     *out_value = instance->firmware[(size_t)(address - MACHINE_ROM_BASE)];
     return MACHINE_STATUS_OK;
   }
@@ -557,7 +543,7 @@ static machine_status write_byte_at(machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   if (instance->mapping == MACHINE_MAPPING_LOW_ROM &&
-      address < MACHINE_LOW_ROM_DECODE_SIZE) {
+      address < MACHINE_FZ1_ROM_SIZE) {
     instance->mapping = MACHINE_MAPPING_LOW_DRAM;
     return MACHINE_STATUS_OK;
   }
@@ -1083,16 +1069,18 @@ machine_status machine_load_firmware(machine *instance, const uint8_t *bytes,
   if (bytes == NULL && length == (size_t)0) {
     return MACHINE_STATUS_ABSENT;
   }
-  if (bytes == NULL || length != MACHINE_ROM_SIZE) {
+  if (bytes == NULL ||
+      (length != MACHINE_ROM_SIZE && length != (size_t)MACHINE_FZ1_ROM_SIZE)) {
     return MACHINE_STATUS_INVALID;
   }
-  copy = (uint8_t *)malloc(MACHINE_ROM_SIZE);
+  copy = (uint8_t *)malloc(length);
   if (copy == NULL) {
     return MACHINE_STATUS_NO_MEMORY;
   }
-  (void)memcpy(copy, bytes, MACHINE_ROM_SIZE);
+  (void)memcpy(copy, bytes, length);
   (void)free(instance->firmware);
   instance->firmware = copy;
+  instance->firmware_extent = (uint32_t)length;
   instance->loaded = 1;
   return machine_reset(instance);
 }

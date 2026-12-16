@@ -42,16 +42,17 @@ the [Panasonic FZ-1 technical guide](https://3dodev.com/_media/documentation/man
 the [ARM60 data sheet](https://3dodev.com/_media/documentation/hardware/arm60_datasheet_-_zarlink_semiconductor.pdf),
 and the [Opera memory map](https://www.3dodev.com/documentation/hardware/opera/memory_mappings).
 
-One owned 512 KiB image backs both the low overlay and permanent ROM at
-`0x03000000`. The documented ROM decode window is 1 MiB, but only backed
-offsets below 512 KiB are accepted. While the overlay is selected, reads are
-backed only in its first 512 KiB, while aligned writes anywhere in the 1 MiB
-low decode window select the 2 MiB low DRAM range. The store that triggers the
+The [Panasonic FZ-1 service manual](https://www.3dodev.com/_media/documentation/manuals/panasonic_fz-1_-_service_manual.pdf#page=4)
+specifies 1 MiB of ROM. The technical guide section 3-1-4 describes the
+1 MiB window, the reset alias at zero, and the write-triggered remap.
+The permanent range is `0x03000000–0x030fffff`. Both ROM views read the same
+owned image. A 1 MiB image backs the entire window. The existing 512 KiB
+authored profile backs its first half. Writes in the 1 MiB low decode
+window select the 2 MiB low DRAM range. The store that triggers the
 map change is discarded as a modeling choice because the guide does not specify
 whether that write reaches the newly selected RAM. A later independent store,
-read, and instruction fetch establish the RAM result. The rest of the ROM
-decode window, the 1 MiB VRAM region, and other addresses are outside this
-profile.
+read, and instruction fetch establish the RAM result. The upper ROM half is unbacked with the 512 KiB fixture. The boot witness
+uses neither the 1 MiB VRAM region nor other device addresses.
 
 The implemented ARM60 subset is:
 
@@ -78,7 +79,7 @@ they must not re-enter the same machine.
 ## Conditional supplied-firmware comparison
 
 The comparison selector is the Opera BIOS inventory entry Panasonic FZ-1 US,
-`panafz1.bin`, 512 KiB, MD5
+`panafz1.bin`, 1 MiB, MD5
 `f47264dd47fe30f73ab3c010015c155b`. That published identifier is only a
 candidate selector. It establishes neither rights to any image nor a match to
 an individual board. The supplied-firmware trace is **unexecuted**. Phase 1
@@ -91,7 +92,7 @@ use this bounded procedure:
 1. Record the source revision, host and compiler versions, and the scope of
    authorization. Establish the image's lawful provenance separately from
    matching its candidate identifier.
-2. Confirm the extent is exactly 524288 bytes and compute its MD5 and SHA-256
+2. Confirm the extent is exactly 1048576 bytes and compute its MD5 and SHA-256
    locally. Compare the extent and MD5 with the candidate selector above.
    Keep the image and its path in ignored local or external storage. From the
    repository root, set `IMAGE` and `DIGEST_OUTPUT` to private local paths
@@ -125,7 +126,8 @@ use this bounded procedure:
      || trace_status=$?
    ```
 
-   The runner admits at most 524289 bytes, starts from cold reset, and allows
+   The runner reads at most 1048577 bytes to detect oversized files,
+   starts from cold reset, and allows
    4096 attempted guest instructions. The 15-second Perl alarm bounds an
    unexpected host-side hang separately from the guest work budget. `/usr/bin/time`
    reports host elapsed time independently. On the documented macOS host, the
@@ -149,11 +151,11 @@ use this bounded procedure:
    milestone, budget-stopped, or reached. Do not retry automatically; resolve
    the first result before any separately authorized follow-up run.
 
-The source trace smoke covers only the authored fixture, an authored short
-span, an absent input, and a missing host path. It also replays the positive
-image byte-for-byte at the trace level, checks an authored remap followed by
-an unbacked fetch, and checks an authored loop that exhausts the guest-work
-budget. The remap line reports the transition itself. A separate
+The source trace smoke repeats the authored positive trace, checks a remap
+followed by an unbacked fetch, and checks a loop at the guest-work limit. It
+exercises a generated 1 MiB image through the upper reset alias and last
+permanent ROM word. Short, oversized, absent and unreadable inputs exercise
+the refusal and host failure paths. The remap line reports the transition itself. A separate
 `post-remap-fetch` line is emitted only for the first later fetch whose bus
 status is successful while the low DRAM map is selected; permanent-ROM fetches
 remain possible under that map.
@@ -190,6 +192,6 @@ Phase 2 should evaluate `lf_set_input` sampling, `lf_run_request` video and
 audio capacities, and `lf_profile` work limits (`max_work_units`,
 `max_guest_units`, `atomic_quantum_units`, and `max_overshoot_units`),
 `time_unit`, and `input_sampling`. The independent machine API already has a
-typed firmware admission result and owns its accepted 512 KiB copy. It needs
+typed firmware admission result and owns its accepted image copy. It needs
 no libfuturo build or link; installed-consumer and adapter decisions remain
 for their assigned phase.
