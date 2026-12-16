@@ -88,6 +88,7 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-dram-entry "$task_dir/dram-entry.bin"
   "$task_dir/boot_witness" --write-dram-stay "$task_dir/dram-stay.bin"
   "$task_dir/boot_witness" --write-sizing-entry "$task_dir/sizing-entry.bin"
+  "$task_dir/boot_witness" --write-vram-entry "$task_dir/vram-entry.bin"
 
   positive_output=$("$task_dir/trace-firmware" "$task_dir/authored.bin")
   repeat_output=$("$task_dir/trace-firmware" "$task_dir/authored.bin")
@@ -212,6 +213,18 @@ trace_smoke() {
     'guest-work attempted=311' > "$task_dir/sizing-entry.expected"
   cmp "$task_dir/sizing-entry.expected" "$task_dir/sizing-entry.out"
   cmp "$task_dir/sizing-entry.expected" "$task_dir/sizing-entry-repeat.out"
+
+  # Address zero is VRAM here, so a fetch from it is not a DRAM entry.
+  "$task_dir/trace-firmware" "$task_dir/vram-entry.bin" > "$task_dir/vram-entry.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=5 instruction=03000020 address=00000000' \
+    'post-remap-fetch tick=6 address=03000024' \
+    'first-stop reason=unsupported stage=decode tick=9 address=00000000' \
+    'guest-work attempted=10' > "$task_dir/vram-entry.expected"
+  cmp "$task_dir/vram-entry.expected" "$task_dir/vram-entry.out"
 
   if negative_output=$("$task_dir/trace-firmware" "$task_dir/short.bin"); then
     echo "short trace input unexpectedly admitted" >&2

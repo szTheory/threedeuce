@@ -2212,6 +2212,35 @@ static int export_dram_fixture(const char *path, dram_variant variant) {
   return okay;
 }
 
+/* With both DRAM sets empty, address zero is VRAM after the remap. This guest
+   stores an SWI there and jumps to it. */
+static int export_vram_entry_fixture(const char *path) {
+  static const uint32_t program[] = {
+      UINT32_C(0xe3a08633), /* 0x10 MOV r8, #0x03300000. */
+      UINT32_C(0xe3a01001), /* 0x14 MOV r1, #1. */
+      UINT32_C(0xe5881004), /* 0x18 STR r1, [r8, #4]. */
+      UINT32_C(0xe3a00000), /* 0x1c MOV r0, #0. */
+      UINT32_C(0xe5800000), /* 0x20 STR r0, [r0]. */
+      UINT32_C(0xe3a024ef), /* 0x24 MOV r2, #0xef000000. */
+      UINT32_C(0xe5802000), /* 0x28 STR r2, [r0]. */
+      UINT32_C(0xe3a0f000), /* 0x2c MOV pc, #0. */
+  };
+  uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, (size_t)1);
+  size_t index;
+  int okay;
+  if (image == NULL) {
+    return 0;
+  }
+  put_be32(image, 0x00U, UINT32_C(0xe59ff000)); /* LDR pc, [pc]. */
+  put_be32(image, 0x08U, UINT32_C(0x03000010));
+  for (index = 0U; index < sizeof(program) / sizeof(program[0]); index += 1U) {
+    put_be32(image, 0x10U + index * 4U, program[index]);
+  }
+  okay = write_bytes(path, image, BOOT_IMAGE_SIZE);
+  free(image);
+  return okay;
+}
+
 static void test_dram_entry_guest(void) {
   machine *instance;
   uint8_t *image;
@@ -3259,13 +3288,16 @@ int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--write-sizing-entry") == 0) {
     return export_sizing_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-vram-entry") == 0) {
+    return export_vram_entry_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (argc != 1) {
     (void)fprintf(stderr,
                   "usage: boot_witness [--write-fixture PATH|--write-short PATH|"
                   "--write-remap-fault PATH|--write-loop PATH|--write-full-rom PATH|"
                   "--write-config-remap PATH|--write-config-stop PATH|"
                   "--write-dram-entry PATH|--write-dram-stay PATH|"
-                  "--write-sizing-entry PATH]\n");
+                  "--write-sizing-entry PATH|--write-vram-entry PATH]\n");
     return EXIT_FAILURE;
   }
 
