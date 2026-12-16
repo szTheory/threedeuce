@@ -2926,6 +2926,15 @@ static void test_player_bus_layout(machine *instance, uint8_t *image) {
       SET_MSYSBITS(0x22U),
       {OP_STR, 0x100000U, 0x5a5a5a5aU},
   };
+  /* 0x100000 is DRAM under both maps, at different host offsets: the second
+     set under 0x29 and the first set under 0x52, where the old offset shows
+     at 0x400000. */
+  static const guest_op remapped[] = {
+      REMAP,
+      {OP_STR, 0x03300570U, 0x100000U},
+      {OP_STR, 0x03300574U, 4U},
+      SET_MSYSBITS(0x52U),
+  };
   machine_stop stop;
 
   build_access_image(image, wide, COUNT_OF(wide));
@@ -2946,6 +2955,13 @@ static void test_player_bus_layout(machine *instance, uint8_t *image) {
   REQUIRE(machine_advance(instance, FIELD_BUDGET, NULL, NULL, &stop) ==
                   MACHINE_STATUS_BUDGET &&
               word_at(instance, 0x100000U) == 0x5a5a5a5aU,
+          "the player bus region is checked again at the latch");
+  build_access_image(image, remapped, COUNT_OF(remapped));
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, FIELD_BUDGET, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              word_at(instance, 0x100000U) == 0x80000000U &&
+              word_at(instance, 0x400000U) == 0U,
           "the player bus destination is translated again at the latch");
 }
 
