@@ -2824,29 +2824,61 @@ static void test_memory_layout(machine *instance, uint8_t *image) {
           "a cold reset restores the fitted configuration");
 }
 
+/* Mapped bytes, from the field sizes and the 16 MiB clip. */
 static void test_layout_sweep(machine *instance, uint8_t *image) {
+  static const uint32_t first_mib[4] = {0U, 1U, 4U, 0U};
+  static const uint32_t second_mib[4] = {0U, 1U, 4U, 16U};
   uint32_t value;
   unsigned accepted = 0U;
   for (value = 0U; value < 128U; value += 1U) {
     guest_op ops[] = {SET_MSYSBITS(0U), REMAP};
+    uint32_t first = first_mib[value >> 5U] << 20U;
+    uint32_t second = second_mib[(value >> 3U) & 3U] << 20U;
+    uint32_t vram = (value & 7U) << 20U;
+    uint32_t window = first + second;
     uint32_t address;
+    uint32_t mib;
     int okay = 1;
     if (((value & 7U) != 1U && (value & 7U) != 2U) || (value >> 5U) == 3U) {
       continue;
     }
     accepted += 1U;
+    if (window > 0x1000000U - vram) {
+      window = 0x1000000U - vram;
+    }
     ops[0].value = value;
     run_ops(instance, image, ops, COUNT_OF(ops));
     okay &= word_at(instance, 0x03300004U) == value;
     for (address = 0U; address <= 0x1100000U; address += 0x40000U) {
-      uint32_t word = 0U;
-      machine_status status = machine_inspect_word(instance, address, &word);
-      okay &= status == MACHINE_STATUS_DATA_UNMAPPED ||
-              (address < 0x1000000U && status == MACHINE_STATUS_OK);
+      okay &= unmapped(instance, address) == (address >= window + vram);
+    }
+    for (mib = 1U; mib <= 17U; mib += 1U) {
+      address = (mib << 20U) - 4U;
+      okay &= unmapped(instance, address) == (address >= window + vram);
+    }
+    /* Mark each region's first word, then read the marks through the fitted
+       map, which shows the two DRAM MiBs and VRAM at fixed addresses. */
+    {
+      guest_op marks[7] = {SET_MSYSBITS(0U), REMAP};
+      size_t count = 2U;
+      marks[0].value = value;
+      if (first != 0U) {
+        marks[count++] = (guest_op){OP_STR, 0U, 0xd0000001U};
+      }
+      if (second != 0U && first < window) {
+        marks[count++] = (guest_op){OP_STR, first, 0xd0000002U};
+      }
+      marks[count++] = (guest_op){OP_STR, window, 0xd0000003U};
+      marks[count++] = (guest_op)SET_MSYSBITS(0x29U);
+      run_ops(instance, image, marks, count);
+      okay &= word_at(instance, 0x000000U) == (first != 0U ? 0xd0000001U : 0U);
+      okay &=
+          word_at(instance, 0x100000U) == (second != 0U ? 0xd0000002U : 0U);
+      okay &= word_at(instance, 0x200000U) == 0xd0000003U;
     }
     if (!okay) {
       (void)fprintf(stderr, "msysbits %02x\n", (unsigned)value);
-      REQUIRE(0, "every accepted configuration decodes within bounds");
+      REQUIRE(0, "every accepted configuration decodes its sizes and regions");
     }
   }
   REQUIRE(accepted == 24U, "the sweep covers all accepted configurations");
@@ -3251,7 +3283,15 @@ static uint32_t xorshift32(uint32_t *state) {
   return value;
 }
 
-/* Runs one word once, after distinct values are loaded into R0 to R3. */
+/* The seeded window spans a full register list either side of the scratch
+   base in R0. The word under test follows the four loads and the seeds. */
+#define SWEEP_SCRATCH UINT32_C(0x002000c0)
+#define SWEEP_SCRATCH_WORDS 33U
+#define SWEEP_WORD_ADDRESS (UINT32_C(0x10) + SWEEP_SCRATCH_WORDS * 4U)
+#define SWEEP_SENTINEL UINT32_C(0x80000001)
+
+/* Runs one word once, after distinct values are loaded into R0 to R3 and the
+   scratch window is seeded from R3. */
 static void sweep_case(machine *instance, uint8_t *image, uint32_t word,
                        size_t index, int must_refuse) {
   static const uint32_t seeded[4] = {0x00200100U, 0x03000200U, 0x00000004U,
@@ -3260,9 +3300,10 @@ static void sweep_case(machine *instance, uint8_t *image, uint32_t word,
   machine_status status;
   unsigned number;
   int okay = 1;
-  put_be32(image, 0x10U, word);
+  put_be32(image, SWEEP_WORD_ADDRESS, word);
   load_fixture(instance, image);
-  status = machine_advance(instance, 5U, NULL, NULL, &stop);
+  status = machine_advance(instance, 5U + SWEEP_SCRATCH_WORDS, NULL, NULL,
+                           &stop);
   okay &= status == MACHINE_STATUS_BUDGET ||
           status == MACHINE_STATUS_UNSUPPORTED ||
           status == MACHINE_STATUS_DATA_UNMAPPED ||
@@ -3275,8 +3316,11 @@ static void sweep_case(machine *instance, uint8_t *image, uint32_t word,
     for (number = 0U; number < 15U; number += 1U) {
       okay &= reg(instance, number) == (number < 4U ? seeded[number] : 0U);
     }
-    okay &= reg(instance, 15U) == UINT32_C(0x10);
+    okay &= reg(instance, 15U) == SWEEP_WORD_ADDRESS;
     okay &= machine_current_mapping(instance) == MACHINE_MAPPING_LOW_ROM;
+    for (number = 0U; number < SWEEP_SCRATCH_WORDS; number += 1U) {
+      okay &= word_at(instance, SWEEP_SCRATCH + number * 4U) == SWEEP_SENTINEL;
+    }
   }
   if (!okay) {
     (void)fprintf(stderr, "sweep case %zu word %08x seed %08x\n", index,
@@ -3293,14 +3337,21 @@ static void test_decoder_sweep(void) {
   if (!open_fixture(&instance, &image)) {
     return;
   }
-  put_be32(image, 0x00U, UINT32_C(0xe59f0078)); /* LDR r0, [0x80]. */
-  put_be32(image, 0x04U, UINT32_C(0xe59f1078)); /* LDR r1, [0x84]. */
-  put_be32(image, 0x08U, UINT32_C(0xe59f2078)); /* LDR r2, [0x88]. */
-  put_be32(image, 0x0cU, UINT32_C(0xe59f3078)); /* LDR r3, [0x8c]. */
-  put_be32(image, 0x80U, UINT32_C(0x00200100));
-  put_be32(image, 0x84U, UINT32_C(0x03000200));
-  put_be32(image, 0x88U, UINT32_C(0x00000004));
-  put_be32(image, 0x8cU, UINT32_C(0x80000001));
+  put_be32(image, 0x00U, UINT32_C(0xe59f01f8)); /* LDR r0, [0x200]. */
+  put_be32(image, 0x04U, UINT32_C(0xe59f11f8)); /* LDR r1, [0x204]. */
+  put_be32(image, 0x08U, UINT32_C(0xe59f21f8)); /* LDR r2, [0x208]. */
+  put_be32(image, 0x0cU, UINT32_C(0xe59f31f8)); /* LDR r3, [0x20c]. */
+  put_be32(image, 0x200U, UINT32_C(0x00200100));
+  put_be32(image, 0x204U, UINT32_C(0x03000200));
+  put_be32(image, 0x208U, UINT32_C(0x00000004));
+  put_be32(image, 0x20cU, SWEEP_SENTINEL);
+  for (index = 0U; index < SWEEP_SCRATCH_WORDS; index += 1U) {
+    /* STR r3, [r0, #-64] up to [r0, #64]. */
+    uint32_t seed = index < 16U
+                        ? UINT32_C(0xe5003000) | (64U - (uint32_t)index * 4U)
+                        : UINT32_C(0xe5803000) | ((uint32_t)index * 4U - 64U);
+    put_be32(image, 0x10U + index * 4U, seed);
+  }
   for (index = 0U; index < SWEEP_RANDOM_CASES; index += 1U) {
     sweep_case(instance, image, xorshift32(&state), index, 0);
   }
