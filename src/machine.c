@@ -15,6 +15,9 @@
 #define MACHINE_MADAM_PBUS_DEST UINT32_C(0x03300570)
 #define MACHINE_MADAM_PBUS_LENGTH UINT32_C(0x03300574)
 #define MACHINE_MADAM_VDL_START UINT32_C(0x03300580)
+#define MACHINE_CLIO_AUDOUT UINT32_C(0x03400024)
+/* Enable, word-select polarity, bit-clock edge, and three timing fields. */
+#define MACHINE_CLIO_AUDOUT_FIELDS UINT32_C(0xe00fffff)
 #define MACHINE_CLIO_CSTATBITS UINT32_C(0x03400028)
 #define MACHINE_CLIO_POWER_ON UINT32_C(0x00000001)
 #define MACHINE_CLIO_IRQ UINT32_C(0x03400040)
@@ -68,6 +71,7 @@ struct machine {
   uint16_t dsp_ei[128];
   uint64_t dsp_samples;
   machine_dsp_result dsp_result;
+  uint32_t clio_audout;
   uint32_t clio_cstatbits;
   uint32_t clio_irq_pending;
   uint32_t xbus_dma_address;
@@ -185,6 +189,7 @@ static void reset_device_state(machine *instance) {
   (void)memset(instance->dsp_ei, 0, sizeof(instance->dsp_ei));
   instance->dsp_samples = UINT64_C(0);
   instance->dsp_result = MACHINE_DSP_UNARMED;
+  instance->clio_audout = UINT32_C(0);
   instance->clio_cstatbits = MACHINE_CLIO_POWER_ON;
   instance->clio_irq_pending = UINT32_C(0);
   instance->xbus_dma_address = UINT32_C(0);
@@ -277,6 +282,10 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
       address - MACHINE_DSP_EI_BASE < UINT32_C(512)) {
     size_t index = (size_t)((address - MACHINE_DSP_EI_BASE) / UINT32_C(4));
     *out_value = (uint32_t)instance->dsp_ei[index];
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_CLIO_AUDOUT) {
+    *out_value = instance->clio_audout;
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_CLIO_CSTATBITS) {
@@ -384,6 +393,14 @@ static machine_status write_word_at(machine *instance, uint32_t address,
     instance->xbus_dma_length = value;
     instance->xbus_dma_programmed = 1;
     try_start_sector(instance);
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_CLIO_AUDOUT &&
+      (value & ~MACHINE_CLIO_AUDOUT_FIELDS) == 0U) {
+    instance->clio_audout = value;
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);
