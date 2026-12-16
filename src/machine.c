@@ -909,6 +909,18 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     return MACHINE_STATUS_OK;
   }
 
+  /* AL MOVS pc, lr restores the supervisor status and link address. */
+  if (word == UINT32_C(0xe1b0f00e)) {
+    if (!instance->spsr_svc_written ||
+        (instance->spsr_svc & ~MACHINE_CPSR_FLAGS) != MACHINE_CPSR_RESET_CONTROL ||
+        !aligned_word(instance->registers[14])) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    instance->cpsr_flags = instance->spsr_svc & MACHINE_CPSR_FLAGS;
+    instance->pc = instance->registers[14];
+    return MACHINE_STATUS_OK;
+  }
+
   /* AL MSR PSR, Rm. Only the live CPSR must retain the modeled reset
      mode and interrupt masks. SPSR stores a separate value. */
   if ((word & UINT32_C(0xffbffff0)) == UINT32_C(0xe129f000)) {

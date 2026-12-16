@@ -69,6 +69,9 @@ The implemented ARM60 subset is:
 - In supervisor mode, AL register `MSR SPSR, Rm` stores the saved status
   separately from the current flags. `MRS Rd, SPSR` reads it after a guest
   write. The model refuses reserved-bit writes and reads before initialization.
+- AL `MOVS pc, lr` restores flags from the initialized supervisor SPSR and
+  branches to an aligned link address when the saved control matches the
+  modeled reset state.
 - AL immediate word `LDR` and `STR`, pre-indexed, incrementing, and without
   writeback. PC-relative literal loads use the ARM PC operand of instruction
   address plus eight, with a 12-bit offset. `LDR pc` and PC-based literal

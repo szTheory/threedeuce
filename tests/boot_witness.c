@@ -695,6 +695,44 @@ static void test_branch_with_link(void) {
   machine_destroy(instance);
 }
 
+static void test_supervisor_return(void) {
+  machine *instance = NULL;
+  uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, 1U);
+  machine_stop stop;
+
+  REQUIRE(image != NULL, "supervisor return fixture allocation");
+  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK, "supervisor return machine");
+  if (image == NULL || instance == NULL) {
+    free(image);
+    machine_destroy(instance);
+    return;
+  }
+  put_be32(image, 0U, UINT32_C(0xe59f4014));  /* LDR r4, [pc, #20]. */
+  put_be32(image, 4U, UINT32_C(0xe169f004));  /* MSR SPSR, r4. */
+  put_be32(image, 8U, UINT32_C(0xeb000002));  /* BL to 0x18. */
+  put_be32(image, 12U, UINT32_C(0x0a000003)); /* BEQ to 0x20. */
+  put_be32(image, 16U, UINT32_C(0xef000000)); /* Failure stop. */
+  put_be32(image, 24U, UINT32_C(0xe1b0f00e)); /* MOVS pc, lr. */
+  put_be32(image, 28U, UINT32_C(0x400000d3)); /* Saved Z and reset control. */
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "supervisor return fixture admission");
+  REQUIRE(machine_advance(instance, 5U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET && stop.cpu_address == 32U,
+          "supervisor return restores flags and resumes at the link address");
+
+  put_be32(image, 28U, UINT32_C(0x400000d2)); /* Saved IRQ mode. */
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "unsupported return fixture admission");
+  REQUIRE(machine_advance(instance, 5U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_UNSUPPORTED && stop.stage == MACHINE_STAGE_DECODE &&
+              stop.cpu_address == 24U,
+          "return to an unmodeled processor mode stops at decode");
+  free(image);
+  machine_destroy(instance);
+}
+
 static void test_first_stops_and_budgets(void) {
   machine *instance = NULL;
   uint8_t *generated;
@@ -1128,6 +1166,7 @@ int main(int argc, char **argv) {
   test_madam_revision_diagnostic_write();
   test_immediate_and();
   test_branch_with_link();
+  test_supervisor_return();
   test_first_stops_and_budgets();
   test_mapping_sensitive_negative();
   test_upper_low_window_write();
