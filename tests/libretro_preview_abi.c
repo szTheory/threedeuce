@@ -550,6 +550,7 @@ static void check_initial_rejections(const char *fixture_path) {
 
 static int run_positive_and_replacement(const char *fixture_path) {
   size_t index;
+  size_t nonzero_pairs;
   if (!load_fixture_path(fixture_path, 1)) {
     REQUIRE(0, "authored fixture admission");
     return 0;
@@ -591,8 +592,44 @@ static int run_positive_and_replacement(const char *fixture_path) {
           "active session continues PCM after rejected replacement");
   REQUIRE(strstr(captured_logs, fixture_path) == NULL,
           "content rejection logs remain path-free");
-  api.reset();
+
+  api.unload_game();
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for controller removal control");
+    return 0;
+  }
+  clear_observations();
+  controller_pressed = 0;
+  api.set_audio_batch(audio_batch);
+  api.set_audio(audio_sample);
+  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
+  api.run();
+  controller_pressed = 1;
+  api.run();
+  api.run();
+  REQUIRE(marker_is((size_t)2, UINT32_C(0x00ff0000)) &&
+              seen.audio_frames > (size_t)1472,
+          "held A starts the guest response before controller removal");
   api.set_controller(0U, RETRO_DEVICE_NONE);
+  for (index = (size_t)3; index < (size_t)7; index += (size_t)1) {
+    api.run();
+  }
+  nonzero_pairs = (size_t)0;
+  for (index = (size_t)0; index < seen.audio_frames; index += (size_t)1) {
+    if (seen.left[index] != 0 || seen.right[index] != 0) {
+      nonzero_pairs += (size_t)1;
+    }
+  }
+  REQUIRE(seen.input_polls == 7U && seen.input_reads == 3U,
+          "controller-none keeps polling without reading absent input");
+  REQUIRE(marker_is((size_t)4, UINT32_C(0x000000ff)),
+          "controller removal releases A and restores the blue marker");
+  REQUIRE(nonzero_pairs > (size_t)0 && nonzero_pairs < (size_t)2572,
+          "controller removal stops the finite cue before its held-A duration");
+
+  api.reset();
+  controller_pressed = 0;
+  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
   clear_observations();
   for (index = (size_t)0; index < (size_t)3; index += (size_t)1) {
     api.run();

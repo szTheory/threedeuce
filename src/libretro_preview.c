@@ -330,11 +330,6 @@ bool retro_load_game(const struct retro_game_info *game) {
     log_admission("machine-load-refused");
     return false;
   }
-  if (machine_set_logical_a(candidate, 0) != MACHINE_STATUS_OK) {
-    machine_destroy(candidate);
-    log_admission("machine-input-unavailable");
-    return false;
-  }
   if (active_machine != NULL) {
     machine_destroy(active_machine);
   }
@@ -361,10 +356,8 @@ void retro_unload_game(void) {
 }
 
 void retro_reset(void) {
-  if (active_machine != NULL &&
-      machine_reset(active_machine) != MACHINE_STATUS_OK) {
-    log_first_stop("reset-failed", "adapter", machine_ticks(active_machine));
-    return;
+  if (active_machine != NULL) {
+    (void)machine_reset(active_machine);
   }
   reset_adapter_session_flags();
 }
@@ -401,10 +394,7 @@ void retro_run(void) {
       pressed = input_state_callback(0U, RETRO_DEVICE_JOYPAD, 0U,
                                      RETRO_DEVICE_ID_JOYPAD_A) != 0;
     }
-    if (machine_set_logical_a(active_machine, pressed ? 1 : 0) !=
-        MACHINE_STATUS_OK) {
-      log_first_stop("input-rejected", "input", machine_ticks(active_machine));
-    }
+    (void)machine_set_logical_a(active_machine, pressed ? 1 : 0);
   }
   if (!next_field_deadline(&deadline)) {
     log_first_stop("clock-overflow", "budget", machine_ticks(active_machine));

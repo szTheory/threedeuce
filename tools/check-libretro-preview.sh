@@ -337,22 +337,39 @@ worker_dispatch() {
       package_root=$3
       revision=$4
       host_arch=$5
-      python3 - "$package_root/$receipt_name" <<'PY'
+      expected_sha=$(python3 - "$package_root/$receipt_name" "$revision" \
+        "$archive_name" <<'PY'
 import json
+import re
 import sys
-with open(sys.argv[1], encoding="utf-8") as source:
-    receipt = json.load(source)
+try:
+    with open(sys.argv[1], encoding="utf-8") as source:
+        receipt = json.load(source)
+except (OSError, json.JSONDecodeError) as error:
+    print("receipt is unreadable: " + str(error), file=sys.stderr)
+    sys.exit(1)
+if not isinstance(receipt, dict):
+    print("receipt must be a JSON object", file=sys.stderr)
+    sys.exit(1)
+if type(receipt.get("format_version")) is not int or receipt["format_version"] != 1:
+    print("receipt format version is unsupported", file=sys.stderr)
+    sys.exit(1)
 if receipt.get("source_revision") != sys.argv[2]:
     print("receipt source revision differs from source archive", file=sys.stderr)
     sys.exit(1)
+if receipt.get("artifact") != sys.argv[3]:
+    print("receipt artifact name is invalid", file=sys.stderr)
+    sys.exit(1)
+digest = receipt.get("artifact_sha256")
+if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+    print("receipt package digest is malformed", file=sys.stderr)
+    sys.exit(1)
+if receipt.get("artifact_sha256_after_checks") != digest:
+    print("receipt after-check digest does not match", file=sys.stderr)
+    sys.exit(1)
+print(digest)
 PY
-      expected_sha=$(python3 - "$package_root/$receipt_name" <<'PY'
-import json
-import sys
-with open(sys.argv[1], encoding="utf-8") as source:
-    print(json.load(source)["artifact_sha256"])
-PY
-)
+      ) || fail "Retained package receipt metadata is invalid"
       extract_dir=$work_root/relocated
       digest_before=$(worker_validate_archive "$package_root/$archive_name" \
         "$extract_dir" "$expected_sha")
@@ -437,7 +454,8 @@ PY
     git archive "$resolved_revision" | tar -x -C "$source_dir"
   else
     git archive HEAD | tar -x -C "$source_dir"
-    for relative_path in src/libretro_preview.c third_party/libretro/libretro.h \
+    for relative_path in src/machine.c src/machine.h src/libretro_preview.c \
+      fixtures/play_image.h tests/play_witness.c third_party/libretro/libretro.h \
       packaging/threedeuce_libretro.info docs/libretro-preview.md \
       tools/check-libretro-preview.sh tests/libretro_preview_abi.c tools/check.sh; do
       [ -f "$repo_root/$relative_path" ] || fail "Required source input is missing: $relative_path"
