@@ -2156,6 +2156,440 @@ static void test_single_transfer(void) {
   machine_destroy(instance);
 }
 
+/* Authored copy guest: remap, block-copy four words from ROM to address zero
+   and jump there. The DRAM program marks r6 and then stores to MCTL. */
+typedef enum dram_variant {
+  DRAM_ENTRY = 0,
+  DRAM_STAY,
+  DRAM_NO_COPY
+} dram_variant;
+
+static const uint32_t dram_program[4] = {
+    UINT32_C(0xe3a0605a), /* MOV r6, #0x5a. */
+    UINT32_C(0xe3a07633), /* MOV r7, #0x03300000. */
+    UINT32_C(0xe5876008), /* STR r6, [r7, #8]. */
+    UINT32_C(0xe1a00000), /* MOV r0, r0. */
+};
+
+static void build_dram_image(uint8_t *image, dram_variant variant) {
+  static const uint32_t program[] = {
+      UINT32_C(0xe3a00000), /* 0x10 MOV r0, #0. */
+      UINT32_C(0xe5800000), /* 0x14 STR r0, [r0]. */
+      UINT32_C(0xe3a01403), /* 0x18 MOV r1, #0x03000000. */
+      UINT32_C(0xe2811080), /* 0x1c ADD r1, r1, #0x80. */
+      UINT32_C(0xe8b1003c), /* 0x20 LDMIA r1!, {r2-r5}. */
+      UINT32_C(0xe8a0003c), /* 0x24 STMIA r0!, {r2-r5}. */
+      UINT32_C(0xe3a0f000), /* 0x28 MOV pc, #0. */
+      UINT32_C(0x00000000), /* 0x2c unused. */
+      UINT32_C(0xef000000), /* 0x30 SWI. */
+  };
+  size_t index;
+  put_be32(image, 0x00U, UINT32_C(0xe59ff000)); /* LDR pc, [pc]. */
+  put_be32(image, 0x08U, UINT32_C(0x03000010));
+  for (index = 0U; index < sizeof(program) / sizeof(program[0]); index += 1U) {
+    put_be32(image, 0x10U + index * 4U, program[index]);
+  }
+  if (variant == DRAM_STAY) {
+    put_be32(image, 0x28U, UINT32_C(0xea000000)); /* B to the SWI. */
+  }
+  if (variant == DRAM_NO_COPY) {
+    put_be32(image, 0x24U, UINT32_C(0xe1a00000)); /* MOV r0, r0. */
+  }
+  for (index = 0U; index < 4U; index += 1U) {
+    put_be32(image, 0x80U + index * 4U, dram_program[index]);
+  }
+}
+
+static int export_dram_fixture(const char *path, dram_variant variant) {
+  uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, (size_t)1);
+  int okay;
+  if (image == NULL) {
+    return 0;
+  }
+  build_dram_image(image, variant);
+  okay = write_bytes(path, image, BOOT_IMAGE_SIZE);
+  free(image);
+  return okay;
+}
+
+static void test_dram_entry_guest(void) {
+  machine *instance;
+  uint8_t *image;
+  machine_stop stop;
+  event_log log;
+  const machine_event *fault;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  build_dram_image(image, DRAM_ENTRY);
+  load_fixture(instance, image);
+  (void)memset(&log, 0, sizeof(log));
+  REQUIRE(machine_advance(instance, 32U, observe, &log, &stop) ==
+                  MACHINE_STATUS_DATA_UNMAPPED &&
+              stop.stage == MACHINE_STAGE_DATA_WRITE && stop.tick == 10U &&
+              stop.cpu_address == UINT32_C(0x00000008),
+          "the copy guest runs in DRAM up to its device store");
+  REQUIRE(reg(instance, 6U) == UINT32_C(0x5a) &&
+              reg(instance, 0U) == UINT32_C(0x10) &&
+              reg(instance, 1U) == UINT32_C(0x03000090),
+          "the copy guest sets its marker and both bases are written back");
+  REQUIRE(word_at(instance, 0U) == dram_program[0] &&
+              word_at(instance, 4U) == dram_program[1] &&
+              word_at(instance, 8U) == dram_program[2] &&
+              word_at(instance, 12U) == dram_program[3],
+          "the block copy places the program at address zero");
+  fault = find_event(&log, MACHINE_EVENT_WRITE,
+                     count_kind(&log, MACHINE_EVENT_WRITE) - 1U);
+  REQUIRE(fault != NULL && fault->address == UINT32_C(0x03300008) &&
+              fault->bus_status == MACHINE_BUS_UNMAPPED,
+          "the final store reports the device address");
+
+  build_dram_image(image, DRAM_STAY);
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 32U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_UNSUPPORTED &&
+              stop.tick == 8U && stop.cpu_address == UINT32_C(0x03000030) &&
+              reg(instance, 6U) == 0U,
+          "the negative guest stays in ROM and never runs the copy");
+
+  build_dram_image(image, DRAM_NO_COPY);
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 32U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              reg(instance, 6U) == 0U &&
+              word_at(instance, 0U) !=
+                  word_at(instance, UINT32_C(0x03000080)),
+          "an omitted copy leaves no marker and no program in DRAM");
+  free(image);
+  machine_destroy(instance);
+}
+
+/* Loads r0 to r14 from the literal table at 0x100, then runs the words under
+   test from 0x3c. ROM words at 0x1e0 to 0x21c hold a distinct pattern. */
+#define BLOCK_CODE UINT32_C(0x3c)
+#define BLOCK_SETUP 15U
+
+static uint32_t block_pattern(uint32_t offset) {
+  return UINT32_C(0x11110000) + offset;
+}
+
+static void build_block_image(uint8_t *image, const uint32_t init[15],
+                              const uint32_t *code, size_t count) {
+  uint32_t offset;
+  size_t index;
+  (void)memset(image, 0, BOOT_IMAGE_SIZE);
+  for (index = 0U; index < 15U; index += 1U) {
+    put_be32(image, index * 4U,
+             UINT32_C(0xe59f00f8) | ((uint32_t)index << 12U));
+    put_be32(image, 0x100U + index * 4U, init[index]);
+  }
+  for (index = 0U; index < count; index += 1U) {
+    put_be32(image, BLOCK_CODE + index * 4U, code[index]);
+  }
+  for (offset = 0x1e0U; offset <= 0x21cU; offset += 4U) {
+    put_be32(image, offset, block_pattern(offset));
+  }
+}
+
+static machine_status run_block(machine *instance, uint8_t *image,
+                                const uint32_t init[15], const uint32_t *code,
+                                size_t count, event_log *log,
+                                machine_stop *stop) {
+  build_block_image(image, init, code, count);
+  load_fixture(instance, image);
+  if (log != NULL) {
+    (void)memset(log, 0, sizeof(*log));
+  }
+  return machine_advance(instance, BLOCK_SETUP + count,
+                         log != NULL ? observe : NULL, log, stop);
+}
+
+static void test_block_modes(machine *instance, uint8_t *image) {
+  /* Lowest address and written-back base relative to the original base, for
+     DA, IA, DB and IB in P:U order 00, 01, 10, 11 with three registers. */
+  static const struct {
+    int32_t lowest;
+    int32_t after;
+  } modes[4] = {{-8, -12}, {0, 12}, {-12, -12}, {4, 12}};
+  static const unsigned listed[3] = {2U, 4U, 7U};
+  uint32_t mode;
+  uint32_t writeback;
+  uint32_t load;
+  for (mode = 0U; mode < 4U; mode += 1U) {
+    for (writeback = 0U; writeback < 2U; writeback += 1U) {
+      for (load = 0U; load < 2U; load += 1U) {
+        uint32_t init[15] = {0};
+        uint32_t word = UINT32_C(0xe8000094) | (mode << 23U) |
+                        (writeback << 21U) | (load << 20U);
+        uint32_t base =
+            load != 0U ? UINT32_C(0x03000204) : UINT32_C(0x00200104);
+        uint32_t lowest = base + (uint32_t)modes[mode].lowest;
+        uint32_t after =
+            writeback != 0U ? base + (uint32_t)modes[mode].after : base;
+        machine_stop stop;
+        int okay;
+        size_t index;
+        init[0] = base;
+        init[2] = 0xa2U;
+        init[4] = 0xa4U;
+        init[7] = 0xa7U;
+        okay = run_block(instance, image, init, &word, 1U, NULL, &stop) ==
+                   MACHINE_STATUS_BUDGET &&
+               reg(instance, 0U) == after &&
+               reg(instance, 15U) == BLOCK_CODE + 4U;
+        for (index = 0U; index < 3U; index += 1U) {
+          uint32_t address = lowest + (uint32_t)index * 4U;
+          if (load != 0U) {
+            okay &= reg(instance, listed[index]) ==
+                    block_pattern(address - MACHINE_ROM_BASE);
+          } else {
+            okay &= word_at(instance, address) == init[listed[index]];
+          }
+        }
+        if (load == 0U) {
+          okay &= word_at(instance, lowest - 4U) == 0U &&
+                  word_at(instance, lowest + 12U) == 0U;
+        }
+        if (!okay) {
+          (void)fprintf(stderr, "block word %08x\n", (unsigned)word);
+          REQUIRE(0, "block addressing mode, order and writeback");
+        }
+      }
+    }
+  }
+}
+
+static void test_block_forms(machine *instance, uint8_t *image) {
+  static const unsigned nine[9] = {1U, 2U, 3U, 4U, 5U, 9U, 10U, 11U, 12U};
+  static const uint32_t round_trip[] = {
+      0xe8a01e3eU, /* STMIA r0!, {r1-r5, r9-r12}. */
+      0xe3a01000U, 0xe3a05000U, 0xe3a0a000U, 0xe3a0b000U, 0xe3a0c000U,
+      0xe9301e3eU, /* LDMDB r0!, {r1-r5, r9-r12}. */
+  };
+  uint32_t init[15] = {0};
+  uint32_t word;
+  machine_stop stop;
+  event_log log;
+  size_t index;
+  int okay;
+
+  init[0] = 0x00200100U;
+  for (index = 0U; index < 9U; index += 1U) {
+    init[nine[index]] = 0xc0de0000U + nine[index];
+  }
+  okay = run_block(instance, image, init, round_trip, 7U, NULL, &stop) ==
+             MACHINE_STATUS_BUDGET &&
+         reg(instance, 0U) == 0x00200100U;
+  for (index = 0U; index < 9U; index += 1U) {
+    okay &= reg(instance, nine[index]) == init[nine[index]] &&
+            word_at(instance, 0x00200100U + (uint32_t)index * 4U) ==
+                init[nine[index]];
+  }
+  REQUIRE(okay, "a nine-register STMIA and LDMDB round trip restores r1-r12");
+
+  (void)memset(init, 0, sizeof(init));
+  init[0] = 0x03000200U;
+  word = 0xe8900003U; /* LDMIA r0, {r0, r1}. */
+  REQUIRE(run_block(instance, image, init, &word, 1U, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              reg(instance, 0U) == block_pattern(0x200U) &&
+              reg(instance, 1U) == block_pattern(0x204U),
+          "a loaded base without writeback takes the memory value");
+  init[0] = 0x00200100U;
+  init[1] = 0x55U;
+  word = 0xe8800003U; /* STMIA r0, {r0, r1}. */
+  REQUIRE(run_block(instance, image, init, &word, 1U, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              word_at(instance, 0x00200100U) == 0x00200100U &&
+              word_at(instance, 0x00200104U) == 0x55U,
+          "a stored base without writeback writes the original base");
+
+  init[0] = 0x03000204U;
+  word = 0xe8908002U; /* LDMIA r0, {r1, pc}. */
+  REQUIRE(run_block(instance, image, init, &word, 1U, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              reg(instance, 1U) == block_pattern(0x204U) &&
+              stop.cpu_address == block_pattern(0x208U),
+          "R15 in a load list sets the program counter");
+  init[0] = 0x00200100U;
+  word = 0xe8808000U; /* STMIA r0, {pc}. */
+  REQUIRE(run_block(instance, image, init, &word, 1U, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              word_at(instance, 0x00200100U) == BLOCK_CODE + 12U,
+          "a stored R15 is the instruction address plus twelve");
+
+  for (index = 0U; index < 2U; index += 1U) {
+    word = index == 0U ? 0x08b00006U : 0x08a00006U; /* EQ, Z clear. */
+    REQUIRE(run_block(instance, image, init, &word, 1U, &log, &stop) ==
+                    MACHINE_STATUS_BUDGET &&
+                count_kind(&log, MACHINE_EVENT_READ) == BLOCK_SETUP &&
+                count_kind(&log, MACHINE_EVENT_WRITE) == 0U &&
+                reg(instance, 0U) == 0x00200100U && reg(instance, 1U) == 0x55U,
+            "a failed block condition does no bus work");
+  }
+}
+
+static void test_refused_block_transfers(machine *instance, uint8_t *image) {
+  static const uint32_t refused[] = {
+      0xe8c00006U, /* STM with the S bit. */
+      0xe8d00006U, /* LDM with the S bit. */
+      0xe88f0006U, /* STM with R15 as base. */
+      0xe89f0006U, /* LDM with R15 as base. */
+      0xe8800000U, /* STM of an empty list. */
+      0xe8900000U, /* LDM of an empty list. */
+      0xe8a00003U, /* STM writeback with the base in the list. */
+      0xe8b00003U, /* LDM writeback with the base in the list. */
+  };
+  machine_stop stop;
+  event_log log;
+  uint32_t address;
+  size_t index;
+  for (index = 0U; index < sizeof(refused) / sizeof(refused[0]); index += 1U) {
+    int okay;
+    build_transfer_image(image, refused[index], XFER_SCRATCH, 4U, 0xbU);
+    load_fixture(instance, image);
+    (void)memset(&log, 0, sizeof(log));
+    okay = machine_advance(instance, 6U, observe, &log, &stop) ==
+               MACHINE_STATUS_UNSUPPORTED &&
+           stop.stage == MACHINE_STAGE_DECODE &&
+           count_kind(&log, MACHINE_EVENT_WRITE) == 0U &&
+           count_kind(&log, MACHINE_EVENT_READ) == 4U &&
+           reg(instance, 0U) == XFER_SCRATCH && reg(instance, 1U) == 4U &&
+           reg(instance, 2U) == XFER_DATA && flag_markers(instance) == 0U &&
+           reg(instance, 15U) == XFER_WORD_ADDRESS;
+    for (address = XFER_SCRATCH - 8U; address <= XFER_SCRATCH + 8U;
+         address += 4U) {
+      okay &= word_at(instance, address) == 0U;
+    }
+    if (!okay) {
+      (void)fprintf(stderr, "word %08x\n", (unsigned)refused[index]);
+      REQUIRE(0, "a refused block form stops at decode without effect");
+    }
+  }
+}
+
+static void test_failed_block_transfers(machine *instance, uint8_t *image) {
+  static const struct {
+    uint32_t word;
+    uint32_t base;
+    machine_status status;
+    machine_stage stage;
+    uint32_t fault;
+    machine_bus_status bus;
+    size_t good_reads;
+  } rows[] = {
+      /* Unaligned base. */
+      {0xe8a0000eU, 0x00200102U, MACHINE_STATUS_DATA_UNALIGNED,
+       MACHINE_STAGE_DATA_WRITE, 0x00200102U, MACHINE_BUS_UNALIGNED, 0U},
+      {0xe8b0000eU, 0x00200102U, MACHINE_STATUS_DATA_UNALIGNED,
+       MACHINE_STAGE_DATA_READ, 0x00200102U, MACHINE_BUS_UNALIGNED, 0U},
+      /* The third word is unmapped. */
+      {0xe8a0000eU, 0x002ffff8U, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE, 0x00300000U, MACHINE_BUS_UNMAPPED, 0U},
+      {0xe8b0000eU, 0x002ffff8U, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_READ, 0x00300000U, MACHINE_BUS_UNMAPPED, 2U},
+      /* ROM and device targets. */
+      {0xe8a0000eU, 0x03000200U, MACHINE_STATUS_READ_ONLY,
+       MACHINE_STAGE_DATA_WRITE, 0x03000200U, MACHINE_BUS_READ_ONLY, 0U},
+      {0xe8a0000eU, 0x03300004U, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE, 0x03300004U, MACHINE_BUS_UNMAPPED, 0U},
+      {0xe8a0000eU, 0x03300580U, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE, 0x03300580U, MACHINE_BUS_UNMAPPED, 0U},
+      /* STMDB, LDMDB and STMDA that wrap below address zero. */
+      {0xe9200006U, 0x00000004U, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE, 0xfffffffcU, MACHINE_BUS_UNMAPPED, 0U},
+      {0xe9300006U, 0x00000004U, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_READ, 0xfffffffcU, MACHINE_BUS_UNMAPPED, 0U},
+      {0xe8200006U, 0x00000000U, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE, 0xfffffffcU, MACHINE_BUS_UNMAPPED, 0U},
+  };
+  machine_stop stop;
+  event_log log;
+  size_t index;
+  for (index = 0U; index < sizeof(rows) / sizeof(rows[0]); index += 1U) {
+    uint32_t init[15] = {0};
+    int load = (rows[index].word & 0x00100000U) != 0U;
+    const machine_event *fault;
+    int okay;
+    init[0] = rows[index].base;
+    init[1] = 0xb1U;
+    init[2] = 0xb2U;
+    init[3] = 0xb3U;
+    okay = run_block(instance, image, init, &rows[index].word, 1U, &log,
+                     &stop) == rows[index].status &&
+           stop.stage == rows[index].stage && stop.cpu_address == BLOCK_CODE &&
+           reg(instance, 0U) == rows[index].base &&
+           reg(instance, 1U) == 0xb1U && reg(instance, 2U) == 0xb2U &&
+           reg(instance, 3U) == 0xb3U && reg(instance, 15U) == BLOCK_CODE &&
+           machine_current_mapping(instance) == MACHINE_MAPPING_LOW_ROM &&
+           count_kind(&log, MACHINE_EVENT_MAPPING) == 0U &&
+           word_at(instance, 0x002ffff8U) == 0U &&
+           word_at(instance, 0x002ffffcU) == 0U &&
+           word_at(instance, 0x00200100U) == 0U &&
+           word_at(instance, 0x00200104U) == 0U &&
+           word_at(instance, 0x03300004U) == 0x29U;
+    if (load) {
+      okay &= count_kind(&log, MACHINE_EVENT_WRITE) == 0U &&
+              count_kind(&log, MACHINE_EVENT_READ) ==
+                  BLOCK_SETUP + rows[index].good_reads + 1U;
+      fault = find_event(&log, MACHINE_EVENT_READ,
+                         BLOCK_SETUP + rows[index].good_reads);
+    } else {
+      okay &= count_kind(&log, MACHINE_EVENT_WRITE) == 1U &&
+              count_kind(&log, MACHINE_EVENT_READ) == BLOCK_SETUP;
+      fault = find_event(&log, MACHINE_EVENT_WRITE, 0U);
+    }
+    okay &= fault != NULL && fault->address == rows[index].fault &&
+            fault->bus_status == rows[index].bus;
+    if (!okay) {
+      (void)fprintf(stderr, "block row %zu word %08x\n", index,
+                    (unsigned)rows[index].word);
+      REQUIRE(0, "a failed block transfer changes nothing and reports once");
+    }
+  }
+}
+
+static void test_block_remap_store(machine *instance, uint8_t *image) {
+  uint32_t init[15] = {0};
+  uint32_t word = 0xe8a0000eU; /* STMIA r0!, {r1-r3}. */
+  machine_stop stop;
+  event_log log;
+  const machine_event *mapping;
+
+  init[0] = 0x100U;
+  init[1] = 0xb1U;
+  init[2] = 0xb2U;
+  init[3] = 0xb3U;
+  REQUIRE(run_block(instance, image, init, &word, 1U, &log, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              reg(instance, 0U) == 0x10cU &&
+              count_kind(&log, MACHINE_EVENT_MAPPING) == 1U &&
+              count_kind(&log, MACHINE_EVENT_WRITE) == 3U,
+          "a low block store remaps once on its first word");
+  mapping = find_event(&log, MACHINE_EVENT_MAPPING, 0U);
+  REQUIRE(mapping != NULL && mapping->address == 0x100U,
+          "the first block word triggers the remap");
+  REQUIRE(word_at(instance, 0x100U) == 0U && word_at(instance, 0x104U) == 0xb2U &&
+              word_at(instance, 0x108U) == 0xb3U,
+          "the triggering word is discarded and the rest reach DRAM");
+}
+
+static void test_block_transfer(void) {
+  machine *instance;
+  uint8_t *image;
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  test_block_modes(instance, image);
+  test_block_forms(instance, image);
+  test_refused_block_transfers(instance, image);
+  test_failed_block_transfers(instance, image);
+  test_block_remap_store(instance, image);
+  free(image);
+  machine_destroy(instance);
+}
+
 #define SWEEP_SEED UINT32_C(0x2545f491)
 #define SWEEP_RANDOM_CASES 2048U
 #define SWEEP_FORCED_CASES 256U
@@ -2224,9 +2658,11 @@ static void test_decoder_sweep(void) {
   }
   for (index = 0U; index < SWEEP_FORCED_CASES; index += 1U) {
     uint32_t bits = xorshift32(&state);
-    /* LDM and STM. */
+    /* LDM and STM: the S bit must refuse, the whole space stays clean. */
     sweep_case(instance, image,
-               UINT32_C(0xe8000000) | (bits & UINT32_C(0x01ffffff)), index, 1);
+               UINT32_C(0xe8400000) | (bits & UINT32_C(0x01ffffff)), index, 1);
+    sweep_case(instance, image,
+               UINT32_C(0xe8000000) | (bits & UINT32_C(0x01ffffff)), index, 0);
     /* Coprocessor and SWI. */
     sweep_case(instance, image,
                UINT32_C(0xec000000) | (bits & UINT32_C(0x03ffffff)), index, 1);
@@ -2267,11 +2703,20 @@ int main(int argc, char **argv) {
     return export_config_fixture(argv[2], UINT32_C(0x01020000)) ? EXIT_SUCCESS
                                                                 : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-dram-entry") == 0) {
+    return export_dram_fixture(argv[2], DRAM_ENTRY) ? EXIT_SUCCESS
+                                                    : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-dram-stay") == 0) {
+    return export_dram_fixture(argv[2], DRAM_STAY) ? EXIT_SUCCESS
+                                                   : EXIT_FAILURE;
+  }
   if (argc != 1) {
     (void)fprintf(stderr,
                   "usage: boot_witness [--write-fixture PATH|--write-short PATH|"
                   "--write-remap-fault PATH|--write-loop PATH|--write-full-rom PATH|"
-                  "--write-config-remap PATH|--write-config-stop PATH]\n");
+                  "--write-config-remap PATH|--write-config-stop PATH|"
+                  "--write-dram-entry PATH|--write-dram-stay PATH]\n");
     return EXIT_FAILURE;
   }
 
@@ -2306,6 +2751,8 @@ int main(int argc, char **argv) {
   test_condition_field();
   test_data_processing();
   test_single_transfer();
+  test_dram_entry_guest();
+  test_block_transfer();
   test_decoder_sweep();
   if (failures != 0U) {
     (void)fprintf(stderr, "boot witness: %u assertion(s) failed\n", failures);

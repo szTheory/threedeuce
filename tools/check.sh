@@ -85,6 +85,8 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-full-rom "$task_dir/full-rom.bin"
   "$task_dir/boot_witness" --write-config-remap "$task_dir/config-remap.bin"
   "$task_dir/boot_witness" --write-config-stop "$task_dir/config-stop.bin"
+  "$task_dir/boot_witness" --write-dram-entry "$task_dir/dram-entry.bin"
+  "$task_dir/boot_witness" --write-dram-stay "$task_dir/dram-stay.bin"
 
   positive_output=$("$task_dir/trace-firmware" "$task_dir/authored.bin")
   repeat_output=$("$task_dir/trace-firmware" "$task_dir/authored.bin")
@@ -163,10 +165,37 @@ trace_smoke() {
     'admission ok' \
     'first-fetch tick=0 address=00000000 bus=ok' \
     'permanent-rom-fetch tick=1 address=03000010' \
+    'data-fault address=03300008' \
     'first-stop reason=data-unmapped stage=data-write tick=9 address=03000030' \
     'guest-work attempted=10' > "$task_dir/config-stop.expected"
   cmp "$task_dir/config-stop.expected" "$task_dir/config-stop.out"
   cmp "$task_dir/config-stop.expected" "$task_dir/config-stop-repeat.out"
+
+  "$task_dir/trace-firmware" "$task_dir/dram-entry.bin" > "$task_dir/dram-entry.out"
+  "$task_dir/trace-firmware" "$task_dir/dram-entry.bin" > "$task_dir/dram-entry-repeat.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'dram-entry tick=8 address=00000000' \
+    'data-fault address=03300008' \
+    'first-stop reason=data-unmapped stage=data-write tick=10 address=00000008' \
+    'guest-work attempted=11' > "$task_dir/dram-entry.expected"
+  cmp "$task_dir/dram-entry.expected" "$task_dir/dram-entry.out"
+  cmp "$task_dir/dram-entry.expected" "$task_dir/dram-entry-repeat.out"
+
+  "$task_dir/trace-firmware" "$task_dir/dram-stay.bin" > "$task_dir/dram-stay.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'first-stop reason=unsupported stage=decode tick=8 address=03000030' \
+    'guest-work attempted=9' > "$task_dir/dram-stay.expected"
+  cmp "$task_dir/dram-stay.expected" "$task_dir/dram-stay.out"
 
   if negative_output=$("$task_dir/trace-firmware" "$task_dir/short.bin"); then
     echo "short trace input unexpectedly admitted" >&2
