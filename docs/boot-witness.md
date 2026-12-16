@@ -2,9 +2,11 @@
 
 ## Authored fixture
 
-`fixtures/boot_image.h` is an original project-authored 512 KiB image. It
-contains no copied firmware or third-party code. Its sparse initializer
-zero-fills the image and writes these words as explicit big-endian bytes:
+`fixtures/boot_image.h` is an original 512 KiB image authored for the
+Threedeuce project. It contains no copied firmware or third-party code. Its
+sparse initializer zero-fills the image and writes these words as explicit
+big-endian bytes. This source-generated fixture has no external asset
+provenance; its authorship does not grant rights to OEM firmware:
 
 | Offset | Word | Purpose |
 | --- | --- | --- |

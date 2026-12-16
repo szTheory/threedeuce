@@ -402,12 +402,7 @@ machine_status machine_advance(machine *instance, uint64_t budget,
     instance->ticks += UINT64_C(1);
     used += UINT64_C(1);
     if (status != MACHINE_STATUS_OK) {
-      if (stage == MACHINE_STAGE_FETCH &&
-          status == MACHINE_STATUS_FETCH_UNMAPPED) {
-        set_terminal(instance, status, stage, tick, instruction_address);
-      } else {
-        set_terminal(instance, status, stage, tick, instruction_address);
-      }
+      set_terminal(instance, status, stage, tick, instruction_address);
       *out_stop = instance->terminal_stop;
       return status;
     }
