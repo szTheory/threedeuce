@@ -974,6 +974,87 @@ static uint32_t nz_flags(uint32_t value) {
          (value & UINT32_C(0x80000000));
 }
 
+/* Returns the shifted or rotated second operand. carry holds the CPSR carry
+   on entry and the shifter carry on return. The caller has refused the
+   register-shift forms that name R15. */
+static uint32_t shifter_operand(const machine *instance, uint32_t word,
+                                uint32_t instruction_address, int immediate,
+                                uint32_t *carry) {
+  uint32_t value;
+  uint32_t type;
+  uint32_t amount;
+  if (immediate) {
+    unsigned rotation = (unsigned)((word >> 8U) & UINT32_C(15)) * 2U;
+    value = rotate_right(word & UINT32_C(0xff), rotation);
+    if (rotation != 0U) {
+      *carry = value >> 31U;
+    }
+    return value;
+  }
+  value = register_value(instance, (unsigned)(word & UINT32_C(15)),
+                         instruction_address);
+  type = (word >> 5U) & UINT32_C(3);
+  if ((word & UINT32_C(0x10)) != UINT32_C(0)) {
+    amount = instance->registers[(word >> 8U) & UINT32_C(15)] & UINT32_C(0xff);
+    if (amount == UINT32_C(0)) {
+      return value;
+    }
+  } else {
+    amount = (word >> 7U) & UINT32_C(31);
+    if (amount == UINT32_C(0)) {
+      if (type == UINT32_C(0)) {
+        return value; /* LSL #0. */
+      }
+      if (type == UINT32_C(3)) {
+        uint32_t carry_in = *carry;
+        *carry = value & UINT32_C(1);
+        return (carry_in << 31U) | (value >> 1U); /* RRX. */
+      }
+      amount = UINT32_C(32); /* LSR #32 and ASR #32. */
+    }
+  }
+  /* amount is at least one here, and may exceed the register width. */
+  switch (type) {
+  case UINT32_C(0):
+    *carry = amount <= UINT32_C(32)
+                 ? (value >> (UINT32_C(32) - amount)) & UINT32_C(1)
+                 : UINT32_C(0);
+    return amount < UINT32_C(32) ? value << amount : UINT32_C(0);
+  case UINT32_C(1):
+    *carry = amount <= UINT32_C(32)
+                 ? (value >> (amount - UINT32_C(1))) & UINT32_C(1)
+                 : UINT32_C(0);
+    return amount < UINT32_C(32) ? value >> amount : UINT32_C(0);
+  case UINT32_C(2): {
+    uint32_t sign = value >> 31U;
+    if (amount >= UINT32_C(32)) {
+      *carry = sign;
+      return sign != UINT32_C(0) ? UINT32_MAX : UINT32_C(0);
+    }
+    *carry = (value >> (amount - UINT32_C(1))) & UINT32_C(1);
+    return (value >> amount) |
+           (sign != UINT32_C(0) ? ~(UINT32_MAX >> amount) : UINT32_C(0));
+  }
+  default:
+    value = rotate_right(value, (unsigned)(amount & UINT32_C(31)));
+    *carry = value >> 31U;
+    return value;
+  }
+}
+
+/* One adder serves every arithmetic operation. Subtraction supplies ~b, so
+   the carry out is the inverse of borrow. */
+static uint32_t add_with_carry(uint32_t a, uint32_t b, uint32_t carry_in,
+                               uint32_t *flags) {
+  uint64_t sum = (uint64_t)a + (uint64_t)b + (uint64_t)carry_in;
+  uint32_t result = (uint32_t)sum;
+  *flags = ((sum >> 32U) != UINT64_C(0) ? UINT32_C(0x20000000) : UINT32_C(0)) |
+           (((~(a ^ b) & (a ^ result)) >> 31U) != UINT32_C(0)
+                ? UINT32_C(0x10000000)
+                : UINT32_C(0));
+  return result;
+}
+
 static machine_status execute_data_processing(machine *instance, uint32_t word,
                                               uint32_t instruction_address) {
   uint32_t next_pc = instruction_address + UINT32_C(4);
@@ -982,70 +1063,96 @@ static machine_status execute_data_processing(machine *instance, uint32_t word,
   unsigned destination = (unsigned)((word >> 12U) & UINT32_C(15));
   int immediate = (word & UINT32_C(0x02000000)) != UINT32_C(0);
   int writes_flags = (word & UINT32_C(0x00100000)) != UINT32_C(0);
-  int is_subtract = opcode == UINT32_C(2) || opcode == UINT32_C(10);
+  int compare = opcode >= UINT32_C(8) && opcode <= UINT32_C(11);
+  int move = opcode == UINT32_C(13) || opcode == UINT32_C(15);
+  uint32_t old_carry =
+      (instance->cpsr_flags & UINT32_C(0x20000000)) != UINT32_C(0)
+          ? UINT32_C(1)
+          : UINT32_C(0);
+  uint32_t shifter_carry = old_carry;
+  uint32_t arithmetic_flags = UINT32_C(0);
+  int logical = 0;
   uint32_t operand2;
   uint32_t left;
   uint32_t result;
-  if (immediate) {
-    operand2 = rotate_right(word & UINT32_C(0xff),
-                            (unsigned)((word >> 8U) & UINT32_C(15)) * 2U);
-  } else {
-    unsigned source = (unsigned)(word & UINT32_C(15));
-    if ((word & UINT32_C(0xff0)) != UINT32_C(0) || source == 15U ||
-        register_n == 15U || destination == 15U) {
-      return MACHINE_STATUS_UNSUPPORTED;
-    }
-    operand2 = instance->registers[source];
+
+  /* Bits 7 and 4 together are the multiply, swap and halfword space. */
+  if (!immediate && (word & UINT32_C(0x90)) == UINT32_C(0x90)) {
+    return MACHINE_STATUS_UNSUPPORTED;
   }
+  if (!immediate && (word & UINT32_C(0x10)) != UINT32_C(0) &&
+      (register_n == 15U || destination == 15U ||
+       (word & UINT32_C(15)) == UINT32_C(15) ||
+       ((word >> 8U) & UINT32_C(15)) == UINT32_C(15))) {
+    return MACHINE_STATUS_UNSUPPORTED;
+  }
+  if ((compare && (!writes_flags || destination != 0U)) ||
+      (move && register_n != 0U) ||
+      (writes_flags && destination == 15U)) {
+    return MACHINE_STATUS_UNSUPPORTED;
+  }
+
+  operand2 = shifter_operand(instance, word, instruction_address, immediate,
+                             &shifter_carry);
   left = register_value(instance, register_n, instruction_address);
-  if (opcode == UINT32_C(13) && writes_flags != 0) {
-    return MACHINE_STATUS_UNSUPPORTED;
-  }
   switch (opcode) {
-  case UINT32_C(0):
-    if (writes_flags != 0 || register_n == 15U || destination == 15U) {
-      return MACHINE_STATUS_UNSUPPORTED;
-    }
+  case UINT32_C(0): /* AND */
+  case UINT32_C(8): /* TST */
     result = left & operand2;
+    logical = 1;
     break;
-  case UINT32_C(2):
-    result = left - operand2;
+  case UINT32_C(1): /* EOR */
+  case UINT32_C(9): /* TEQ */
+    result = left ^ operand2;
+    logical = 1;
     break;
-  case UINT32_C(4):
-    result = left + operand2;
+  case UINT32_C(2):  /* SUB */
+  case UINT32_C(10): /* CMP */
+    result = add_with_carry(left, ~operand2, UINT32_C(1), &arithmetic_flags);
     break;
-  case UINT32_C(8):
-    result = left & operand2;
-    writes_flags = 1;
+  case UINT32_C(3): /* RSB */
+    result = add_with_carry(operand2, ~left, UINT32_C(1), &arithmetic_flags);
     break;
-  case UINT32_C(10):
-    if (writes_flags == 0 || destination != 0U) {
-      return MACHINE_STATUS_UNSUPPORTED;
-    }
-    result = left - operand2;
+  case UINT32_C(4):  /* ADD */
+  case UINT32_C(11): /* CMN */
+    result = add_with_carry(left, operand2, UINT32_C(0), &arithmetic_flags);
     break;
-  case UINT32_C(13):
-    if (register_n != 0U) {
-      return MACHINE_STATUS_UNSUPPORTED;
-    }
+  case UINT32_C(5): /* ADC */
+    result = add_with_carry(left, operand2, old_carry, &arithmetic_flags);
+    break;
+  case UINT32_C(6): /* SBC */
+    result = add_with_carry(left, ~operand2, old_carry, &arithmetic_flags);
+    break;
+  case UINT32_C(7): /* RSC */
+    result = add_with_carry(operand2, ~left, old_carry, &arithmetic_flags);
+    break;
+  case UINT32_C(12): /* ORR */
+    result = left | operand2;
+    logical = 1;
+    break;
+  case UINT32_C(13): /* MOV */
     result = operand2;
+    logical = 1;
     break;
-  case UINT32_C(14):
-    if (writes_flags != 0) {
-      return MACHINE_STATUS_UNSUPPORTED;
-    }
+  case UINT32_C(14): /* BIC */
     result = left & ~operand2;
+    logical = 1;
     break;
-  default:
-    return MACHINE_STATUS_UNSUPPORTED;
+  default: /* MVN */
+    result = ~operand2;
+    logical = 1;
+    break;
   }
-  if (writes_flags != 0) {
-    instance->cpsr_flags = nz_flags(result);
-    if (is_subtract != 0 && left >= operand2) {
-      instance->cpsr_flags |= UINT32_C(0x20000000);
+  if (writes_flags) {
+    if (logical) {
+      /* Logical operations take C from the shifter and keep V. */
+      arithmetic_flags =
+          (shifter_carry != UINT32_C(0) ? UINT32_C(0x20000000) : UINT32_C(0)) |
+          (instance->cpsr_flags & UINT32_C(0x10000000));
     }
+    instance->cpsr_flags = nz_flags(result) | arithmetic_flags;
   }
-  if (opcode != UINT32_C(10) && opcode != UINT32_C(8)) {
+  if (!compare) {
     if (destination == 15U) {
       next_pc = result;
     } else {
