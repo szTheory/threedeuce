@@ -174,7 +174,7 @@ use this bounded procedure:
 
    The runner reads at most 1048577 bytes to detect oversized files,
    starts from cold reset, and allows
-   4096 attempted guest instructions. The 15-second Perl alarm bounds an
+   1000000 attempted guest instructions. The 15-second Perl alarm bounds an
    unexpected host-side hang separately from the guest work budget. `/usr/bin/time`
    reports host elapsed time independently. On the documented macOS host, the
    alarm probe returned status 142; this status is an observed platform
@@ -209,7 +209,7 @@ remain possible under that map.
 The first-stop tick is the zero-based attempted instruction where a guest
 fault occurs. `guest-work attempted` is the total attempt count, including a
 faulting attempt. For budget exhaustion, the stop tick and attempted count are
-both 4096 because all 4096 instructions completed. Neither value is host
+both 1000000 because all 1000000 instructions completed. Neither value is host
 elapsed time or a nominal clock count. Authored trace evidence does not stand
 in for a supplied-firmware result.
 

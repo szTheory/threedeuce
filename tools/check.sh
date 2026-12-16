@@ -138,8 +138,8 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'first-stop reason=budget stage=budget tick=4096 address=03000018' \
-    'guest-work attempted=4096' > "$task_dir/loop.expected"
+    'first-stop reason=budget stage=budget tick=1000000 address=03000018' \
+    'guest-work attempted=1000000' > "$task_dir/loop.expected"
   cmp "$task_dir/loop.expected" "$task_dir/loop.out"
 
   if negative_output=$("$task_dir/trace-firmware" "$task_dir/short.bin"); then

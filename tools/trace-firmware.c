@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define TRACE_BUDGET UINT64_C(4096)
+#define TRACE_BUDGET UINT64_C(1000000)
 
 typedef struct trace_state {
   int first_fetch_seen;
