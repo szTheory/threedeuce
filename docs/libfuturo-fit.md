@@ -11,12 +11,15 @@ GabbaBoy, Cogmaster, and the experimental Nesturbator package options.
 
 The normal FetchContent path fetched Nesturbator from its canonical origin and
 the SDK verified clean source at
-`2338608ab184f040620a30d17756f5e06a42d4e3`. The local disconnected fallback
-was not needed. If the fetch is unavailable or exceeds its 60-second bound,
-the driver can clone that exact object from `--nesturbator-checkout`, set the
-clone's origin to `https://github.com/szTheory/nesturbator.git`, and use
-`FETCHCONTENT_FULLY_DISCONNECTED=ON` from a fresh build directory. The driver
-does not set `FETCHCONTENT_SOURCE_DIR_NESTURBATOR`.
+`2338608ab184f040620a30d17756f5e06a42d4e3`. Recovery was also forced in a
+separate run with a temporary `git` wrapper on `PATH`. That wrapper rejected
+only `clone` or `fetch` calls containing the exact canonical Nesturbator URL
+and delegated every other Git command unchanged. The driver then used a fresh
+`source-build-local` directory, cloned the adjacent pinned object into its
+default `_deps/nesturbator-src` location, set its origin to the canonical URL,
+and passed the SDK's clean checkout, origin, and revision checks. No global
+Git configuration changed. The driver does not set
+`FETCHCONTENT_SOURCE_DIR_NESTURBATOR`.
 
 The tested target was Darwin arm64 with Apple Clang `21.0.0`
 (`clang-2100.1.1.101`) and CMake `4.4.3`. The C11 consumer compiles with
@@ -28,12 +31,12 @@ For the combined run, the installed public header matched the pinned source
 byte for byte. The installed package config and linked archives had these
 SHA-256 digests:
 
-| Installed artifact | SHA-256 |
-| --- | --- |
-| `include/libfuturo/libfuturo.h` | `f02dfea378c724a1ba752ec262604d2c937cb6140f155889e5314dcc18d4bc9c` |
-| `lib/cmake/libfuturo/libfuturoConfig.cmake` | `0c30ea1fd5462fb130fffa54b95b46b9c6c6a61aa8ec717cef7c447dd640d21e` |
-| `lib/liblibfuturo.a` | `6fbdc82de265cd49a5a753bc91e2baad6914be61ac157e8684144dcf0bd3800b` |
-| `lib/libnesturbator.a` | `38b5d508991e6bed15df0da60e1f8334455fcae66039888e13be58a3437a4cef` |
+| Installed artifact | Direct-fetch run | Forced-fallback run |
+| --- | --- | --- |
+| `include/libfuturo/libfuturo.h` | `f02dfea378c724a1ba752ec262604d2c937cb6140f155889e5314dcc18d4bc9c` | `f02dfea378c724a1ba752ec262604d2c937cb6140f155889e5314dcc18d4bc9c` |
+| `lib/cmake/libfuturo/libfuturoConfig.cmake` | `0c30ea1fd5462fb130fffa54b95b46b9c6c6a61aa8ec717cef7c447dd640d21e` | `0c30ea1fd5462fb130fffa54b95b46b9c6c6a61aa8ec717cef7c447dd640d21e` |
+| `lib/liblibfuturo.a` | `6fbdc82de265cd49a5a753bc91e2baad6914be61ac157e8684144dcf0bd3800b` | `0a0a6b3b24f267291ae98ce63792f2d164179ce3b8cc3411ab1339b4b62a9de8` |
+| `lib/libnesturbator.a` | `38b5d508991e6bed15df0da60e1f8334455fcae66039888e13be58a3437a4cef` | `39d86443a33e5387a96860a0270c26be2581a0276862c4b83aa5a6026322d859` |
 
 The temporary install retained the LibFuturo and Nesturbator license files.
 No shared prefix or neighboring checkout was written.
@@ -62,6 +65,22 @@ the moved prefix. CMake's compile-command record and link command contained
 the moved include directory and both moved archives, with no source-build or
 pre-move path references. The package's original license files remained in the
 temporary install.
+
+The successful recovery path was exercised with this process-local fetch
+failure control; the command used the ordinary optional local checkout and a
+temporary Git wrapper that failed only the pinned upstream fetch:
+
+```sh
+PATH="$TASK_GIT_WRAPPER:$PATH" \
+  tools/probe-libfuturo.sh --checkout ../libfuturo \
+    --nesturbator-checkout ../nesturbator
+```
+
+`TASK_GIT_WRAPPER` was task-owned, rejected only `clone` or `fetch` with the
+exact canonical Nesturbator URL, and delegated other Git commands. This run
+reported `dependency=disconnected-local-clone`; the normal combined run
+reported `dependency=origin-fetch`. Both source and installed consumers
+passed and produced identical reports.
 
 The same consumer report, including its runtime build ID, was byte-identical
 for the source and relocated installed routes. Both wrong-expectation controls

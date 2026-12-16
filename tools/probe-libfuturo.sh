@@ -224,7 +224,8 @@ configure_source() {
 }
 
 build_source_route() {
-  local build_dir="$1"
+  local initial_build_dir="$1"
+  local build_dir="$initial_build_dir"
   local dependency_mode="$2"
   local configure_status=0
   if [[ "$dependency_mode" == "origin-fetch" ]]; then
@@ -237,6 +238,7 @@ build_source_route() {
            'Failed to clone|Could not connect|Could not resolve|unable to access|Connection timed out|RPC failed|early EOF|failed to fetch|could not read Username|Failed to download|clone of .*failed' \
            "$build_dir.configure.log"; then
         printf 'RECOVERY stage=source-configure action=local-pinned-clone\n'
+        build_dir="${initial_build_dir}-local"
         prepare_local_dependency "$build_dir"
         configure_source "$build_dir" 1 ||
           stage_failure source-configure-local "$?" \
@@ -253,6 +255,8 @@ build_source_route() {
       stage_failure source-configure-local "$?" "$build_dir.configure.log"
     source_mode="disconnected-local-clone"
   fi
+
+  source_build="$build_dir"
 
   run_bounded "$BUILD_SECONDS" "$build_dir.build.log" \
     cmake --build "$build_dir" --parallel ||
