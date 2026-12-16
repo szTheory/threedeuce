@@ -850,6 +850,18 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     return MACHINE_STATUS_UNSUPPORTED;
   }
 
+  /* AL MOV Rd, Rm with LSL #0 and S clear. PC operands need separate rules. */
+  if ((word & UINT32_C(0xffff0ff0)) == UINT32_C(0xe1a00000)) {
+    unsigned source = (unsigned)(word & UINT32_C(0xf));
+    destination = (unsigned)((word >> 12U) & UINT32_C(0xf));
+    if (source == 15U || destination == 15U) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    instance->registers[destination] = instance->registers[source];
+    instance->pc = next_pc;
+    return MACHINE_STATUS_OK;
+  }
+
   /* Data-processing immediate operations used by the authored device tests. */
   if ((word & UINT32_C(0x0e000000)) == UINT32_C(0x02000000)) {
     if (condition != UINT32_C(0xe)) {

@@ -323,6 +323,59 @@ static void test_admission_and_owned_firmware(void) {
   machine_destroy(instance);
 }
 
+static void test_register_mov(void) {
+  static const uint32_t refused[] = {
+      UINT32_C(0xe1a03080), /* MOV with LSL #1. */
+      UINT32_C(0xe1b03000), /* MOVS. */
+      UINT32_C(0xe1a0300f), /* PC as source. */
+      UINT32_C(0xe1a0f000), /* PC as destination. */
+  };
+  machine *instance = NULL;
+  uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, 1U);
+  machine_stop stop;
+  uint32_t value;
+  size_t i;
+
+  REQUIRE(image != NULL, "register MOV fixture allocation");
+  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK,
+          "register MOV machine");
+  if (image == NULL || instance == NULL) {
+    free(image);
+    machine_destroy(instance);
+    return;
+  }
+  put_be32(image, 0U, UINT32_C(0xe3a0005a)); /* MOV r0, #0x5a. */
+  put_be32(image, 4U, UINT32_C(0xe350005a)); /* CMP r0, #0x5a sets Z. */
+  put_be32(image, 8U, UINT32_C(0xe1a03000)); /* MOV r3, r0. */
+  put_be32(image, 12U, UINT32_C(0x0a000000)); /* BEQ to 0x14. */
+  put_be32(image, 16U, UINT32_C(0xef000000)); /* Failure stop. */
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "register MOV fixture admission");
+  REQUIRE(machine_advance(instance, 4U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET && stop.cpu_address == UINT32_C(0x14),
+          "register MOV advances and preserves flags for the following branch");
+  REQUIRE(machine_read_register(instance, 3U, &value) == MACHINE_STATUS_OK &&
+              value == UINT32_C(0x5a),
+          "register MOV copies a nonzero value");
+  for (i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i) {
+    put_be32(image, 8U, refused[i]);
+    REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+                MACHINE_STATUS_OK,
+            "unsupported MOV fixture admission");
+    REQUIRE(machine_advance(instance, 4U, NULL, NULL, &stop) ==
+                MACHINE_STATUS_UNSUPPORTED &&
+                stop.stage == MACHINE_STAGE_DECODE && stop.tick == 2U &&
+                stop.cpu_address == 8U,
+            "unsupported MOV form stops before execution");
+    REQUIRE(machine_read_register(instance, 3U, &value) == MACHINE_STATUS_OK &&
+                value == 0U,
+            "refused MOV does not write the destination");
+  }
+  free(image);
+  machine_destroy(instance);
+}
+
 static void test_first_stops_and_budgets(void) {
   machine *instance = NULL;
   uint8_t *generated;
@@ -530,7 +583,7 @@ static void test_instances_and_edges(void) {
       UINT32_C(0xeb000000), UINT32_C(0xe590f000), UINT32_C(0xf3a00000),
       UINT32_C(0xe5101000), UINT32_C(0xe5d0f000)};
   static const machine_status edge_statuses[] = {
-      MACHINE_STATUS_UNSUPPORTED, MACHINE_STATUS_UNSUPPORTED,
+      MACHINE_STATUS_BUDGET, MACHINE_STATUS_UNSUPPORTED,
       MACHINE_STATUS_DATA_UNALIGNED, MACHINE_STATUS_UNSUPPORTED,
       MACHINE_STATUS_BUDGET, MACHINE_STATUS_BUDGET, MACHINE_STATUS_UNSUPPORTED,
       MACHINE_STATUS_BUDGET, MACHINE_STATUS_UNSUPPORTED,
@@ -748,6 +801,7 @@ int main(int argc, char **argv) {
   test_positive_and_reset();
   test_admission_and_owned_firmware();
   test_full_rom_mapping();
+  test_register_mov();
   test_first_stops_and_budgets();
   test_mapping_sensitive_negative();
   test_upper_low_window_write();

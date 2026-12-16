@@ -60,6 +60,8 @@ The implemented ARM60 subset is:
   Rotated immediates use ARM's 32-bit rotate-right rule, with rotate-by-zero
   handled explicitly. `MOV pc, #imm` performs the supported absolute PC
   transfer.
+- AL register `MOV` with an unshifted source and the S bit clear. Both
+  operands are general-purpose registers R0–R14, and the flags are preserved.
 - AL immediate word `LDR` and `STR`, pre-indexed, incrementing, and without
   writeback. PC-relative literal loads use the ARM PC operand of instruction
   address plus eight, with a 12-bit offset. `LDR pc` and PC-based literal
