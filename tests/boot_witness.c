@@ -595,7 +595,7 @@ static void test_madam_revision_diagnostic_write(void) {
   put_be32(image, 0U, UINT32_C(0xe59f1008));  /* LDR r1, [pc, #8]. */
   put_be32(image, 4U, UINT32_C(0xe3a020a5));  /* MOV r2, #0xa5. */
   put_be32(image, 8U, UINT32_C(0xe5812000));  /* STR r2, [r1]. */
-  put_be32(image, 12U, UINT32_C(0xe5812004)); /* STR r2, [r1, #4]. */
+  put_be32(image, 12U, UINT32_C(0xe5812008)); /* STR r2, [r1, #8]. */
   put_be32(image, 16U, UINT32_C(0x03300000));
   REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
               MACHINE_STATUS_OK,
@@ -901,10 +901,9 @@ static void test_mapping_sensitive_negative(void) {
   REQUIRE(!positive,
           "same fixed positive predicate rejects changed mapping");
   REQUIRE(machine_advance(instance, UINT64_C(8), NULL, NULL, &stop) ==
-              MACHINE_STATUS_UNSUPPORTED,
-          "changed mapping preserves first terminal stop");
-  REQUIRE(stop.stage == MACHINE_STAGE_DECODE && stop.tick == UINT64_C(7) &&
-              stop.cpu_address == UINT32_C(0x100),
+              MACHINE_STATUS_BUDGET,
+          "changed replay runs on through zeroed DRAM");
+  REQUIRE(stop.tick == UINT64_C(16) && stop.cpu_address == UINT32_C(0x124),
           "changed replay loses RAM instruction");
   mapping = find_event(&log, MACHINE_EVENT_MAPPING, 0U);
   REQUIRE(mapping != NULL && mapping->tick == UINT64_C(4),
@@ -1175,6 +1174,293 @@ static int export_loop_fixture(const char *path) {
   return okay;
 }
 
+/* Authored configuration path: read the MADAM revision, choose a
+   configuration offset with a register compare and conditional moves, write
+   both configuration words, then store to address zero. */
+static void build_config_image(uint8_t *image, uint32_t compared) {
+  static const uint32_t program[] = {
+      UINT32_C(0xe59f1048), /* 0x10 LDR r1, =MADAM base. */
+      UINT32_C(0xe5912000), /* 0x14 LDR r2, [r1]. */
+      UINT32_C(0xe3c22001), /* 0x18 BIC r2, r2, #1. */
+      UINT32_C(0xe59f3040), /* 0x1c LDR r3, =compared value. */
+      UINT32_C(0xe1520003), /* 0x20 CMP r2, r3. */
+      UINT32_C(0x03a04008), /* 0x24 MOVEQ r4, #8. */
+      UINT32_C(0x13a04004), /* 0x28 MOVNE r4, #4. */
+      UINT32_C(0xe3a05052), /* 0x2c MOV r5, #0x52. */
+      UINT32_C(0xe7815004), /* 0x30 STR r5, [r1, r4]. */
+      UINT32_C(0xe59f6028), /* 0x34 LDR r6, =SLTime value. */
+      UINT32_C(0xe581600c), /* 0x38 STR r6, [r1, #12]. */
+      UINT32_C(0xe3a00000), /* 0x3c MOV r0, #0. */
+      UINT32_C(0xe5800000), /* 0x40 STR r0, [r0]. */
+      UINT32_C(0xe5917004), /* 0x44 LDR r7, [r1, #4]. */
+      UINT32_C(0xef000000), /* 0x48 SWI. */
+  };
+  size_t index;
+  put_be32(image, 0x00U, UINT32_C(0xe59ff000)); /* LDR pc, [pc]. */
+  put_be32(image, 0x08U, UINT32_C(0x03000010));
+  for (index = 0U; index < sizeof(program) / sizeof(program[0]); index += 1U) {
+    put_be32(image, 0x10U + index * 4U, program[index]);
+  }
+  put_be32(image, 0x60U, UINT32_C(0x03300000));
+  put_be32(image, 0x64U, compared);
+  put_be32(image, 0x68U, UINT32_C(0x00178906));
+}
+
+static int export_config_fixture(const char *path, uint32_t compared) {
+  uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, (size_t)1);
+  int okay;
+  if (image == NULL) {
+    return 0;
+  }
+  build_config_image(image, compared);
+  okay = write_bytes(path, image, BOOT_IMAGE_SIZE);
+  free(image);
+  return okay;
+}
+
+static uint32_t reg(const machine *instance, unsigned index) {
+  uint32_t value = UINT32_C(0xdeadbeef);
+  REQUIRE(machine_read_register(instance, index, &value) == MACHINE_STATUS_OK,
+          "register read");
+  return value;
+}
+
+static uint32_t word_at(const machine *instance, uint32_t address) {
+  uint32_t value = UINT32_C(0xdeadbeef);
+  REQUIRE(machine_inspect_word(instance, address, &value) == MACHINE_STATUS_OK,
+          "word inspection");
+  return value;
+}
+
+/* Allocates a zeroed authored ROM and a machine for one test function. */
+static int open_fixture(machine **instance, uint8_t **image) {
+  *instance = NULL;
+  *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, (size_t)1);
+  REQUIRE(*image != NULL, "fixture allocation");
+  REQUIRE(machine_create(instance) == MACHINE_STATUS_OK, "fixture machine");
+  if (*image == NULL || *instance == NULL) {
+    free(*image);
+    machine_destroy(*instance);
+    return 0;
+  }
+  return 1;
+}
+
+static void load_fixture(machine *instance, const uint8_t *image) {
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "fixture admission");
+}
+
+static void test_config_to_remap(void) {
+  machine *instance;
+  uint8_t *image;
+  machine_stop stop;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  build_config_image(image, UINT32_C(0x01010000));
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 32U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_UNSUPPORTED &&
+              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 15U &&
+              stop.cpu_address == UINT32_C(0x03000048),
+          "the configuration path reaches its final stop after the remap");
+  REQUIRE(reg(instance, 2U) == UINT32_C(0x01020000),
+          "the compared register holds the revision");
+  REQUIRE(reg(instance, 4U) == 4U, "conditional moves select offset 4");
+  REQUIRE(reg(instance, 7U) == UINT32_C(0x52), "MSYSBits reads back");
+  REQUIRE(machine_current_mapping(instance) == MACHINE_MAPPING_LOW_DRAM &&
+              word_at(instance, UINT32_C(0x03300004)) == UINT32_C(0x52) &&
+              word_at(instance, UINT32_C(0x0330000c)) == UINT32_C(0x00178906),
+          "both configuration words are stored before the remap");
+
+  build_config_image(image, UINT32_C(0x01020000));
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 32U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_DATA_UNMAPPED &&
+              stop.stage == MACHINE_STAGE_DATA_WRITE && stop.tick == 9U &&
+              stop.cpu_address == UINT32_C(0x03000030),
+          "the offset 8 control stops at the store");
+  REQUIRE(reg(instance, 4U) == 8U &&
+              machine_current_mapping(instance) == MACHINE_MAPPING_LOW_ROM &&
+              word_at(instance, UINT32_C(0x03300004)) == UINT32_C(0x29),
+          "the offset 8 control changes neither mapping nor MSYSBits");
+  free(image);
+  machine_destroy(instance);
+}
+
+static void build_store_pair(uint8_t *image, uint32_t address, uint32_t first,
+                             uint32_t second) {
+  put_be32(image, 0U, UINT32_C(0xe59f1018));  /* LDR r1, =address. */
+  put_be32(image, 4U, UINT32_C(0xe59f2018));  /* LDR r2, =first. */
+  put_be32(image, 8U, UINT32_C(0xe5812000));  /* STR r2, [r1]. */
+  put_be32(image, 12U, UINT32_C(0xe59f2014)); /* LDR r2, =second. */
+  put_be32(image, 16U, UINT32_C(0xe5812000)); /* STR r2, [r1]. */
+  put_be32(image, 32U, address);
+  put_be32(image, 36U, first);
+  put_be32(image, 40U, second);
+}
+
+static void test_madam_configuration(void) {
+  static const struct {
+    uint32_t address;
+    uint32_t accepted;
+    uint32_t refused;
+  } pairs[] = {
+      {0x03300004U, 0x00000052U, 0x00000028U}, /* VRAM field 0. */
+      {0x03300004U, 0x00000009U, 0x0000002bU}, /* VRAM field 3. */
+      {0x03300004U, 0x00000001U, 0x0000002cU}, /* VRAM field 4. */
+      {0x03300004U, 0x0000004aU, 0x00000069U}, /* First set field 3. */
+      {0x03300004U, 0x00000029U, 0x00000039U}, /* Second set field 3. */
+      {0x03300004U, 0x00000052U, 0x000000a9U}, /* Bit 7. */
+      {0x03300004U, 0x00000052U, 0x00000229U}, /* Bit 9. */
+      {0x03300004U, 0x00000052U, 0x00010029U}, /* Bit 16. */
+      {0x03300004U, 0x00000052U, 0x80000029U}, /* Bit 31. */
+      {0x0330000cU, 0x00178906U, 0x00800000U},
+      {0x0330000cU, 0x007fffffU, 0x01000000U},
+      {0x0330000cU, 0x00000000U, 0xffffffffU},
+  };
+  static const uint32_t refused_accesses[][2] = {
+      {0x03300008U, 0xe5912000U}, /* LDR at MCTL. */
+      {0x03300008U, 0xe5812000U}, /* STR at MCTL. */
+      {0x03300004U, 0xe5d12000U}, /* LDRB. */
+      {0x03300004U, 0xe5c12000U}, /* STRB. */
+      {0x0330000cU, 0xe5d12000U},
+      {0x0330000cU, 0xe5c12000U},
+  };
+  machine *instance;
+  uint8_t *image;
+  machine_stop stop;
+  size_t index;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  load_fixture(instance, image);
+  REQUIRE(word_at(instance, UINT32_C(0x03300000)) == UINT32_C(0x01020000),
+          "the revision word identifies the modeled MADAM");
+  for (index = 0U; index < sizeof(pairs) / sizeof(pairs[0]); index += 1U) {
+    build_store_pair(image, pairs[index].address, pairs[index].accepted,
+                     pairs[index].refused);
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 8U, NULL, NULL, &stop) ==
+                    MACHINE_STATUS_DATA_UNMAPPED &&
+                stop.stage == MACHINE_STAGE_DATA_WRITE &&
+                stop.cpu_address == 16U,
+            "a refused configuration value stops at data-write");
+    REQUIRE(word_at(instance, pairs[index].address) == pairs[index].accepted,
+            "a refused configuration value preserves the previous word");
+    REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK &&
+                word_at(instance, UINT32_C(0x03300004)) == UINT32_C(0x29) &&
+                word_at(instance, UINT32_C(0x0330000c)) ==
+                    UINT32_C(0x007fffff),
+            "a cold reset restores both configuration words");
+  }
+  for (index = 0U;
+       index < sizeof(refused_accesses) / sizeof(refused_accesses[0]);
+       index += 1U) {
+    (void)memset(image, 0, BOOT_IMAGE_SIZE);
+    put_be32(image, 0U, UINT32_C(0xe59f1018)); /* LDR r1, =address. */
+    put_be32(image, 4U, refused_accesses[index][1]);
+    put_be32(image, 32U, refused_accesses[index][0]);
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 2U, NULL, NULL, &stop) ==
+                    MACHINE_STATUS_DATA_UNMAPPED &&
+                stop.cpu_address == 4U && reg(instance, 2U) == 0U,
+            "MCTL and byte access to the configuration words stop");
+  }
+  free(image);
+  machine_destroy(instance);
+}
+
+static void test_condition_field(void) {
+  /* One flag vector that passes and one that fails for EQ through LE. */
+  static const uint32_t vectors[14][2] = {
+      {0x40000000U, 0x00000000U}, {0x00000000U, 0x40000000U},
+      {0x20000000U, 0x00000000U}, {0x00000000U, 0x20000000U},
+      {0x80000000U, 0x00000000U}, {0x00000000U, 0x80000000U},
+      {0x10000000U, 0x00000000U}, {0x00000000U, 0x10000000U},
+      {0x20000000U, 0x60000000U}, {0x60000000U, 0x20000000U},
+      {0x90000000U, 0x80000000U}, {0x80000000U, 0x90000000U},
+      {0x00000000U, 0x40000000U}, {0x40000000U, 0x00000000U},
+  };
+  /* Each runs with Z set under NE, so none of them may have an effect. */
+  static const uint32_t skipped[] = {
+      0x1129f006U, /* MSR CPSR, r6 would clear Z. */
+      0x1169f004U, /* MSR SPSR, r4. */
+      0x114f7000U, /* MRS r7, SPSR. */
+      0x11b0f00eU, /* MOVS pc, lr. */
+      0x1f000000U, /* SWI. */
+      0x10070392U, /* MUL r7, r2, r3. */
+  };
+  machine *instance;
+  uint8_t *image;
+  machine_stop stop;
+  uint32_t condition;
+  uint32_t passes;
+  size_t index;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  put_be32(image, 0U, UINT32_C(0xe59f4008)); /* LDR r4, =flags. */
+  put_be32(image, 4U, UINT32_C(0xe129f004)); /* MSR CPSR, r4. */
+  for (condition = 0U; condition < 15U; condition += 1U) {
+    for (passes = 0U; passes < 2U; passes += 1U) {
+      uint32_t flags = 0U;
+      uint32_t expected = 1U;
+      if (condition < 14U) {
+        flags = vectors[condition][passes == 0U ? 1 : 0];
+        expected = passes;
+      }
+      put_be32(image, 8U, (condition << 28U) | UINT32_C(0x03a05001));
+      put_be32(image, 16U, flags | UINT32_C(0xd3));
+      load_fixture(instance, image);
+      REQUIRE(machine_advance(instance, 3U, NULL, NULL, &stop) ==
+                      MACHINE_STATUS_BUDGET &&
+                  stop.cpu_address == 12U && reg(instance, 5U) == expected,
+              "a condition gates the marker move");
+    }
+  }
+  put_be32(image, 8U, UINT32_C(0xf3a05001));
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 3U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_UNSUPPORTED &&
+              stop.stage == MACHINE_STAGE_DECODE && stop.cpu_address == 8U &&
+              reg(instance, 5U) == 0U,
+          "condition 1111 stops at decode");
+
+  (void)memset(image, 0, BOOT_IMAGE_SIZE);
+  put_be32(image, 0U, UINT32_C(0xe59f4018));  /* LDR r4, =Z set. */
+  put_be32(image, 4U, UINT32_C(0xe59f6018));  /* LDR r6, =flags clear. */
+  put_be32(image, 8U, UINT32_C(0xe129f004));  /* MSR CPSR, r4. */
+  put_be32(image, 16U, UINT32_C(0x03a05001)); /* MOVEQ r5, #1. */
+  put_be32(image, 20U, UINT32_C(0xe14f7000)); /* MRS r7, SPSR. */
+  put_be32(image, 32U, UINT32_C(0x400000d3));
+  put_be32(image, 36U, UINT32_C(0x000000d3));
+  for (index = 0U; index < sizeof(skipped) / sizeof(skipped[0]); index += 1U) {
+    put_be32(image, 12U, skipped[index]);
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 4U, NULL, NULL, &stop) ==
+                    MACHINE_STATUS_BUDGET &&
+                stop.cpu_address == 16U,
+            "a skipped instruction only advances the program counter");
+    REQUIRE(machine_advance(instance, 2U, NULL, NULL, &stop) ==
+                    MACHINE_STATUS_UNSUPPORTED &&
+                stop.cpu_address == 20U,
+            "a skipped instruction leaves SPSR uninitialized");
+    REQUIRE(reg(instance, 4U) == UINT32_C(0x400000d3) &&
+                reg(instance, 5U) == 1U &&
+                reg(instance, 6U) == UINT32_C(0xd3) &&
+                reg(instance, 7U) == 0U && reg(instance, 14U) == 0U,
+            "a skipped instruction changes no register or flag");
+  }
+  free(image);
+  machine_destroy(instance);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--write-fixture") == 0) {
     return export_fixture(argv[2], BOOT_IMAGE_SIZE) ? EXIT_SUCCESS
@@ -1196,10 +1482,19 @@ int main(int argc, char **argv) {
     free(image);
     return okay ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-config-remap") == 0) {
+    return export_config_fixture(argv[2], UINT32_C(0x01010000)) ? EXIT_SUCCESS
+                                                                : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-config-stop") == 0) {
+    return export_config_fixture(argv[2], UINT32_C(0x01020000)) ? EXIT_SUCCESS
+                                                                : EXIT_FAILURE;
+  }
   if (argc != 1) {
     (void)fprintf(stderr,
                   "usage: boot_witness [--write-fixture PATH|--write-short PATH|"
-                  "--write-remap-fault PATH|--write-loop PATH|--write-full-rom PATH]\n");
+                  "--write-remap-fault PATH|--write-loop PATH|--write-full-rom PATH|"
+                  "--write-config-remap PATH|--write-config-stop PATH]\n");
     return EXIT_FAILURE;
   }
 
@@ -1228,6 +1523,9 @@ int main(int argc, char **argv) {
   test_mapping_sensitive_negative();
   test_upper_low_window_write();
   test_instances_and_edges();
+  test_config_to_remap();
+  test_madam_configuration();
+  test_condition_field();
   if (failures != 0U) {
     (void)fprintf(stderr, "boot witness: %u assertion(s) failed\n", failures);
     return EXIT_FAILURE;

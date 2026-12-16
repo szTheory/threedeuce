@@ -83,6 +83,8 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-remap-fault "$task_dir/remap-fault.bin"
   "$task_dir/boot_witness" --write-loop "$task_dir/loop.bin"
   "$task_dir/boot_witness" --write-full-rom "$task_dir/full-rom.bin"
+  "$task_dir/boot_witness" --write-config-remap "$task_dir/config-remap.bin"
+  "$task_dir/boot_witness" --write-config-stop "$task_dir/config-stop.bin"
 
   positive_output=$("$task_dir/trace-firmware" "$task_dir/authored.bin")
   repeat_output=$("$task_dir/trace-firmware" "$task_dir/authored.bin")
@@ -94,8 +96,8 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'first-stop reason=unsupported stage=decode tick=8 address=00000104' \
-    'guest-work attempted=9' > "$task_dir/positive.expected"
+    'first-stop reason=fetch-unmapped stage=fetch tick=786375 address=00300000' \
+    'guest-work attempted=786376' > "$task_dir/positive.expected"
   cmp "$task_dir/positive.expected" "$task_dir/positive.out"
   cmp "$task_dir/positive.expected" "$task_dir/repeat.out"
   case "$positive_output" in
@@ -141,6 +143,30 @@ trace_smoke() {
     'first-stop reason=budget stage=budget tick=1000000 address=03000018' \
     'guest-work attempted=1000000' > "$task_dir/loop.expected"
   cmp "$task_dir/loop.expected" "$task_dir/loop.out"
+
+  "$task_dir/trace-firmware" "$task_dir/config-remap.bin" > "$task_dir/config-remap.out"
+  "$task_dir/trace-firmware" "$task_dir/config-remap.bin" > "$task_dir/config-remap-repeat.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=13 instruction=03000040 address=00000000' \
+    'post-remap-fetch tick=14 address=03000044' \
+    'first-stop reason=unsupported stage=decode tick=15 address=03000048' \
+    'guest-work attempted=16' > "$task_dir/config-remap.expected"
+  cmp "$task_dir/config-remap.expected" "$task_dir/config-remap.out"
+  cmp "$task_dir/config-remap.expected" "$task_dir/config-remap-repeat.out"
+
+  "$task_dir/trace-firmware" "$task_dir/config-stop.bin" > "$task_dir/config-stop.out"
+  "$task_dir/trace-firmware" "$task_dir/config-stop.bin" > "$task_dir/config-stop-repeat.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'first-stop reason=data-unmapped stage=data-write tick=9 address=03000030' \
+    'guest-work attempted=10' > "$task_dir/config-stop.expected"
+  cmp "$task_dir/config-stop.expected" "$task_dir/config-stop.out"
+  cmp "$task_dir/config-stop.expected" "$task_dir/config-stop-repeat.out"
 
   if negative_output=$("$task_dir/trace-firmware" "$task_dir/short.bin"); then
     echo "short trace input unexpectedly admitted" >&2
