@@ -198,6 +198,9 @@ static int run_probe(int wrong_video, int wrong_audio) {
           "media", "imported-bytes");
   REQUIRE(media_info.guest_generation == 0U, "media", "import-not-guest-write");
 
+  input.buttons = UINT32_C(1);
+  status = lf_set_input(instance, &input);
+  REQUIRE_STATUS(status, LF_OK, "advance-zero", "set-pending-input");
   run_request = (lf_run_request){.struct_size = sizeof(run_request),
                                  .work_units = 0U,
                                  .video_data = NULL,
@@ -216,6 +219,9 @@ static int run_probe(int wrong_video, int wrong_audio) {
               run_result.audio_produced_samples == 0U,
           "advance-zero", "zero-work-metadata");
 
+  input.buttons = UINT32_C(0);
+  status = lf_set_input(instance, &input);
+  REQUIRE_STATUS(status, LF_OK, "input", "restore-idle-input");
   (void)memcpy(video, video_sentinel, sizeof(video));
   (void)memcpy(audio, audio_sentinel, sizeof(audio));
   run_request = (lf_run_request){.struct_size = sizeof(run_request),

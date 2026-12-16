@@ -362,7 +362,7 @@ if ((source_only == 0)); then
     printf 'FAIL stage=package-install check=header-missing\n' >&2
     exit 1
   }
-  cmp -s "$checkout_root/include/libfuturo/libfuturo.h" \
+  cmp -s "$task_root/sdk/include/libfuturo/libfuturo.h" \
     "$prefix_before/include/libfuturo/libfuturo.h" || {
     printf 'FAIL stage=package-install check=header-not-source-identical\n' >&2
     exit 1

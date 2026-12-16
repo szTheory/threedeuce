@@ -45,6 +45,8 @@ The provider has three cooked 2048-byte sectors: LBA 0 ascending bytes, LBA 1 th
 
 Media admission accepts a nonzero whole-sector extent with at most `2^24` sectors and a caller-owned synchronous provider. The provider receives a checked LBA and private 2048-byte scratch span; it must not retain scratch or re-enter the machine. The machine copies only a full successful response, then raises CLIO completion. Reset clears transient command/DMA/deadline/IRQ state but retains the attachment. Invalid attachment preserves current media and guest tick.
 
+The preview XBus poll word at `0x03400540` exposes the modeled sector state, with busy value 3 and completion value 4. Byte reads use the same big-endian word, so both the full word and the least significant byte report the same state. The guest regression checks these values before and after the scheduled copy.
+
 The bounded model accepts only device zero and this seven-byte one-sector READ. XBus select/FIFO/status locations are modeled apertures; status at `0x03400540` reports local sector outcome, while the CLIO bit is the guest-visible success signal. Length is bytes. Completion occurs at the 17th work boundary after the DMA length store, 16 additional committed-work boundaries; this is deterministic preview timing, not measured drive latency.
 
 Tests distinguish incomplete, malformed, out-of-track, invalid DMA, in-flight, complete, short-provider, and provider-failure outcomes. They check missing fresh address/length, zero address only when explicitly written, untouched RAM after failed scratch writes, and success→ack→reselect→command without fresh DMA. The latter cannot call the provider, reuse the old destination, or retain a stale IRQ.

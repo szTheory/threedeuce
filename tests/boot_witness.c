@@ -505,6 +505,20 @@ static void test_upper_low_window_write(void) {
               mapping->instruction_address == UINT32_C(0x00000004) &&
               mapping->address == UINT32_C(0x00080000),
           "upper-window remap event is explicit");
+  put_be32(generated, (size_t)4, UINT32_C(0xe5c01000));
+  REQUIRE(machine_load_firmware(instance, generated, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "byte-triggered upper-window fixture admission");
+  (void)memset(&log, 0, sizeof(log));
+  REQUIRE(machine_advance(instance, UINT64_C(2), observe, &log, &stop) ==
+              MACHINE_STATUS_BUDGET,
+          "upper-window guest byte store is executed");
+  mapping = find_event(&log, MACHINE_EVENT_MAPPING, 0U);
+  REQUIRE(mapping != NULL && mapping->tick == UINT64_C(1) &&
+              mapping->address == UINT32_C(0x00080000) &&
+              mapping->mapping_before == MACHINE_MAPPING_LOW_ROM &&
+              mapping->mapping_after == MACHINE_MAPPING_LOW_DRAM,
+          "byte-triggered remap is observed with the same mapping transition");
   (void)free(generated);
   machine_destroy(instance);
 }
@@ -514,7 +528,7 @@ static void test_instances_and_edges(void) {
       UINT32_C(0xe1a00000), UINT32_C(0xe3b00000), UINT32_C(0xe5901001),
       UINT32_C(0xe5b01000), UINT32_C(0xe5911000), UINT32_C(0xea000000),
       UINT32_C(0xeb000000), UINT32_C(0xe590f000), UINT32_C(0xf3a00000),
-      UINT32_C(0xe5101000), UINT32_C(0xe5d01000)};
+      UINT32_C(0xe5101000), UINT32_C(0xe5d0f000)};
   static const machine_status edge_statuses[] = {
       MACHINE_STATUS_UNSUPPORTED, MACHINE_STATUS_UNSUPPORTED,
       MACHINE_STATUS_DATA_UNALIGNED, MACHINE_STATUS_UNSUPPORTED,

@@ -282,11 +282,7 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_XBUS_POLL) {
-    *out_value = instance->sector_result == MACHINE_SECTOR_IN_FLIGHT
-                     ? UINT32_C(0x00000001)
-                     : (instance->sector_result == MACHINE_SECTOR_COMPLETE
-                            ? UINT32_C(0x00000003)
-                            : (uint32_t)instance->sector_result);
+    *out_value = (uint32_t)instance->sector_result;
     return MACHINE_STATUS_OK;
   }
   return MACHINE_STATUS_DATA_UNMAPPED;
@@ -518,8 +514,10 @@ static machine_status read_byte_at(const machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   if (address >= MACHINE_XBUS_POLL &&
-      address - MACHINE_XBUS_POLL < UINT32_C(64)) {
-    *out_value = (uint8_t)instance->sector_result;
+      address - MACHINE_XBUS_POLL < UINT32_C(4)) {
+    unsigned shift = (unsigned)(UINT32_C(3) -
+                                (address - MACHINE_XBUS_POLL)) * 8U;
+    *out_value = (uint8_t)((uint32_t)instance->sector_result >> shift);
     return MACHINE_STATUS_OK;
   }
   return MACHINE_STATUS_DATA_UNMAPPED;
@@ -920,8 +918,8 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     return MACHINE_STATUS_OK;
   }
 
-  /* Immediate LDR/STR and LDRB/STRB. Post-indexed forms commit base writeback
-     after a successful access; guest arithmetic is unsigned modulo 2^32. */
+  /* Immediate, incrementing pre-indexed LDR/STR and LDRB/STRB.
+     This subset leaves the base register unchanged. */
   if ((word & UINT32_C(0x0c000000)) == UINT32_C(0x04000000) &&
       (word & UINT32_C(0x02000000)) == UINT32_C(0)) {
     unsigned load = (unsigned)((word >> 20U) & UINT32_C(1));
@@ -934,14 +932,12 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     left = register_value(instance, register_n, instruction_address);
     operand2 = word & UINT32_C(0xfff);
     if (condition != UINT32_C(0xe) || pre == 0U || up == 0U ||
-        writeback != 0U || (byte != 0U && load != 0U) ||
-        (!load && (register_n == 15U || destination == 15U)) ||
-        (writeback != 0U && register_n == 15U)) {
+        writeback != 0U || (byte != 0U && destination == 15U) ||
+        (!load && (register_n == 15U || destination == 15U))) {
       return MACHINE_STATUS_UNSUPPORTED;
     }
-    result = up != 0U ? left + operand2 : left - operand2;
     {
-      uint32_t address = pre != 0U ? result : left;
+      uint32_t address = left + operand2;
       uint32_t value = UINT32_C(0);
       machine_status access_status;
       *out_stage = load != 0U ? MACHINE_STAGE_DATA_READ
@@ -974,13 +970,19 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
       } else {
         value = instance->registers[destination];
         if (byte != 0U) {
+          machine_mapping previous = instance->mapping;
           access_status = write_byte_at(instance, address, (uint8_t)value);
           emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
-                     instruction_address, address, value,
+                     instruction_address, address, value & UINT32_C(0xff),
                      access_status == MACHINE_STATUS_OK
                          ? MACHINE_BUS_OK
                          : MACHINE_BUS_UNMAPPED,
-                     instance->mapping, instance->mapping);
+                     previous, previous);
+          if (instance->mapping != previous) {
+            emit_event(observer, observer_context, MACHINE_EVENT_MAPPING,
+                       tick, instruction_address, address, value & UINT32_C(0xff),
+                       MACHINE_BUS_OK, previous, instance->mapping);
+          }
         } else {
           access_status = write_word_at(instance, address, value, observer,
                                         observer_context, tick,
@@ -989,9 +991,6 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
         if (access_status != MACHINE_STATUS_OK) {
           return access_status;
         }
-      }
-      if ((pre == 0U || writeback != 0U) && register_n != 15U) {
-        instance->registers[register_n] = result;
       }
     }
     instance->pc = next_pc;
