@@ -87,6 +87,12 @@ those fields stop at the bus boundary and preserve the control word. This
 slice models register state. The authored PCM path still uses its existing
 fixed sample clock. See the [CLIO audio control specification](https://3dodev.com/_media/documentation/hardware/opera/opera_-_hardware_addresses_1993-10-20_.pdf#page=22).
 
+CLIO ADBCTL at `0x03400088` accepts the documented Philips and Brooktree
+interface selectors, zero and one. Word readback returns the selected
+value, and cold reset restores zero. The selector records configuration
+without changing the authored scanout timing. See the [CLIO ADBCTL
+specification](https://3dodev.com/_media/documentation/hardware/opera/opera_-_hardware_addresses_1993-10-20_.pdf#page=26).
+
 The modeled cold reset sets CLIO CSTATBITS bit 0 at `0x03400028`. Word
 reads return the power-on latch. Writing zero clears it. Writing one can
 preserve it, and a cold reset can reassert it. Other command bits remain
