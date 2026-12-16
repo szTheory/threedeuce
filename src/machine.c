@@ -8,6 +8,7 @@
 #define MACHINE_LOW_DRAM_SIZE UINT32_C(2097152)
 #define MACHINE_CPSR_FLAGS UINT32_C(0xf0000000)
 #define MACHINE_CPSR_RESET_CONTROL UINT32_C(0x000000d3)
+#define MACHINE_PSR_DEFINED_BITS UINT32_C(0xf00000df)
 #define MACHINE_MADAM_XBUS_ADDR UINT32_C(0x03300540)
 #define MACHINE_MADAM_XBUS_LENGTH UINT32_C(0x03300544)
 #define MACHINE_MADAM_PBUS_DEST UINT32_C(0x03300570)
@@ -50,6 +51,8 @@ struct machine {
   machine_mapping mapping;
   machine_stop terminal_stop;
   uint32_t cpsr_flags;
+  uint32_t spsr_svc;
+  int spsr_svc_written;
   uint32_t pbus_destination;
   int pbus_destination_written;
   uint32_t pbus_length;
@@ -864,18 +867,37 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     return MACHINE_STATUS_OK;
   }
 
-  /* AL MSR CPSR, Rm. Keep the modeled ARM60 supervisor mode with IRQ and
-     FIQ masked and reserved bits clear. */
-  if ((word & UINT32_C(0xfffffff0)) == UINT32_C(0xe129f000)) {
+  /* AL MSR PSR, Rm. Only the live CPSR must retain the modeled reset
+     mode and interrupt masks. SPSR stores a separate value. */
+  if ((word & UINT32_C(0xffbffff0)) == UINT32_C(0xe129f000)) {
     unsigned source = (unsigned)(word & UINT32_C(0xf));
     if (source == 15U) {
       return MACHINE_STATUS_UNSUPPORTED;
     }
     result = instance->registers[source];
-    if ((result & ~MACHINE_CPSR_FLAGS) != MACHINE_CPSR_RESET_CONTROL) {
+    if ((word & UINT32_C(0x00400000)) != 0U) {
+      if ((result & ~MACHINE_PSR_DEFINED_BITS) != 0U) {
+        return MACHINE_STATUS_UNSUPPORTED;
+      }
+      instance->spsr_svc = result;
+      instance->spsr_svc_written = 1;
+    } else {
+      if ((result & ~MACHINE_CPSR_FLAGS) != MACHINE_CPSR_RESET_CONTROL) {
+        return MACHINE_STATUS_UNSUPPORTED;
+      }
+      instance->cpsr_flags = result & MACHINE_CPSR_FLAGS;
+    }
+    instance->pc = next_pc;
+    return MACHINE_STATUS_OK;
+  }
+
+  /* AL MRS Rd, SPSR. ARM60 leaves the saved status undefined at reset. */
+  if ((word & UINT32_C(0xffff0fff)) == UINT32_C(0xe14f0000)) {
+    destination = (unsigned)((word >> 12U) & UINT32_C(0xf));
+    if (destination == 15U || !instance->spsr_svc_written) {
       return MACHINE_STATUS_UNSUPPORTED;
     }
-    instance->cpsr_flags = result & MACHINE_CPSR_FLAGS;
+    instance->registers[destination] = instance->spsr_svc;
     instance->pc = next_pc;
     return MACHINE_STATUS_OK;
   }
@@ -1120,6 +1142,8 @@ machine_status machine_reset(machine *instance) {
     return MACHINE_STATUS_INVALID;
   }
   (void)memset(instance->registers, 0, sizeof(instance->registers));
+  instance->spsr_svc = UINT32_C(0);
+  instance->spsr_svc_written = 0;
   (void)memset(instance->dram, 0, MACHINE_DRAM_SIZE);
   (void)memset(instance->vram, 0, MACHINE_VRAM_SIZE);
   (void)memset(instance->frame, 0,

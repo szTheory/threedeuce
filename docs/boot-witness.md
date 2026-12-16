@@ -64,6 +64,9 @@ The implemented ARM60 subset is:
   operands are general-purpose registers R0–R14, and the flags are preserved.
 - AL register `MSR CPSR, Rm` updates N, Z, C and V when the supplied control
   bits match the modeled reset state and the reserved bits are clear.
+- In supervisor mode, AL register `MSR SPSR, Rm` stores the saved status
+  separately from the current flags. `MRS Rd, SPSR` reads it after a guest
+  write. The model refuses reserved-bit writes and reads before initialization.
 - AL immediate word `LDR` and `STR`, pre-indexed, incrementing, and without
   writeback. PC-relative literal loads use the ARM PC operand of instruction
   address plus eight, with a 12-bit offset. `LDR pc` and PC-based literal

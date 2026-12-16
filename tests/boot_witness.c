@@ -421,6 +421,56 @@ static void test_cpsr_write_preserves_reset_control(void) {
   machine_destroy(instance);
 }
 
+static void test_supervisor_saved_status(void) {
+  machine *instance = NULL;
+  uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, 1U);
+  machine_stop stop;
+  uint32_t value;
+
+  REQUIRE(image != NULL, "SPSR fixture allocation");
+  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK, "SPSR machine");
+  if (image == NULL || instance == NULL) {
+    free(image);
+    machine_destroy(instance);
+    return;
+  }
+  put_be32(image, 0U, UINT32_C(0xe59f4008)); /* LDR r4, [pc, #8]. */
+  put_be32(image, 4U, UINT32_C(0xe169f004)); /* MSR SPSR, r4. */
+  put_be32(image, 8U, UINT32_C(0x1a000001)); /* BNE to 0x14. */
+  put_be32(image, 12U, UINT32_C(0xef000000)); /* Failure stop. */
+  put_be32(image, 16U, UINT32_C(0x400000d3)); /* Z set in the saved value. */
+  put_be32(image, 20U, UINT32_C(0xe14f5000)); /* MRS r5, SPSR. */
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "SPSR fixture admission");
+  REQUIRE(machine_advance(instance, 4U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET && stop.cpu_address == UINT32_C(0x18),
+          "SPSR write leaves the live Z flag clear");
+  REQUIRE(machine_read_register(instance, 5U, &value) == MACHINE_STATUS_OK &&
+              value == UINT32_C(0x400000d3),
+          "SPSR read returns the saved flags and control bits");
+
+  put_be32(image, 16U, UINT32_C(0x400001d3)); /* Reserved bit set. */
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "reserved-bit SPSR fixture admission");
+  REQUIRE(machine_advance(instance, 2U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_UNSUPPORTED &&
+              stop.stage == MACHINE_STAGE_DECODE && stop.cpu_address == 4U,
+          "SPSR rejects a write with reserved bits set");
+
+  put_be32(image, 0U, UINT32_C(0xe14f5000)); /* Read before guest write. */
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "cold SPSR fixture admission");
+  REQUIRE(machine_advance(instance, 1U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_UNSUPPORTED &&
+              stop.stage == MACHINE_STAGE_DECODE && stop.cpu_address == 0U,
+          "cold reset does not expose an unspecified saved status value");
+  free(image);
+  machine_destroy(instance);
+}
+
 static void test_first_stops_and_budgets(void) {
   machine *instance = NULL;
   uint8_t *generated;
@@ -848,6 +898,7 @@ int main(int argc, char **argv) {
   test_full_rom_mapping();
   test_register_mov();
   test_cpsr_write_preserves_reset_control();
+  test_supervisor_saved_status();
   test_first_stops_and_budgets();
   test_mapping_sensitive_negative();
   test_upper_low_window_write();
