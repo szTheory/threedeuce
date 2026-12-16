@@ -3,11 +3,25 @@ set -eu
 cd "$(git rev-parse --show-toplevel)"
 
 mode=${1:-full}
-if [ "$#" -gt 1 ]; then
-  echo "usage: tools/check.sh [--boot-quick|--boot-trace-check]" >&2
+if [ "$#" -gt 2 ]; then
+  echo "usage: tools/check.sh [--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
   exit 2
 fi
-task_dir=$(mktemp -d "${TMPDIR:-/tmp}/threedeuce-boot-check.XXXXXX")
+case "$mode" in
+  --write-play-fixture|--write-sector-fixture)
+    if [ "$#" -ne 2 ]; then
+      echo "fixture export requires one output path" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    if [ "$#" -gt 1 ]; then
+      echo "this check mode does not accept an output path" >&2
+      exit 2
+    fi
+    ;;
+esac
+task_dir=$(mktemp -d "${TMPDIR:-/tmp}/threedeuce-device-check.XXXXXX")
 trap 'rm -rf "$task_dir"' EXIT HUP INT TERM
 cc=${CC:-clang}
 analyzer=${CLANG:-clang}
@@ -25,6 +39,20 @@ compile_trace() {
   # shellcheck disable=SC2086
   "$cc" $strict_flags -O2 src/machine.c tools/trace-firmware.c \
     -o "$task_dir/trace-firmware"
+}
+
+compile_play() {
+  # Intentional word splitting supplies the compiler flag list.
+  # shellcheck disable=SC2086
+  "$cc" $strict_flags -O2 src/machine.c tests/play_witness.c \
+    -o "$task_dir/play_witness"
+}
+
+compile_sector() {
+  # Intentional word splitting supplies the compiler flag list.
+  # shellcheck disable=SC2086
+  "$cc" $strict_flags -O2 src/machine.c tests/sector_witness.c \
+    -o "$task_dir/sector_witness"
 }
 
 trace_smoke() {
@@ -74,13 +102,41 @@ case "$mode" in
   --boot-trace-check)
     trace_smoke
     ;;
+  --play-quick)
+    compile_play
+    "$task_dir/play_witness"
+    ;;
+  --sector-quick)
+    compile_sector
+    "$task_dir/sector_witness"
+    ;;
+  --write-play-fixture)
+    if [ "$#" -ne 2 ]; then
+      echo "usage: tools/check.sh --write-play-fixture OUTPUT" >&2
+      exit 2
+    fi
+    compile_play
+    "$task_dir/play_witness" --write-fixture "$2"
+    ;;
+  --write-sector-fixture)
+    if [ "$#" -ne 2 ]; then
+      echo "usage: tools/check.sh --write-sector-fixture OUTPUT" >&2
+      exit 2
+    fi
+    compile_sector
+    "$task_dir/sector_witness" --write-fixture "$2"
+    ;;
   full)
     start_time=$(date +%s)
     tools/check-public-tree.sh --index
     tools/check-public-tree.sh --history HEAD
     compile_witness
     compile_trace
+    compile_play
+    compile_sector
     "$task_dir/boot_witness"
+    "$task_dir/play_witness"
+    "$task_dir/sector_witness"
 
     # The sanitizer build repeats the same finite, guest-budgeted source-only
     # cases with fail-fast AddressSanitizer and UndefinedBehaviorSanitizer.
@@ -93,9 +149,28 @@ case "$mode" in
       UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
       "$task_dir/boot_witness-sanitized"
 
+    # Device witnesses repeat the same independent guest fixtures under both
+    # sanitizers, including rejected transfers and malformed device programs.
+    # Intentional word splitting supplies the compiler flag list.
+    # shellcheck disable=SC2086
+    "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
+      -fsanitize=address,undefined src/machine.c tests/play_witness.c \
+      -o "$task_dir/play_witness-sanitized"
+    ASAN_OPTIONS=halt_on_error=1 \
+      UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+      "$task_dir/play_witness-sanitized"
+    # shellcheck disable=SC2086
+    "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
+      -fsanitize=address,undefined src/machine.c tests/sector_witness.c \
+      -o "$task_dir/sector_witness-sanitized"
+    ASAN_OPTIONS=halt_on_error=1 \
+      UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+      "$task_dir/sector_witness-sanitized"
+
     # Static analysis runs on the core and both host-side consumers. Analyzer
     # reports are confined to the task-owned temporary directory.
-    for source in src/machine.c tests/boot_witness.c tools/trace-firmware.c; do
+    for source in src/machine.c tests/boot_witness.c tests/play_witness.c \
+      tests/sector_witness.c tools/trace-firmware.c; do
       report="$task_dir/$(basename "$source").plist"
       # Intentional word splitting supplies the compiler flag list.
       # shellcheck disable=SC2086
@@ -108,7 +183,7 @@ case "$mode" in
     echo "gate-time-seconds=$((end_time - start_time))"
     ;;
   *)
-    echo "usage: tools/check.sh [--boot-quick|--boot-trace-check]" >&2
+    echo "usage: tools/check.sh [--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
     exit 2
     ;;
 esac

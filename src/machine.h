@@ -6,7 +6,13 @@
 
 #define MACHINE_ROM_SIZE ((size_t)524288)
 #define MACHINE_DRAM_SIZE ((size_t)2097152)
+#define MACHINE_VRAM_SIZE ((size_t)1048576)
 #define MACHINE_ROM_BASE UINT32_C(0x03000000)
+#define MACHINE_VRAM_BASE UINT32_C(0x00200000)
+#define MACHINE_FRAME_WIDTH UINT32_C(320)
+#define MACHINE_FRAME_HEIGHT UINT32_C(240)
+#define MACHINE_AUDIO_RATE UINT32_C(44100)
+#define MACHINE_SECTOR_SIZE ((size_t)2048)
 
 typedef struct machine machine;
 
@@ -68,6 +74,46 @@ typedef struct machine_event {
 typedef void (*machine_observer_fn)(void *context,
                                     const machine_event *event);
 
+/* Pixels are opaque 0xFFRRGGBB values. The frame pointer is valid only for
+   the duration of the synchronous callback and is reused by this instance.
+   Stride is measured in pixels. The callback must not re-enter the machine. */
+typedef void (*machine_frame_fn)(void *context, uint64_t tick,
+                                 const uint32_t *pixels, uint32_t width,
+                                 uint32_t height, size_t stride_pixels);
+/* One signed 16-bit left/right sample pair at the fixed 44.1 kHz guest rate.
+   The callback is synchronous and must not re-enter the machine. */
+typedef void (*machine_pcm_fn)(void *context, uint64_t tick, int16_t left,
+                               int16_t right, uint32_t sample_rate);
+
+typedef struct machine_sinks {
+  machine_frame_fn frame;
+  machine_pcm_fn pcm;
+  void *context;
+} machine_sinks;
+
+typedef int (*machine_sector_provider_fn)(void *context, uint32_t lba,
+                                          uint8_t *scratch,
+                                          size_t capacity,
+                                          size_t *out_actual);
+
+typedef enum machine_sector_result {
+  MACHINE_SECTOR_IDLE = 0,
+  MACHINE_SECTOR_INCOMPLETE,
+  MACHINE_SECTOR_REJECTED,
+  MACHINE_SECTOR_IN_FLIGHT,
+  MACHINE_SECTOR_COMPLETE,
+  MACHINE_SECTOR_MEDIA_REFUSED,
+  MACHINE_SECTOR_PROVIDER_FAILED,
+  MACHINE_SECTOR_DMA_REJECTED
+} machine_sector_result;
+
+typedef enum machine_dsp_result {
+  MACHINE_DSP_UNARMED = 0,
+  MACHINE_DSP_SILENT,
+  MACHINE_DSP_OUTPUT,
+  MACHINE_DSP_INVALID
+} machine_dsp_result;
+
 typedef struct machine_stop {
   machine_status reason;
   machine_stage stage;
@@ -93,6 +139,29 @@ machine_status machine_advance(machine *instance, uint64_t budget,
                                machine_observer_fn observer,
                                void *observer_context,
                                machine_stop *out_stop);
+
+/* Same guest work and stop semantics as machine_advance, with optional
+   synchronous frame and PCM sinks. A/V output is derived only from guest
+   state. Device work advances on successful instruction boundaries. */
+machine_status machine_advance_observed(machine *instance, uint64_t budget,
+                                        machine_observer_fn observer,
+                                        void *observer_context,
+                                        const machine_sinks *sinks,
+                                        machine_stop *out_stop);
+
+/* Replaces pending logical A state; the Player Bus packet changes only at a
+   subsequent field latch. */
+machine_status machine_set_logical_a(machine *instance, int pressed);
+
+/* Provider context and callback code remain caller-owned and must stay valid
+   while attached. The provider is synchronous, non-reentrant, and may not
+   retain the private scratch span. Invalid attachment preserves prior media. */
+machine_status machine_attach_media(machine *instance,
+                                    uint64_t cooked_byte_extent,
+                                    machine_sector_provider_fn provider,
+                                    void *context);
+machine_sector_result machine_sector_status(const machine *instance);
+machine_dsp_result machine_dsp_status(const machine *instance);
 
 machine_status machine_read_register(const machine *instance,
                                      unsigned register_index,

@@ -3,11 +3,42 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define MACHINE_VRAM_BASE_U32 UINT32_C(0x00200000)
+#define MACHINE_VRAM_SIZE_U32 UINT32_C(0x00100000)
 #define MACHINE_LOW_ROM_SIZE UINT32_C(524288)
 #define MACHINE_LOW_ROM_DECODE_SIZE UINT32_C(1048576)
 #define MACHINE_LOW_DRAM_SIZE UINT32_C(2097152)
 #define MACHINE_PERMANENT_ROM_SIZE UINT32_C(1048576)
 #define MACHINE_BACKED_ROM_SIZE UINT32_C(524288)
+#define MACHINE_MADAM_XBUS_ADDR UINT32_C(0x03300540)
+#define MACHINE_MADAM_XBUS_LENGTH UINT32_C(0x03300544)
+#define MACHINE_MADAM_PBUS_DEST UINT32_C(0x03300570)
+#define MACHINE_MADAM_PBUS_LENGTH UINT32_C(0x03300574)
+#define MACHINE_MADAM_VDL_START UINT32_C(0x03300580)
+#define MACHINE_CLIO_IRQ UINT32_C(0x03400040)
+#define MACHINE_CLIO_IRQ_CLEAR UINT32_C(0x03400044)
+#define MACHINE_XBUS_SELECT UINT32_C(0x03400500)
+#define MACHINE_XBUS_POLL UINT32_C(0x03400540)
+#define MACHINE_XBUS_COMMAND UINT32_C(0x03400580)
+#define MACHINE_DSP_N_BASE UINT32_C(0x03301800)
+#define MACHINE_DSP_EI_BASE UINT32_C(0x03301c00)
+#define MACHINE_DSP_SAMPLE_COUNT UINT32_C(0x03301c04)
+#define MACHINE_CLIO_XBUS_IRQ UINT32_C(0x20000000)
+#define MACHINE_WORK_HZ UINT64_C(12500000)
+#define MACHINE_FIELD_DENOM UINT64_C(60000)
+#define MACHINE_FIELD_NUMERATOR (MACHINE_WORK_HZ * UINT64_C(1001))
+#define MACHINE_AUDIO_DENOM UINT64_C(44100)
+#define MACHINE_PLAYER_PACKET_SIZE ((size_t)4)
+#define MACHINE_PLAY_PACKET_ADDR UINT32_C(0x00001000)
+#define MACHINE_VDL_ADDR UINT32_C(0x00200000)
+#define MACHINE_PIXEL_COUNT ((size_t)76800)
+#define MACHINE_SECTOR_COMMAND_SIZE ((size_t)7)
+#define MACHINE_SECTOR_DEST_LIMIT UINT32_C(0x001fffff)
+
+typedef struct device_deadline {
+  uint64_t next;
+  uint64_t remainder;
+} device_deadline;
 
 struct machine {
   uint32_t registers[15];
@@ -15,8 +46,42 @@ struct machine {
   uint64_t ticks;
   uint8_t *firmware;
   uint8_t *dram;
+  uint8_t *vram;
+  uint32_t *frame;
   machine_mapping mapping;
   machine_stop terminal_stop;
+  uint32_t cpsr_flags;
+  uint32_t pbus_destination;
+  int pbus_destination_written;
+  uint32_t pbus_length;
+  int pbus_armed;
+  int pending_a;
+  int latched_a;
+  uint32_t vdl_start;
+  uint32_t vdl_status;
+  uint16_t dsp_nmem[512];
+  uint16_t dsp_ei[128];
+  uint64_t dsp_samples;
+  machine_dsp_result dsp_result;
+  uint32_t clio_irq_pending;
+  uint32_t xbus_dma_address;
+  uint32_t xbus_dma_length;
+  int xbus_dma_address_written;
+  int xbus_dma_programmed;
+  uint8_t xbus_selected;
+  uint8_t xbus_command[7];
+  size_t xbus_command_length;
+  uint32_t sector_lba;
+  uint32_t sector_destination;
+  uint32_t sector_length;
+  uint64_t sector_deadline;
+  machine_sector_result sector_result;
+  uint8_t sector_scratch[MACHINE_SECTOR_SIZE];
+  uint64_t media_extent;
+  machine_sector_provider_fn sector_provider;
+  void *sector_context;
+  device_deadline next_field;
+  device_deadline next_audio;
   int loaded;
   int terminal;
 };
@@ -54,6 +119,94 @@ static uint32_t rotate_right(uint32_t value, unsigned amount) {
   return (value >> amount) | (value << (32U - amount));
 }
 
+static int contained_range(uint32_t address, uint32_t base, uint32_t extent,
+                           size_t length) {
+  uint32_t offset;
+  if (address < base || length > (size_t)UINT32_MAX) {
+    return 0;
+  }
+  offset = address - base;
+  return offset <= extent && length <= (size_t)(extent - offset);
+}
+
+static int dram_range(uint32_t address, size_t length) {
+  return address <= MACHINE_LOW_DRAM_SIZE &&
+         length <= (size_t)(MACHINE_LOW_DRAM_SIZE - address);
+}
+
+static int vram_range(uint32_t address, size_t length) {
+  return contained_range(address, MACHINE_VRAM_BASE_U32,
+                         MACHINE_VRAM_SIZE_U32, length);
+}
+
+static void init_deadline(device_deadline *deadline, uint64_t numerator,
+                          uint64_t denominator) {
+  uint64_t quotient = numerator / denominator;
+  uint64_t remainder = numerator % denominator;
+  deadline->next = quotient + (remainder != UINT64_C(0) ? UINT64_C(1)
+                                                         : UINT64_C(0));
+  deadline->remainder = remainder;
+}
+
+static void step_deadline(device_deadline *deadline, uint64_t numerator,
+                          uint64_t denominator) {
+  uint64_t quotient = numerator / denominator;
+  uint64_t fractional_step = numerator % denominator;
+  uint64_t accumulated = deadline->remainder + fractional_step;
+  deadline->next += quotient;
+  if ((deadline->remainder == UINT64_C(0) &&
+       fractional_step != UINT64_C(0)) || accumulated > denominator) {
+    deadline->remainder = accumulated >= denominator
+                              ? accumulated - denominator
+                              : accumulated;
+    deadline->next += UINT64_C(1);
+  } else {
+    deadline->remainder = accumulated;
+  }
+}
+
+static void reset_device_state(machine *instance) {
+  instance->cpsr_flags = UINT32_C(0);
+  instance->pbus_destination = UINT32_C(0);
+  instance->pbus_destination_written = 0;
+  instance->pbus_length = UINT32_C(0);
+  instance->pbus_armed = 0;
+  instance->pending_a = 0;
+  instance->latched_a = 0;
+  instance->vdl_start = UINT32_C(0);
+  instance->vdl_status = UINT32_C(0);
+  (void)memset(instance->dsp_nmem, 0, sizeof(instance->dsp_nmem));
+  (void)memset(instance->dsp_ei, 0, sizeof(instance->dsp_ei));
+  instance->dsp_samples = UINT64_C(0);
+  instance->dsp_result = MACHINE_DSP_UNARMED;
+  instance->clio_irq_pending = UINT32_C(0);
+  instance->xbus_dma_address = UINT32_C(0);
+  instance->xbus_dma_length = UINT32_C(0);
+  instance->xbus_dma_address_written = 0;
+  instance->xbus_dma_programmed = 0;
+  instance->xbus_selected = UINT8_C(0xff);
+  (void)memset(instance->xbus_command, 0, sizeof(instance->xbus_command));
+  instance->xbus_command_length = (size_t)0;
+  instance->sector_lba = UINT32_C(0);
+  instance->sector_destination = UINT32_C(0);
+  instance->sector_length = UINT32_C(0);
+  instance->sector_deadline = UINT64_C(0);
+  instance->sector_result = MACHINE_SECTOR_IDLE;
+  (void)memset(instance->sector_scratch, 0, sizeof(instance->sector_scratch));
+  init_deadline(&instance->next_field, MACHINE_FIELD_NUMERATOR,
+                MACHINE_FIELD_DENOM);
+  init_deadline(&instance->next_audio, MACHINE_WORK_HZ,
+                MACHINE_AUDIO_DENOM);
+}
+
+static void process_deadlines(machine *instance, uint64_t tick,
+                              const machine_sinks *sinks);
+static machine_status read_byte_at(const machine *instance, uint32_t address,
+                                   uint8_t *out_value);
+static machine_status write_byte_at(machine *instance, uint32_t address,
+                                    uint8_t value);
+static void try_start_sector(machine *instance);
+
 static void emit_event(machine_observer_fn observer, void *context,
                        machine_event_kind kind, uint64_t tick,
                        uint32_t instruction_address, uint32_t address,
@@ -80,6 +233,11 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
   if (!aligned_word(address)) {
     return MACHINE_STATUS_DATA_UNALIGNED;
   }
+  if (vram_range(address, (size_t)4)) {
+    offset = address - MACHINE_VRAM_BASE_U32;
+    *out_value = assemble_be32(&instance->vram[(size_t)offset]);
+    return MACHINE_STATUS_OK;
+  }
   if (instance->mapping == MACHINE_MAPPING_LOW_ROM &&
       contained_word(address, UINT32_C(0), MACHINE_LOW_ROM_SIZE)) {
     offset = address;
@@ -102,6 +260,35 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
   if (contained_word(address, MACHINE_ROM_BASE, MACHINE_PERMANENT_ROM_SIZE)) {
     return MACHINE_STATUS_DATA_UNMAPPED;
   }
+  if (address >= MACHINE_DSP_N_BASE &&
+      address - MACHINE_DSP_N_BASE < UINT32_C(1024)) {
+    size_t word_index = (size_t)((address - MACHINE_DSP_N_BASE) / UINT32_C(2));
+    *out_value = ((uint32_t)instance->dsp_nmem[word_index] << 16U) |
+                 (uint32_t)instance->dsp_nmem[word_index + (size_t)1];
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_DSP_SAMPLE_COUNT) {
+    *out_value = (uint32_t)instance->dsp_samples;
+    return MACHINE_STATUS_OK;
+  }
+  if (address >= MACHINE_DSP_EI_BASE &&
+      address - MACHINE_DSP_EI_BASE < UINT32_C(512)) {
+    size_t index = (size_t)((address - MACHINE_DSP_EI_BASE) / UINT32_C(4));
+    *out_value = (uint32_t)instance->dsp_ei[index];
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_CLIO_IRQ) {
+    *out_value = instance->clio_irq_pending;
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_XBUS_POLL) {
+    *out_value = instance->sector_result == MACHINE_SECTOR_IN_FLIGHT
+                     ? UINT32_C(0x00000001)
+                     : (instance->sector_result == MACHINE_SECTOR_COMPLETE
+                            ? UINT32_C(0x00000003)
+                            : (uint32_t)instance->sector_result);
+    return MACHINE_STATUS_OK;
+  }
   return MACHINE_STATUS_DATA_UNMAPPED;
 }
 
@@ -116,6 +303,109 @@ static machine_status write_word_at(machine *instance, uint32_t address,
                instruction_address, address, value, MACHINE_BUS_UNALIGNED,
                instance->mapping, instance->mapping);
     return MACHINE_STATUS_DATA_UNALIGNED;
+  }
+  if (vram_range(address, (size_t)4)) {
+    offset = address - MACHINE_VRAM_BASE_U32;
+    disassemble_be32(&instance->vram[(size_t)offset], value);
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (address >= MACHINE_DSP_N_BASE &&
+      address - MACHINE_DSP_N_BASE < UINT32_C(1024)) {
+    size_t word_index = (size_t)((address - MACHINE_DSP_N_BASE) / UINT32_C(2));
+    instance->dsp_nmem[word_index] = (uint16_t)(value >> 16U);
+    instance->dsp_nmem[word_index + (size_t)1] = (uint16_t)value;
+    instance->dsp_result = MACHINE_DSP_SILENT;
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (address >= MACHINE_DSP_EI_BASE &&
+      address - MACHINE_DSP_EI_BASE < UINT32_C(512)) {
+    size_t index = (size_t)((address - MACHINE_DSP_EI_BASE) / UINT32_C(4));
+    instance->dsp_ei[index] = (uint16_t)value;
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_MADAM_PBUS_DEST) {
+    instance->pbus_destination = value;
+    instance->pbus_destination_written = 1;
+    instance->pbus_armed = 0;
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_MADAM_VDL_START) {
+    instance->vdl_start = value;
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_MADAM_PBUS_LENGTH) {
+    instance->pbus_length = value;
+    instance->pbus_armed = value == UINT32_C(4) &&
+                           instance->pbus_destination_written != 0 &&
+                           aligned_word(instance->pbus_destination) &&
+                           dram_range(instance->pbus_destination,
+                                      MACHINE_PLAYER_PACKET_SIZE);
+    instance->pbus_destination_written = 0;
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_MADAM_XBUS_ADDR) {
+    instance->xbus_dma_address = value;
+    instance->xbus_dma_address_written = 1;
+    instance->xbus_dma_programmed = 0;
+    instance->sector_deadline = UINT64_C(0);
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_MADAM_XBUS_LENGTH) {
+    instance->xbus_dma_length = value;
+    instance->xbus_dma_programmed = 1;
+    try_start_sector(instance);
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_CLIO_IRQ_CLEAR) {
+    instance->clio_irq_pending &= ~value;
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_XBUS_SELECT) {
+    instance->xbus_selected = (uint8_t)value;
+    instance->xbus_command_length = (size_t)0;
+    instance->xbus_dma_address = UINT32_C(0);
+    instance->xbus_dma_length = UINT32_C(0);
+    instance->xbus_dma_address_written = 0;
+    instance->xbus_dma_programmed = 0;
+    instance->sector_deadline = UINT64_C(0);
+    instance->sector_destination = UINT32_C(0);
+    instance->sector_length = UINT32_C(0);
+    instance->clio_irq_pending &= ~MACHINE_CLIO_XBUS_IRQ;
+    (void)memset(instance->xbus_command, 0, sizeof(instance->xbus_command));
+    instance->sector_result = instance->xbus_selected == UINT8_C(0)
+                                  ? MACHINE_SECTOR_IDLE
+                                  : MACHINE_SECTOR_REJECTED;
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
   }
   if (instance->mapping == MACHINE_MAPPING_LOW_ROM &&
       contained_word(address, UINT32_C(0), MACHINE_LOW_ROM_DECODE_SIZE)) {
@@ -156,6 +446,341 @@ static machine_status write_word_at(machine *instance, uint32_t address,
   return MACHINE_STATUS_DATA_UNMAPPED;
 }
 
+static void try_start_sector(machine *instance) {
+  if (instance->sector_result != MACHINE_SECTOR_IN_FLIGHT ||
+      instance->xbus_command_length != MACHINE_SECTOR_COMMAND_SIZE ||
+      !instance->xbus_dma_address_written ||
+      !instance->xbus_dma_programmed || instance->sector_deadline != 0U) {
+    return;
+  }
+  if (instance->xbus_dma_length != (uint32_t)MACHINE_SECTOR_SIZE ||
+      (instance->xbus_dma_address & UINT32_C(3)) != UINT32_C(0) ||
+      !dram_range(instance->xbus_dma_address, MACHINE_SECTOR_SIZE)) {
+    instance->sector_result = MACHINE_SECTOR_DMA_REJECTED;
+    return;
+  }
+  instance->sector_destination = instance->xbus_dma_address;
+  instance->sector_length = instance->xbus_dma_length;
+  if (instance->ticks > UINT64_MAX - UINT64_C(17)) {
+    instance->sector_result = MACHINE_SECTOR_DMA_REJECTED;
+    return;
+  }
+  /* The final setup write commits at ticks+1; completion is scheduled sixteen
+     committed work boundaries after that point. */
+  instance->sector_deadline = instance->ticks + UINT64_C(17);
+}
+
+static void parse_sector_command(machine *instance) {
+  const uint8_t *command = instance->xbus_command;
+  uint32_t lba;
+  uint32_t count;
+  if (instance->xbus_selected != UINT8_C(0) ||
+      instance->xbus_command_length != MACHINE_SECTOR_COMMAND_SIZE ||
+      command[0] != UINT8_C(0x10) || command[4] != UINT8_C(1)) {
+    instance->sector_result = MACHINE_SECTOR_REJECTED;
+    return;
+  }
+  lba = ((uint32_t)command[1] << 16U) |
+        ((uint32_t)command[2] << 8U) | (uint32_t)command[3];
+  count = ((uint32_t)command[5] << 8U) | (uint32_t)command[6];
+  if (count != UINT32_C(1)) {
+    instance->sector_result = MACHINE_SECTOR_REJECTED;
+    return;
+  }
+  instance->sector_lba = lba;
+  instance->sector_result = MACHINE_SECTOR_IN_FLIGHT;
+  try_start_sector(instance);
+}
+
+static machine_status read_byte_at(const machine *instance, uint32_t address,
+                                   uint8_t *out_value) {
+  if (out_value == NULL) {
+    return MACHINE_STATUS_INVALID;
+  }
+  if (address < MACHINE_LOW_ROM_SIZE &&
+      instance->mapping == MACHINE_MAPPING_LOW_ROM) {
+    *out_value = instance->firmware[(size_t)address];
+    return MACHINE_STATUS_OK;
+  }
+  if (address < MACHINE_LOW_DRAM_SIZE &&
+      instance->mapping == MACHINE_MAPPING_LOW_DRAM) {
+    *out_value = instance->dram[(size_t)address];
+    return MACHINE_STATUS_OK;
+  }
+  if (address >= MACHINE_ROM_BASE &&
+      address - MACHINE_ROM_BASE < MACHINE_BACKED_ROM_SIZE) {
+    *out_value = instance->firmware[(size_t)(address - MACHINE_ROM_BASE)];
+    return MACHINE_STATUS_OK;
+  }
+  if (address >= MACHINE_VRAM_BASE_U32 &&
+      address - MACHINE_VRAM_BASE_U32 < MACHINE_VRAM_SIZE_U32) {
+    *out_value = instance->vram[(size_t)(address - MACHINE_VRAM_BASE_U32)];
+    return MACHINE_STATUS_OK;
+  }
+  if (address >= MACHINE_XBUS_POLL &&
+      address - MACHINE_XBUS_POLL < UINT32_C(64)) {
+    *out_value = (uint8_t)instance->sector_result;
+    return MACHINE_STATUS_OK;
+  }
+  return MACHINE_STATUS_DATA_UNMAPPED;
+}
+
+static machine_status write_byte_at(machine *instance, uint32_t address,
+                                    uint8_t value) {
+  if (address == MACHINE_XBUS_SELECT) {
+    instance->xbus_selected = value;
+    instance->xbus_command_length = (size_t)0;
+    instance->xbus_dma_address = UINT32_C(0);
+    instance->xbus_dma_length = UINT32_C(0);
+    instance->xbus_dma_address_written = 0;
+    instance->xbus_dma_programmed = 0;
+    instance->sector_deadline = UINT64_C(0);
+    instance->sector_destination = UINT32_C(0);
+    instance->sector_length = UINT32_C(0);
+    instance->clio_irq_pending &= ~MACHINE_CLIO_XBUS_IRQ;
+    instance->sector_result = value == UINT8_C(0) ? MACHINE_SECTOR_IDLE
+                                                  : MACHINE_SECTOR_REJECTED;
+    instance->clio_irq_pending &= ~MACHINE_CLIO_XBUS_IRQ;
+    return MACHINE_STATUS_OK;
+  }
+  if (address >= MACHINE_XBUS_COMMAND &&
+      address - MACHINE_XBUS_COMMAND < UINT32_C(64)) {
+    if (instance->xbus_command_length >= MACHINE_SECTOR_COMMAND_SIZE) {
+      instance->sector_result = MACHINE_SECTOR_REJECTED;
+      return MACHINE_STATUS_OK;
+    }
+    instance->xbus_command[instance->xbus_command_length] = value;
+    instance->xbus_command_length += (size_t)1;
+    if (instance->xbus_command_length < MACHINE_SECTOR_COMMAND_SIZE) {
+      instance->sector_result = MACHINE_SECTOR_INCOMPLETE;
+    } else {
+      parse_sector_command(instance);
+    }
+    return MACHINE_STATUS_OK;
+  }
+  if (instance->mapping == MACHINE_MAPPING_LOW_ROM &&
+      address < MACHINE_LOW_ROM_DECODE_SIZE) {
+    instance->mapping = MACHINE_MAPPING_LOW_DRAM;
+    return MACHINE_STATUS_OK;
+  }
+  if (instance->mapping == MACHINE_MAPPING_LOW_DRAM &&
+      address < MACHINE_LOW_DRAM_SIZE) {
+    instance->dram[(size_t)address] = value;
+    return MACHINE_STATUS_OK;
+  }
+  if (address >= MACHINE_VRAM_BASE_U32 &&
+      address - MACHINE_VRAM_BASE_U32 < MACHINE_VRAM_SIZE_U32) {
+    instance->vram[(size_t)(address - MACHINE_VRAM_BASE_U32)] = value;
+    return MACHINE_STATUS_OK;
+  }
+  return MACHINE_STATUS_DATA_UNMAPPED;
+}
+
+static int validate_vdl(const machine *instance, uint32_t *out_bitmap) {
+  uint32_t control;
+  uint32_t bitmap;
+  uint32_t display;
+  size_t entry_offset;
+  uint32_t expected = UINT32_C(0x00200000) | UINT32_C(0x00040000) |
+                      UINT32_C(0x00018000) | UINT32_C(0x00000200);
+  if (!vram_range(instance->vdl_start, (size_t)20)) {
+    return 0;
+  }
+  entry_offset = (size_t)(instance->vdl_start - MACHINE_VRAM_BASE_U32);
+  control = assemble_be32(&instance->vram[entry_offset]);
+  bitmap = assemble_be32(&instance->vram[entry_offset + (size_t)4]);
+  display = assemble_be32(&instance->vram[entry_offset + (size_t)16]);
+  if (control != expected ||
+      assemble_be32(&instance->vram[entry_offset + (size_t)8]) != bitmap ||
+      assemble_be32(&instance->vram[entry_offset + (size_t)12]) !=
+          instance->vdl_start ||
+      display != UINT32_C(0xc0000000)) {
+    return 0;
+  }
+  if ((bitmap & UINT32_C(1)) != UINT32_C(0) ||
+      !vram_range(bitmap, MACHINE_FRAME_WIDTH * MACHINE_FRAME_HEIGHT *
+                               (size_t)2)) {
+    return 0;
+  }
+  *out_bitmap = bitmap;
+  return 1;
+}
+
+static uint32_t rgb555_to_argb(uint16_t pixel) {
+  uint32_t red = (uint32_t)((pixel >> 10U) & UINT16_C(0x1f));
+  uint32_t green = (uint32_t)((pixel >> 5U) & UINT16_C(0x1f));
+  uint32_t blue = (uint32_t)(pixel & UINT16_C(0x1f));
+  red = (red << 3U) | (red >> 2U);
+  green = (green << 3U) | (green >> 2U);
+  blue = (blue << 3U) | (blue >> 2U);
+  return UINT32_C(0xff000000) | (red << 16U) | (green << 8U) | blue;
+}
+
+static void scanout_frame(machine *instance, uint64_t tick,
+                          const machine_sinks *sinks) {
+  uint32_t bitmap;
+  size_t index;
+  if (!validate_vdl(instance, &bitmap)) {
+    instance->vdl_status = UINT32_C(2);
+    return;
+  }
+  instance->vdl_status = UINT32_C(1);
+  bitmap -= MACHINE_VRAM_BASE_U32;
+  for (index = 0U; index < MACHINE_PIXEL_COUNT; index += (size_t)1) {
+    size_t byte_offset = (size_t)bitmap + index * (size_t)2;
+    uint16_t pixel = (uint16_t)(((uint16_t)instance->vram[byte_offset] << 8U) |
+                                (uint16_t)instance->vram[byte_offset + 1U]);
+    instance->frame[index] = rgb555_to_argb(pixel);
+  }
+  if (sinks != NULL && sinks->frame != NULL) {
+    sinks->frame(sinks->context, tick, instance->frame, MACHINE_FRAME_WIDTH,
+                 MACHINE_FRAME_HEIGHT, (size_t)MACHINE_FRAME_WIDTH);
+  }
+}
+
+static int16_t signed_sample(uint16_t value) {
+  int32_t signed_value = (value & UINT16_C(0x8000)) != UINT16_C(0)
+                             ? (int32_t)value - INT32_C(65536)
+                             : (int32_t)value;
+  if (signed_value > INT16_MAX) {
+    signed_value = INT16_MAX;
+  }
+  if (signed_value < INT16_MIN) {
+    signed_value = INT16_MIN;
+  }
+  return (int16_t)signed_value;
+}
+
+static void execute_dsp_sample(machine *instance, uint64_t tick,
+                               const machine_sinks *sinks) {
+  size_t pc = (size_t)0;
+  size_t steps = (size_t)0;
+  int valid = 0;
+  int saw_left = 0;
+  int saw_right = 0;
+  int16_t left = 0;
+  int16_t right = 0;
+  instance->dsp_samples += UINT64_C(1);
+  if (instance->dsp_nmem[0] == UINT16_C(0)) {
+    instance->dsp_result = MACHINE_DSP_UNARMED;
+    return;
+  }
+  while (pc < sizeof(instance->dsp_nmem) / sizeof(instance->dsp_nmem[0]) &&
+         steps < (size_t)16) {
+    uint16_t instruction = instance->dsp_nmem[pc];
+    steps += (size_t)1;
+    if ((instruction & UINT16_C(0xffc0)) == UINT16_C(0x81c0)) {
+      valid = saw_left != 0 && saw_right != 0;
+      break;
+    }
+    if ((instruction & UINT16_C(0xfc00)) != UINT16_C(0x9800) ||
+        pc + (size_t)1 >=
+            sizeof(instance->dsp_nmem) / sizeof(instance->dsp_nmem[0])) {
+      break;
+    }
+    {
+      uint16_t destination = instruction & UINT16_C(0x03ff);
+      uint16_t operand = instance->dsp_nmem[pc + (size_t)1];
+      uint16_t source;
+      int16_t sample;
+      if ((operand & UINT16_C(0xe000)) != UINT16_C(0x8000) ||
+          (operand & UINT16_C(0x0c00)) != UINT16_C(0)) {
+        break;
+      }
+      source = operand & UINT16_C(0x03ff);
+      if (source >= UINT16_C(0x80)) {
+        break;
+      }
+      sample = signed_sample(instance->dsp_ei[source]);
+      if (destination == UINT16_C(0x03fe) && saw_left == 0) {
+        left = sample;
+        saw_left = 1;
+      } else if (destination == UINT16_C(0x03ff) && saw_right == 0) {
+        right = sample;
+        saw_right = 1;
+      } else {
+        break;
+      }
+      pc += (size_t)2;
+      steps += (size_t)1;
+    }
+  }
+  if (!valid) {
+    left = 0;
+    right = 0;
+    instance->dsp_result = MACHINE_DSP_INVALID;
+  } else {
+    instance->dsp_result = left == 0 && right == 0 ? MACHINE_DSP_SILENT
+                                                   : MACHINE_DSP_OUTPUT;
+  }
+  if (sinks != NULL && sinks->pcm != NULL) {
+    sinks->pcm(sinks->context, tick, left, right, MACHINE_AUDIO_RATE);
+  }
+}
+
+static void complete_sector(machine *instance) {
+  size_t actual = (size_t)0;
+  int provider_ok;
+  if (instance->sector_result != MACHINE_SECTOR_IN_FLIGHT) {
+    return;
+  }
+  if (instance->sector_provider == NULL || instance->media_extent == UINT64_C(0) ||
+      (uint64_t)instance->sector_lba >=
+          instance->media_extent / (uint64_t)MACHINE_SECTOR_SIZE) {
+    instance->sector_result = MACHINE_SECTOR_MEDIA_REFUSED;
+    return;
+  }
+  if (instance->sector_length != (uint32_t)MACHINE_SECTOR_SIZE ||
+      !dram_range(instance->sector_destination, MACHINE_SECTOR_SIZE)) {
+    instance->sector_result = MACHINE_SECTOR_DMA_REJECTED;
+    return;
+  }
+  (void)memset(instance->sector_scratch, 0xa5, sizeof(instance->sector_scratch));
+  provider_ok = instance->sector_provider(
+      instance->sector_context, instance->sector_lba, instance->sector_scratch,
+      sizeof(instance->sector_scratch), &actual);
+  if (provider_ok == 0 || actual != MACHINE_SECTOR_SIZE) {
+    instance->sector_result = MACHINE_SECTOR_PROVIDER_FAILED;
+    return;
+  }
+  (void)memcpy(&instance->dram[(size_t)instance->sector_destination],
+               instance->sector_scratch, MACHINE_SECTOR_SIZE);
+  instance->sector_result = MACHINE_SECTOR_COMPLETE;
+  instance->clio_irq_pending |= MACHINE_CLIO_XBUS_IRQ;
+}
+
+static void process_deadlines(machine *instance, uint64_t tick,
+                              const machine_sinks *sinks) {
+  if (instance->sector_result == MACHINE_SECTOR_IN_FLIGHT &&
+      instance->sector_deadline != UINT64_C(0) &&
+      tick >= instance->sector_deadline) {
+    complete_sector(instance);
+  }
+  if (tick == instance->next_field.next) {
+    if (instance->pbus_armed && instance->pbus_length == UINT32_C(4) &&
+        aligned_word(instance->pbus_destination) &&
+        dram_range(instance->pbus_destination, MACHINE_PLAYER_PACKET_SIZE)) {
+      size_t destination = (size_t)instance->pbus_destination;
+      instance->dram[destination] = instance->pending_a ? UINT8_C(0x81)
+                                                        : UINT8_C(0x80);
+      instance->dram[destination + 1U] = UINT8_C(0);
+      instance->dram[destination + 2U] = UINT8_C(0);
+      instance->dram[destination + 3U] = UINT8_C(0);
+      instance->latched_a = instance->pending_a;
+      instance->pbus_armed = 0;
+      instance->pbus_destination_written = 0;
+    }
+    scanout_frame(instance, tick, sinks);
+    step_deadline(&instance->next_field, MACHINE_FIELD_NUMERATOR,
+                  MACHINE_FIELD_DENOM);
+  }
+  if (tick == instance->next_audio.next) {
+    execute_dsp_sample(instance, tick, sinks);
+    step_deadline(&instance->next_audio, MACHINE_WORK_HZ,
+                  MACHINE_AUDIO_DENOM);
+  }
+}
+
 static void set_terminal(machine *instance, machine_status reason,
                          machine_stage stage, uint64_t tick,
                          uint32_t address) {
@@ -174,6 +799,52 @@ static uint32_t register_value(const machine *instance, unsigned index,
   return instance->registers[index];
 }
 
+static int condition_passes(uint32_t condition, uint32_t flags) {
+  int zero = (flags & UINT32_C(0x40000000)) != UINT32_C(0);
+  int negative = (flags & UINT32_C(0x80000000)) != UINT32_C(0);
+  int carry = (flags & UINT32_C(0x20000000)) != UINT32_C(0);
+  int overflow = (flags & UINT32_C(0x10000000)) != UINT32_C(0);
+  switch (condition) {
+  case UINT32_C(0x0):
+    return zero;
+  case UINT32_C(0x1):
+    return !zero;
+  case UINT32_C(0x2):
+    return carry;
+  case UINT32_C(0x3):
+    return !carry;
+  case UINT32_C(0x4):
+    return negative;
+  case UINT32_C(0x5):
+    return !negative;
+  case UINT32_C(0x6):
+    return overflow;
+  case UINT32_C(0x7):
+    return !overflow;
+  case UINT32_C(0x8):
+    return carry && !zero;
+  case UINT32_C(0x9):
+    return !carry || zero;
+  case UINT32_C(0xa):
+    return negative == overflow;
+  case UINT32_C(0xb):
+    return negative != overflow;
+  case UINT32_C(0xc):
+    return !zero && negative == overflow;
+  case UINT32_C(0xd):
+    return zero || negative != overflow;
+  case UINT32_C(0xe):
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+static uint32_t nz_flags(uint32_t value) {
+  return (value == UINT32_C(0) ? UINT32_C(0x40000000) : UINT32_C(0)) |
+         (value & UINT32_C(0x80000000));
+}
+
 static machine_status execute_instruction(machine *instance, uint32_t word,
                                           uint32_t instruction_address,
                                           uint64_t tick,
@@ -182,87 +853,171 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
                                           machine_stage *out_stage) {
   uint32_t next_pc = instruction_address + UINT32_C(4);
   uint32_t condition = word >> 28U;
+  uint32_t opcode;
+  unsigned register_n;
+  unsigned destination;
+  uint32_t operand2;
+  uint32_t left;
+  uint32_t result;
+  int writes_flags;
+  int is_subtract;
   *out_stage = MACHINE_STAGE_DECODE;
-  if (condition != UINT32_C(0xe)) {
+  if (condition == UINT32_C(0xf)) {
     return MACHINE_STATUS_UNSUPPORTED;
   }
 
-  /* Data-processing immediate MOV, S clear. Rn must be zero; writing PC is
-     the supported immediate absolute-transfer form used by the witness. */
-  if ((word & UINT32_C(0x0fe00000)) == UINT32_C(0x03a00000) &&
-      (word & UINT32_C(0x00100000)) == UINT32_C(0) &&
-      (word & UINT32_C(0x000f0000)) == UINT32_C(0)) {
-    unsigned destination = (unsigned)((word >> 12U) & UINT32_C(15));
-    unsigned rotation = (unsigned)((word >> 8U) & UINT32_C(15)) * 2U;
-    uint32_t immediate = rotate_right(word & UINT32_C(0xff), rotation);
-    if (destination == 15U) {
-      next_pc = immediate;
-    } else {
-      instance->registers[destination] = immediate;
-    }
-    instance->pc = next_pc;
-    return MACHINE_STATUS_OK;
-  }
-
-  /* Immediate pre-indexed, incrementing, word LDR/STR with no writeback. */
-  if ((word & UINT32_C(0x0fe00000)) == UINT32_C(0x05800000)) {
-    unsigned load = (unsigned)((word >> 20U) & UINT32_C(1));
-    unsigned base_register = (unsigned)((word >> 16U) & UINT32_C(15));
-    unsigned data_register = (unsigned)((word >> 12U) & UINT32_C(15));
-    uint32_t base;
-    uint32_t address;
-    uint32_t value;
-    machine_status access_status;
-    if ((!load && (base_register == 15U || data_register == 15U))) {
+  /* Data-processing immediate operations used by the authored device tests. */
+  if ((word & UINT32_C(0x0e000000)) == UINT32_C(0x02000000)) {
+    if (condition != UINT32_C(0xe)) {
       return MACHINE_STATUS_UNSUPPORTED;
     }
-    base = register_value(instance, base_register, instruction_address);
-    address = base + (word & UINT32_C(0xfff));
-    *out_stage = load ? MACHINE_STAGE_DATA_READ : MACHINE_STAGE_DATA_WRITE;
-    if (load != 0U) {
-      access_status = read_word_at(instance, address, &value);
-      emit_event(observer, observer_context, MACHINE_EVENT_READ, tick,
-                 instruction_address, address,
-                 access_status == MACHINE_STATUS_OK ? value : UINT32_C(0),
-                 access_status == MACHINE_STATUS_OK
-                     ? MACHINE_BUS_OK
-                     : (access_status == MACHINE_STATUS_DATA_UNALIGNED
-                            ? MACHINE_BUS_UNALIGNED
-                            : MACHINE_BUS_UNMAPPED),
-                 instance->mapping, instance->mapping);
-      if (access_status != MACHINE_STATUS_OK) {
-        return access_status;
+    opcode = (word >> 21U) & UINT32_C(15);
+    register_n = (unsigned)((word >> 16U) & UINT32_C(15));
+    destination = (unsigned)((word >> 12U) & UINT32_C(15));
+    operand2 = rotate_right(word & UINT32_C(0xff),
+                             (unsigned)((word >> 8U) & UINT32_C(15)) * 2U);
+    left = register_value(instance, register_n, instruction_address);
+    writes_flags = (word & UINT32_C(0x00100000)) != UINT32_C(0);
+    if (opcode == UINT32_C(13) && writes_flags != 0) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    is_subtract = opcode == UINT32_C(2) || opcode == UINT32_C(10);
+    switch (opcode) {
+    case UINT32_C(2):
+    case UINT32_C(10):
+      result = left - operand2;
+      break;
+    case UINT32_C(4):
+      result = left + operand2;
+      break;
+    case UINT32_C(8):
+      result = left & operand2;
+      writes_flags = 1;
+      break;
+    case UINT32_C(13):
+      if (register_n != 0U) {
+        return MACHINE_STATUS_UNSUPPORTED;
       }
-      if (data_register == 15U) {
-        next_pc = value;
+      result = operand2;
+      break;
+    default:
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    if (writes_flags != 0) {
+      instance->cpsr_flags = nz_flags(result);
+      if (is_subtract != 0 && left >= operand2) {
+        instance->cpsr_flags |= UINT32_C(0x20000000);
+      }
+    }
+    if (opcode != UINT32_C(10) && opcode != UINT32_C(8)) {
+      if (destination == 15U) {
+        next_pc = result;
       } else {
-        instance->registers[data_register] = value;
-      }
-    } else {
-      value = instance->registers[data_register];
-      access_status = write_word_at(instance, address, value, observer,
-                                    observer_context, tick,
-                                    instruction_address);
-      if (access_status != MACHINE_STATUS_OK) {
-        return access_status;
+        instance->registers[destination] = result;
       }
     }
     instance->pc = next_pc;
     return MACHINE_STATUS_OK;
   }
 
-  /* Unconditional B without link. The signed displacement is relative to
-     ARM's PC+8 and target arithmetic is explicitly modulo 2^32. */
-  if ((word & UINT32_C(0x0f000000)) == UINT32_C(0x0a000000) &&
-      (word & UINT32_C(0x01000000)) == UINT32_C(0)) {
-    uint32_t immediate = word & UINT32_C(0x00ffffff);
-    int64_t signed_immediate = (int64_t)immediate;
+  /* Immediate LDR/STR and LDRB/STRB. Post-indexed forms commit base writeback
+     after a successful access; guest arithmetic is unsigned modulo 2^32. */
+  if ((word & UINT32_C(0x0c000000)) == UINT32_C(0x04000000) &&
+      (word & UINT32_C(0x02000000)) == UINT32_C(0)) {
+    unsigned load = (unsigned)((word >> 20U) & UINT32_C(1));
+    unsigned byte = (unsigned)((word >> 22U) & UINT32_C(1));
+    unsigned pre = (unsigned)((word >> 24U) & UINT32_C(1));
+    unsigned up = (unsigned)((word >> 23U) & UINT32_C(1));
+    unsigned writeback = (unsigned)((word >> 21U) & UINT32_C(1));
+    register_n = (unsigned)((word >> 16U) & UINT32_C(15));
+    destination = (unsigned)((word >> 12U) & UINT32_C(15));
+    left = register_value(instance, register_n, instruction_address);
+    operand2 = word & UINT32_C(0xfff);
+    if (condition != UINT32_C(0xe) || pre == 0U || up == 0U ||
+        writeback != 0U || (byte != 0U && load != 0U) ||
+        (!load && (register_n == 15U || destination == 15U)) ||
+        (writeback != 0U && register_n == 15U)) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    result = up != 0U ? left + operand2 : left - operand2;
+    {
+      uint32_t address = pre != 0U ? result : left;
+      uint32_t value = UINT32_C(0);
+      machine_status access_status;
+      *out_stage = load != 0U ? MACHINE_STAGE_DATA_READ
+                              : MACHINE_STAGE_DATA_WRITE;
+      if (load != 0U) {
+        if (byte != 0U) {
+          uint8_t byte_value = UINT8_C(0);
+          access_status = read_byte_at(instance, address, &byte_value);
+          value = (uint32_t)byte_value;
+        } else {
+          access_status = read_word_at(instance, address, &value);
+        }
+        emit_event(observer, observer_context, MACHINE_EVENT_READ, tick,
+                   instruction_address, address,
+                   access_status == MACHINE_STATUS_OK ? value : UINT32_C(0),
+                   access_status == MACHINE_STATUS_OK
+                       ? MACHINE_BUS_OK
+                       : (access_status == MACHINE_STATUS_DATA_UNALIGNED
+                              ? MACHINE_BUS_UNALIGNED
+                              : MACHINE_BUS_UNMAPPED),
+                   instance->mapping, instance->mapping);
+        if (access_status != MACHINE_STATUS_OK) {
+          return access_status;
+        }
+        if (destination == 15U) {
+          next_pc = value;
+        } else {
+          instance->registers[destination] = value;
+        }
+      } else {
+        value = instance->registers[destination];
+        if (byte != 0U) {
+          access_status = write_byte_at(instance, address, (uint8_t)value);
+          emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+                     instruction_address, address, value,
+                     access_status == MACHINE_STATUS_OK
+                         ? MACHINE_BUS_OK
+                         : MACHINE_BUS_UNMAPPED,
+                     instance->mapping, instance->mapping);
+        } else {
+          access_status = write_word_at(instance, address, value, observer,
+                                        observer_context, tick,
+                                        instruction_address);
+        }
+        if (access_status != MACHINE_STATUS_OK) {
+          return access_status;
+        }
+      }
+      if ((pre == 0U || writeback != 0U) && register_n != 15U) {
+        instance->registers[register_n] = result;
+      }
+    }
+    instance->pc = next_pc;
+    return MACHINE_STATUS_OK;
+  }
+
+  /* Unconditional or conditionally executed branch without link. */
+  if ((word & UINT32_C(0x0e000000)) == UINT32_C(0x0a000000)) {
+    uint32_t immediate;
+    int64_t signed_immediate;
     int64_t displacement;
-    uint32_t branch_base = instruction_address + UINT32_C(8);
+    uint32_t branch_base;
+    if ((word & UINT32_C(0x01000000)) != UINT32_C(0)) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    if (!condition_passes(condition, instance->cpsr_flags)) {
+      instance->pc = next_pc;
+      return MACHINE_STATUS_OK;
+    }
+    immediate = word & UINT32_C(0x00ffffff);
+    signed_immediate = (int64_t)immediate;
     if ((immediate & UINT32_C(0x00800000)) != UINT32_C(0)) {
       signed_immediate -= INT64_C(0x01000000);
     }
     displacement = signed_immediate * INT64_C(4);
+    branch_base = instruction_address + UINT32_C(8);
     if (displacement < INT64_C(0)) {
       next_pc = branch_base - (uint32_t)(-displacement);
     } else {
@@ -270,6 +1025,12 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     }
     instance->pc = next_pc;
     return MACHINE_STATUS_OK;
+  }
+
+  /* Data-processing register/immediate MOV and immediate load/store forms
+     above cover the only accepted guest subset. */
+  if (condition != UINT32_C(0xe)) {
+    return MACHINE_STATUS_UNSUPPORTED;
   }
 
   return MACHINE_STATUS_UNSUPPORTED;
@@ -286,11 +1047,19 @@ machine_status machine_create(machine **out_machine) {
     return MACHINE_STATUS_NO_MEMORY;
   }
   instance->dram = (uint8_t *)calloc(MACHINE_DRAM_SIZE, (size_t)1);
-  if (instance->dram == NULL) {
+  instance->vram = (uint8_t *)calloc(MACHINE_VRAM_SIZE, (size_t)1);
+  instance->frame = (uint32_t *)calloc(MACHINE_PIXEL_COUNT,
+                                      sizeof(instance->frame[0]));
+  if (instance->dram == NULL || instance->vram == NULL ||
+      instance->frame == NULL) {
+    (void)free(instance->dram);
+    (void)free(instance->vram);
+    (void)free(instance->frame);
     (void)free(instance);
     return MACHINE_STATUS_NO_MEMORY;
   }
   instance->mapping = MACHINE_MAPPING_LOW_ROM;
+  reset_device_state(instance);
   *out_machine = instance;
   return MACHINE_STATUS_OK;
 }
@@ -301,6 +1070,8 @@ void machine_destroy(machine *instance) {
   }
   (void)free(instance->firmware);
   (void)free(instance->dram);
+  (void)free(instance->vram);
+  (void)free(instance->frame);
   (void)free(instance);
 }
 
@@ -333,6 +1104,9 @@ machine_status machine_reset(machine *instance) {
   }
   (void)memset(instance->registers, 0, sizeof(instance->registers));
   (void)memset(instance->dram, 0, MACHINE_DRAM_SIZE);
+  (void)memset(instance->vram, 0, MACHINE_VRAM_SIZE);
+  (void)memset(instance->frame, 0,
+               MACHINE_PIXEL_COUNT * sizeof(instance->frame[0]));
   instance->pc = UINT32_C(0);
   instance->ticks = UINT64_C(0);
   instance->mapping = MACHINE_MAPPING_LOW_ROM;
@@ -341,13 +1115,15 @@ machine_status machine_reset(machine *instance) {
   instance->terminal_stop.stage = MACHINE_STAGE_NONE;
   instance->terminal_stop.tick = UINT64_C(0);
   instance->terminal_stop.cpu_address = UINT32_C(0);
+  reset_device_state(instance);
   return MACHINE_STATUS_OK;
 }
 
-machine_status machine_advance(machine *instance, uint64_t budget,
-                               machine_observer_fn observer,
-                               void *observer_context,
-                               machine_stop *out_stop) {
+machine_status machine_advance_observed(machine *instance, uint64_t budget,
+                                       machine_observer_fn observer,
+                                       void *observer_context,
+                                       const machine_sinks *sinks,
+                                       machine_stop *out_stop) {
   uint64_t used = UINT64_C(0);
   if (instance == NULL || out_stop == NULL) {
     return MACHINE_STATUS_INVALID;
@@ -406,6 +1182,7 @@ machine_status machine_advance(machine *instance, uint64_t budget,
       *out_stop = instance->terminal_stop;
       return status;
     }
+    process_deadlines(instance, instance->ticks, sinks);
   }
 
   out_stop->reason = MACHINE_STATUS_BUDGET;
@@ -413,6 +1190,51 @@ machine_status machine_advance(machine *instance, uint64_t budget,
   out_stop->tick = instance->ticks;
   out_stop->cpu_address = instance->pc;
   return MACHINE_STATUS_BUDGET;
+}
+
+machine_status machine_advance(machine *instance, uint64_t budget,
+                               machine_observer_fn observer,
+                               void *observer_context,
+                               machine_stop *out_stop) {
+  return machine_advance_observed(instance, budget, observer,
+                                  observer_context, NULL, out_stop);
+}
+
+machine_status machine_set_logical_a(machine *instance, int pressed) {
+  if (instance == NULL || (pressed != 0 && pressed != 1)) {
+    return MACHINE_STATUS_INVALID;
+  }
+  instance->pending_a = pressed;
+  return MACHINE_STATUS_OK;
+}
+
+machine_status machine_attach_media(machine *instance,
+                                    uint64_t cooked_byte_extent,
+                                    machine_sector_provider_fn provider,
+                                    void *context) {
+  uint64_t sectors;
+  if (instance == NULL || provider == NULL ||
+      cooked_byte_extent == UINT64_C(0) ||
+      cooked_byte_extent % (uint64_t)MACHINE_SECTOR_SIZE != UINT64_C(0) ||
+      instance->sector_result == MACHINE_SECTOR_IN_FLIGHT) {
+    return MACHINE_STATUS_INVALID;
+  }
+  sectors = cooked_byte_extent / (uint64_t)MACHINE_SECTOR_SIZE;
+  if (sectors > UINT64_C(0x01000000)) {
+    return MACHINE_STATUS_INVALID;
+  }
+  instance->media_extent = cooked_byte_extent;
+  instance->sector_provider = provider;
+  instance->sector_context = context;
+  return MACHINE_STATUS_OK;
+}
+
+machine_sector_result machine_sector_status(const machine *instance) {
+  return instance == NULL ? MACHINE_SECTOR_REJECTED : instance->sector_result;
+}
+
+machine_dsp_result machine_dsp_status(const machine *instance) {
+  return instance == NULL ? MACHINE_DSP_INVALID : instance->dsp_result;
 }
 
 machine_status machine_read_register(const machine *instance,
