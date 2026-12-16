@@ -82,9 +82,8 @@ The comparison selector is the Opera BIOS inventory entry Panasonic FZ-1 US,
 `panafz1.bin`, 1 MiB, MD5
 `f47264dd47fe30f73ab3c010015c155b`. That published identifier is only a
 candidate selector. It establishes neither rights to any image nor a match to
-an individual board. The supplied-firmware trace is **unexecuted**. Phase 1
-checks use authored bytes only and do not acquire, open, or run external
-firmware.
+an individual board. Source checks use generated inputs only. Any stock
+trace is a separately authorized local observation.
 
 When a lawful local image and separate execution authorization are available,
 use this bounded procedure:
