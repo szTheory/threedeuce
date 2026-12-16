@@ -621,6 +621,34 @@ static int export_fixture(const char *path, size_t length) {
   return okay;
 }
 
+static int export_remap_fault(const char *path) {
+  uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, (size_t)1);
+  int okay;
+  if (image == NULL) {
+    return 0;
+  }
+  put_be32(image, (size_t)0, UINT32_C(0xe59ff000));
+  put_be32(image, (size_t)8, UINT32_C(0x0307fff8));
+  put_be32(image, (size_t)0x7fff8, UINT32_C(0xe3a00000));
+  put_be32(image, (size_t)0x7fffc, UINT32_C(0xe5800000));
+  okay = write_bytes(path, image, BOOT_IMAGE_SIZE);
+  (void)free(image);
+  return okay;
+}
+
+static int export_loop_fixture(const char *path) {
+  uint8_t *image = (uint8_t *)malloc(BOOT_IMAGE_SIZE);
+  int okay;
+  if (image == NULL) {
+    return 0;
+  }
+  (void)memcpy(image, boot_image, BOOT_IMAGE_SIZE);
+  put_be32(image, (size_t)0x18, UINT32_C(0xeafffffe));
+  okay = write_bytes(path, image, BOOT_IMAGE_SIZE);
+  (void)free(image);
+  return okay;
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--write-fixture") == 0) {
     return export_fixture(argv[2], BOOT_IMAGE_SIZE) ? EXIT_SUCCESS
@@ -629,8 +657,15 @@ int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--write-short") == 0) {
     return export_fixture(argv[2], (size_t)4) ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-remap-fault") == 0) {
+    return export_remap_fault(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-loop") == 0) {
+    return export_loop_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (argc != 1) {
-    (void)fprintf(stderr, "usage: boot_witness [--write-fixture PATH|--write-short PATH]\n");
+    (void)fprintf(stderr,
+                  "usage: boot_witness [--write-fixture PATH|--write-short PATH|--write-remap-fault PATH|--write-loop PATH]\n");
     return EXIT_FAILURE;
   }
 

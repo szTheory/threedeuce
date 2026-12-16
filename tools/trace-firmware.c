@@ -10,6 +10,7 @@ typedef struct trace_state {
   int first_fetch_seen;
   int permanent_fetch_seen;
   int remap_seen;
+  int post_remap_fetch_seen;
 } trace_state;
 
 static const char *bus_name(machine_bus_status status) {
@@ -53,6 +54,16 @@ static void trace_event(void *context, const machine_event *event) {
                  " address=%08" PRIx32 "\n",
                  event->tick, event->instruction_address, event->address);
   }
+  if (event->kind == MACHINE_EVENT_FETCH && state->remap_seen &&
+      !state->post_remap_fetch_seen &&
+      event->bus_status == MACHINE_BUS_OK &&
+      event->mapping_before == MACHINE_MAPPING_LOW_DRAM &&
+      event->mapping_after == MACHINE_MAPPING_LOW_DRAM) {
+    state->post_remap_fetch_seen = 1;
+    (void)printf("post-remap-fetch tick=%" PRIu64 " address=%08" PRIx32
+                 "\n",
+                 event->tick, event->address);
+  }
 }
 
 static int read_image(const char *path, uint8_t *bytes, size_t capacity,
@@ -88,7 +99,9 @@ int main(int argc, char **argv) {
   machine *instance = NULL;
   machine_status status;
   machine_stop stop;
-  trace_state trace = {0, 0, 0};
+  trace_state trace = {0};
+
+  (void)setvbuf(stdout, NULL, _IOLBF, 0);
 
   if (argc > 2) {
     (void)puts("usage-error");
@@ -119,6 +132,8 @@ int main(int argc, char **argv) {
                " address=%08" PRIx32 "\n",
                machine_status_name(status), machine_stage_name(stop.stage),
                stop.tick, stop.cpu_address);
+  (void)printf("guest-work attempted=%" PRIu64 "\n",
+               machine_ticks(instance));
   machine_destroy(instance);
   return EXIT_SUCCESS;
 }

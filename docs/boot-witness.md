@@ -93,34 +93,77 @@ use this bounded procedure:
    matching its candidate identifier.
 2. Confirm the extent is exactly 524288 bytes and compute its MD5 and SHA-256
    locally. Compare the extent and MD5 with the candidate selector above.
-   Keep the image and its path in ignored local or external storage.
-3. Build and run the same trace entry point used by the smoke test. From the
-   repository root, set `TRACE_EXE` and `IMAGE` to local paths, then run:
+   Keep the image and its path in ignored local or external storage. From the
+   repository root, set `IMAGE` and `DIGEST_OUTPUT` to private local paths
+   outside version control, then run:
+
+   ```sh
+   umask 077
+   wc -c < "$IMAGE"
+   openssl dgst -md5 < "$IMAGE" > "$DIGEST_OUTPUT"
+   openssl dgst -sha256 < "$IMAGE" >> "$DIGEST_OUTPUT"
+   ```
+
+   Continue only if the extent and candidate MD5 match and lawful provenance
+   and separate execution authorization are established. The digest commands
+   read from stdin and do not expose the local image path in their output.
+3. Build the trace entry point used by the smoke test. From the repository
+   root, set `TRACE_EXE` to a private local output path and run:
 
    ```sh
    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion \
      -Wshadow -Wstrict-prototypes -Werror -O2 src/machine.c \
      tools/trace-firmware.c -o "$TRACE_EXE"
-   wc -c < "$IMAGE"
-   openssl dgst -md5 "$IMAGE"
-   openssl dgst -sha256 "$IMAGE"
-   perl -e 'alarm 15; exec @ARGV' "$TRACE_EXE" "$IMAGE"
+   ```
+4. With the previous checks complete, set `TRACE_OUTPUT` and `TRACE_TIMING`
+   to private local paths. Run the trace once:
+
+   ```sh
+   trace_status=0
+   /usr/bin/time -p perl -e 'alarm 15; exec @ARGV' \
+     "$TRACE_EXE" "$IMAGE" > "$TRACE_OUTPUT" 2> "$TRACE_TIMING" \
+     || trace_status=$?
    ```
 
    The runner admits at most 524289 bytes, starts from cold reset, and allows
-   4096 attempted guest instructions. The 15-second host alarm bounds an
-   unexpected host-side hang separately from the guest work budget. Output
-   contains only the first fetch, first successful permanent-ROM fetch, first
-   low-map transition, and first stop tuple. It omits the local path, raw ROM
-   words, and other registers.
-4. Preserve only the candidate identity, source and environment, local digest,
-   authorized scope, sanitized milestone/stop tuples, and disposition in
-   ignored local or external storage. Record the outcome as unavailable,
-   mismatched, unsupported before milestone, budget-stopped, or reached.
+   4096 attempted guest instructions. The 15-second Perl alarm bounds an
+   unexpected host-side hang separately from the guest work budget. `/usr/bin/time`
+   reports host elapsed time independently. On the documented macOS host, the
+   alarm probe returned status 142; this status is an observed platform
+   convention, not a POSIX guarantee. Inspect `TRACE_OUTPUT` and
+   `TRACE_TIMING` together to classify the result: `admission invalid` is an
+   admission refusal, `host-open-failed` or `host-read-failed` is a host input
+   failure, and a `first-stop` tuple after successful admission is the guest
+   outcome. Treat alarm evidence as a host timeout; other abnormal process
+   failures are host execution failures. A guest fault or exhausted guest
+   budget is distinct from either host result. Line-buffered milestone output
+   remains available if the host alarm fires. The trace includes only fetch,
+   remap, successful post-remap fetch, guest-work and first-stop fields; it
+   omits the local path, raw ROM words, and other registers. Keep the trace,
+   timing, and digest output files private.
+5. Preserve only the candidate identity, source and environment, local digest,
+   authorized scope, sanitized milestone/stop tuples, the separate host
+   elapsed result, and disposition in ignored local or external storage.
+   Record host timeout, host execution failure, and guest stop independently.
+   Record the firmware outcome as unavailable, mismatched, unsupported before
+   milestone, budget-stopped, or reached. Do not retry automatically; resolve
+   the first result before any separately authorized follow-up run.
 
 The source trace smoke covers only the authored fixture, an authored short
-span, an absent input, and a missing host path. It does not stand in for a
-supplied-firmware result.
+span, an absent input, and a missing host path. It also replays the positive
+image byte-for-byte at the trace level, checks an authored remap followed by
+an unbacked fetch, and checks an authored loop that exhausts the guest-work
+budget. The remap line reports the transition itself. A separate
+`post-remap-fetch` line is emitted only for the first later fetch whose bus
+status is successful while the low DRAM map is selected; permanent-ROM fetches
+remain possible under that map.
+
+The first-stop tick is the zero-based attempted instruction where a guest
+fault occurs. `guest-work attempted` is the total attempt count, including a
+faulting attempt. For budget exhaustion, the stop tick and attempted count are
+both 4096 because all 4096 instructions completed. Neither value is host
+elapsed time or a nominal clock count. Authored trace evidence does not stand
+in for a supplied-firmware result.
 
 ## Native source contract inspected
 
