@@ -2613,6 +2613,42 @@ static void test_block_remap_store(machine *instance, uint8_t *image) {
           "the triggering word is discarded and the rest reach DRAM");
 }
 
+/* Under MSYSBits 0x01, VRAM ends at 1 MiB. A store that starts on the last
+   low-window word would remap and then fail on the next one. */
+static void test_refused_remap_store(machine *instance, uint8_t *image) {
+  static const uint32_t code[2] = {
+      0xe5845000U, /* STR r5, [r4]. */
+      0xe8a00006U, /* STMIA r0!, {r1, r2}. */
+  };
+  uint32_t init[15] = {0};
+  machine_stop stop;
+  event_log log;
+  const machine_event *fault;
+
+  init[0] = 0x000ffffcU;
+  init[1] = 0xb1U;
+  init[2] = 0xb2U;
+  init[4] = 0x03300004U;
+  init[5] = 1U;
+  REQUIRE(run_block(instance, image, init, code, 2U, &log, &stop) ==
+                  MACHINE_STATUS_DATA_UNMAPPED &&
+              stop.stage == MACHINE_STAGE_DATA_WRITE &&
+              stop.cpu_address == BLOCK_CODE + 4U,
+          "a block store past the end of VRAM stops at data-write");
+  REQUIRE(machine_current_mapping(instance) == MACHINE_MAPPING_LOW_ROM &&
+              count_kind(&log, MACHINE_EVENT_MAPPING) == 0U,
+          "a refused block store does not remap");
+  fault = find_event(&log, MACHINE_EVENT_WRITE, 1U);
+  REQUIRE(count_kind(&log, MACHINE_EVENT_WRITE) == 2U && fault != NULL &&
+              fault->address == 0x00100000U &&
+              fault->bus_status == MACHINE_BUS_UNMAPPED,
+          "a refused block store reports its failing word once");
+  REQUIRE(reg(instance, 0U) == 0x000ffffcU && reg(instance, 1U) == 0xb1U &&
+              reg(instance, 2U) == 0xb2U &&
+              reg(instance, 15U) == BLOCK_CODE + 4U,
+          "a refused block store changes no register");
+}
+
 static void test_block_transfer(void) {
   machine *instance;
   uint8_t *image;
@@ -2624,6 +2660,7 @@ static void test_block_transfer(void) {
   test_refused_block_transfers(instance, image);
   test_failed_block_transfers(instance, image);
   test_block_remap_store(instance, image);
+  test_refused_remap_store(instance, image);
   free(image);
   machine_destroy(instance);
 }
