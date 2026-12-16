@@ -48,7 +48,8 @@ specifies 1 MiB of ROM. The technical guide section 3-1-4 describes the
 The permanent range is `0x03000000–0x030fffff`. Both ROM views read the same
 owned image. A 1 MiB image backs the entire window. The existing 512 KiB
 authored profile backs its first half. Writes in the 1 MiB low decode
-window select the 2 MiB low DRAM range. The store that triggers the
+window switch the low range from ROM to RAM, decoded as described under
+MSYSBits below. The store that triggers the
 map change is discarded as a modeling choice because the guide does not specify
 whether that write reaches the newly selected RAM. A later independent store,
 read, and instruction fetch establish the RAM result. The upper ROM half is unbacked with the 512 KiB fixture. The boot
@@ -57,7 +58,8 @@ VRAM, whose all-zero words are skipped conditional instructions, and stops at
 the first unmapped fetch. The boot witness also uses VRAM as scratch memory.
 
 The implemented ARM60 behavior is below. It follows the ARM60 data sheet
-sections on the condition field, data processing and single data transfer.
+sections on the condition field, data processing, single data transfer and
+block data transfer.
 
 Every instruction honors its condition field. A failed condition advances
 the program counter and does no register, flag or bus work. Condition `1111`
@@ -91,6 +93,27 @@ Single data transfer covers word and byte `LDR` and `STR`:
 - Refused: a register offset with bit 4 set; writeback to R15 or to the
   transfer register; an offset register of R15, or equal to a base that is
   written back; post-indexing with the W bit set; and a byte transfer of R15.
+
+Block data transfer covers `LDM` and `STM`:
+
+- All four addressing modes work, with and without writeback. The lowest
+  register uses the lowest address, and writeback moves the base by four bytes
+  for each listed register. All addresses come from the original base.
+- A loaded R15 transfers control. A stored R15 is the instruction address plus
+  twelve.
+- Without writeback the base may be in the list: a load takes the memory value
+  and a store writes the original base.
+- Refused at decode: the S bit, R15 as base, an empty list, and writeback with
+  the base in the list.
+- Partial transfers fail closed, which is a modeling choice. A load commits
+  registers only after every word was read. A store classifies every word
+  before the first write, so a failing word leaves memory, registers and the
+  mapping unchanged. A store accepts RAM only: ROM stops as read-only, and
+  device registers and every other address stop as unmapped.
+- An unaligned base stops as data-unaligned. A range that wraps below address
+  zero stops at its first, unmapped word.
+- A store made before the remap with a low base remaps on its first word,
+  discards that word and writes the rest to RAM.
 
 Other supported forms:
 
@@ -143,21 +166,53 @@ measured, so that value is an assumption about this unit.
 MADAM MSYSBits at `0x03300004` is a read/write word that resets to `0x29`,
 the fitted 1 MiB + 1 MiB DRAM and 1 MiB VRAM map. The specification gives
 zero at reset; the fitted value is a modeling choice. A write is accepted
-when all bits above 6 are clear, the VRAM field in bits 2:0 is 1 or 2, and
-the DRAM set fields in bits 6:5 and 4:3 are each 0, 1 or 2. SLTime at
-`0x0330000c` is a read/write word that resets to `0x007fffff` and accepts
-bits 22:0. A refused value stops at data-write and preserves the stored word.
-Byte access and MCTL at offset 8 are refused. See the [MADAM register
+when all bits above 6 are clear, the VRAM field in bits 2:0 is 1 or 2, the
+first DRAM set field in bits 6:5 is 0, 1 or 2, and the second set field in
+bits 4:3 is 0 to 3.
+
+The stored value decides the map from address zero:
+
+| Part | Field | Window size |
+| --- | --- | --- |
+| First DRAM set | bits 6:5 | 0, 1 or 4 MiB |
+| Second DRAM set | bits 4:3 | 0, 1, 4 or 16 MiB |
+| VRAM | bits 2:0 | 1 or 2 MiB |
+
+An empty set takes no address space. The DRAM window is clipped to 16 MiB less
+the VRAM size, and VRAM follows it. Each fitted DRAM set repeats every 1 MiB
+inside its window. Only the first VRAM MiB is fitted: a second MiB reads zero
+and discards writes. Addresses past the total are unmapped. Before the remap,
+the low 1 MiB belongs to the ROM overlay and DRAM is hidden from the CPU,
+while VRAM above that MiB is visible.
+
+The same decode serves CPU access, inspection, the player bus, sector DMA and
+scanout. Device transfers ignore the CPU overlay. The player bus and sector
+DMA need one contiguous run of DRAM, and the display list and bitmap need one
+of VRAM. The first and last bytes are checked when the transfer is programmed
+and again when it happens.
+
+These are unmeasured modeling choices: the fitted sets repeating inside larger
+windows, the unfitted VRAM MiB reading zero, the 16 MiB clip, the order of the
+sets, and the refresh reads below returning zero.
+
+Word reads of `0x03206100` and `0x03206900`, two VRAM refresh addresses,
+return zero and have no effect. Other widths, writes and neighbouring
+addresses are refused.
+
+SLTime at `0x0330000c` is a read/write word that resets to `0x007fffff` and
+accepts bits 22:0. A refused value stops at data-write and preserves the stored
+word. Byte access and MCTL at offset 8 are refused. See the [MADAM register
 specification](https://3dodev.com/_media/documentation/hardware/opera/opera_-_hardware_addresses_1993-10-20_.pdf#page=8).
 
 The model has these open limits:
 
-- MSYSBits does not yet drive address decode or bank aliasing, so memory
-  sizing is not modeled. SLTime has no timing effect.
+- The MSYSBits map is exercised by authored guests only. No supplied firmware
+  has been run with this behavior, and no board was measured. SLTime has no
+  timing effect.
 - Reads of the high part of the low overlay and accesses to the SVF range are
   refused.
 - The store that triggers the remap is discarded.
-- `LDM`, `STM`, multiply, swap and exceptions stop at decode.
+- Multiply, swap, exceptions and `LDM`/`STM` with the S bit stop at decode.
 
 Other instruction encodings, unaligned
 accesses, unsupported or unbacked addresses, exceptions, and device behavior
@@ -231,7 +286,8 @@ use this bounded procedure:
    failures are host execution failures. A guest fault or exhausted guest
    budget is distinct from either host result. Line-buffered milestone output
    remains available if the host alarm fires. The trace includes only fetch,
-   remap, successful post-remap fetch, guest-work and first-stop fields; it
+   remap, successful post-remap fetch, DRAM entry, faulting data address,
+   guest-work and first-stop fields; it
    omits the local path, raw ROM words, and other registers. Keep the trace,
    timing, and digest output files private.
 5. Preserve only the candidate identity, source and environment, local digest,
@@ -250,6 +306,13 @@ the refusal and host failure paths. The remap line reports the transition itself
 `post-remap-fetch` line is emitted only for the first later fetch whose bus
 status is successful while the low DRAM map is selected; permanent-ROM fetches
 remain possible under that map.
+
+A `dram-entry` line reports the first successful fetch of address zero with the
+low mapping already on RAM. It reports a fetch: by itself it does not prove
+that the guest copied anything there or sized memory correctly. The authored
+sizing guest therefore also asserts its final MSYSBits value. A `data-fault`
+line gives the address of the last refused data access, just before a
+`first-stop` in a data stage. Neither line carries instruction or data words.
 
 The first-stop tick is the zero-based attempted instruction where a guest
 fault occurs. `guest-work attempted` is the total attempt count, including a
