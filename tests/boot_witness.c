@@ -1321,7 +1321,7 @@ static void test_madam_configuration(void) {
       {0x03300004U, 0x00000009U, 0x0000002bU}, /* VRAM field 3. */
       {0x03300004U, 0x00000001U, 0x0000002cU}, /* VRAM field 4. */
       {0x03300004U, 0x0000004aU, 0x00000069U}, /* First set field 3. */
-      {0x03300004U, 0x00000029U, 0x00000039U}, /* Second set field 3. */
+      {0x03300004U, 0x00000039U, 0x00000079U}, /* First set 3, second 3. */
       {0x03300004U, 0x00000052U, 0x000000a9U}, /* Bit 7. */
       {0x03300004U, 0x00000052U, 0x00000229U}, /* Bit 9. */
       {0x03300004U, 0x00000052U, 0x00010029U}, /* Bit 16. */
@@ -2590,6 +2590,551 @@ static void test_block_transfer(void) {
   machine_destroy(instance);
 }
 
+/* Access guest: each operation loads r2 with an address and r3 with a value
+   from ROM literals and then runs one transfer word. It runs from the
+   permanent ROM window so a remap does not move the code, then spins. */
+typedef struct guest_op {
+  uint32_t word;
+  uint32_t address;
+  uint32_t value;
+} guest_op;
+
+#define OP_STR UINT32_C(0xe5823000)
+#define OP_STRB UINT32_C(0xe5c23000)
+#define OP_LDR(rd) (UINT32_C(0xe5920000) | ((uint32_t)(rd) << 12U))
+#define OP_LDRB(rd) (UINT32_C(0xe5d20000) | ((uint32_t)(rd) << 12U))
+#define SET_MSYSBITS(value) {OP_STR, UINT32_C(0x03300004), (value)}
+#define REMAP {OP_STR, UINT32_C(0), UINT32_C(0)}
+#define COUNT_OF(array) (sizeof(array) / sizeof((array)[0]))
+
+static void build_access_image(uint8_t *image, const guest_op *ops,
+                               size_t count) {
+  size_t index;
+  (void)memset(image, 0, BOOT_IMAGE_SIZE);
+  put_be32(image, 0x00U, UINT32_C(0xe59ff000)); /* LDR pc, [pc]. */
+  put_be32(image, 0x08U, UINT32_C(0x03000040));
+  for (index = 0U; index < count; index += 1U) {
+    size_t code = 0x40U + index * 12U;
+    uint32_t offset = UINT32_C(0xfb8) - (uint32_t)index * 4U;
+    put_be32(image, code, UINT32_C(0xe59f2000) | offset);
+    put_be32(image, code + 4U, UINT32_C(0xe59f3000) | offset);
+    put_be32(image, code + 8U, ops[index].word);
+    put_be32(image, 0x1000U + index * 8U, ops[index].address);
+    put_be32(image, 0x1004U + index * 8U, ops[index].value);
+  }
+  put_be32(image, 0x40U + count * 12U, UINT32_C(0xeafffffe)); /* B . */
+}
+
+static void run_ops(machine *instance, uint8_t *image, const guest_op *ops,
+                    size_t count) {
+  machine_stop stop;
+  build_access_image(image, ops, count);
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 1U + 3U * count, NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET,
+          "every access guest operation succeeds");
+}
+
+static int unmapped(const machine *instance, uint32_t address) {
+  uint32_t value = 0U;
+  return machine_inspect_word(instance, address, &value) ==
+         MACHINE_STATUS_DATA_UNMAPPED;
+}
+
+static void test_memory_layout(machine *instance, uint8_t *image) {
+  static const guest_op standard[] = {
+      REMAP,
+      {OP_STR, 0x000000U, 0xa0a0a0a0U},
+      {OP_STR, 0x100000U, 0xa1a1a1a1U},
+      {OP_STR, 0x200000U, 0xa2a2a2a2U},
+  };
+  static const guest_op wide[] = {
+      SET_MSYSBITS(0x52U),
+      REMAP,
+      {OP_STR, 0x000000U, 0x01020304U},
+      {OP_STR, 0x400000U, 0x11121314U},
+      {OP_STR, 0x800000U, 0x21222324U},
+      {OP_STR, 0x900000U, 0x31323334U},
+      {OP_STRB, 0x100003U, 0x0000007eU},
+      {OP_STRB, 0x900001U, 0x000000eeU},
+      {OP_LDRB(4), 0x300003U, 0U},
+      {OP_LDRB(5), 0x900001U, 0U},
+      {OP_LDR(6), 0x900000U, 0U},
+      {OP_LDRB(7), 0x800001U, 0U},
+  };
+  static const guest_op half[] = {
+      SET_MSYSBITS(0x22U),
+      REMAP,
+      {OP_STR, 0x100000U, 0x22000001U},
+  };
+  static const guest_op half_back[] = {
+      SET_MSYSBITS(0x22U),
+      REMAP,
+      {OP_STR, 0x100000U, 0x22000001U},
+      SET_MSYSBITS(0x29U),
+  };
+  static const guest_op second_set[] = {
+      SET_MSYSBITS(0x0aU),
+      REMAP,
+      {OP_STR, 0x000000U, 0x0a000001U},
+      SET_MSYSBITS(0x29U),
+  };
+  static const guest_op clipped[] = {
+      SET_MSYSBITS(0x1aU),
+      REMAP,
+      {OP_STR, 0xe00000U, 0x1a000001U},
+      {OP_STR, 0xf00000U, 0x1a000002U},
+  };
+  static const guest_op clipped_back[] = {
+      SET_MSYSBITS(0x1aU),
+      REMAP,
+      {OP_STR, 0xe00000U, 0x1a000001U},
+      SET_MSYSBITS(0x29U),
+  };
+  static const guest_op single_vram[] = {
+      SET_MSYSBITS(0x19U),
+      REMAP,
+      {OP_STR, 0xf00000U, 0x19000001U},
+      SET_MSYSBITS(0x29U),
+  };
+
+  run_ops(instance, image, standard, COUNT_OF(standard));
+  REQUIRE(word_at(instance, 0x000000U) == 0xa0a0a0a0U &&
+              word_at(instance, 0x100000U) == 0xa1a1a1a1U &&
+              word_at(instance, 0x200000U) == 0xa2a2a2a2U &&
+              unmapped(instance, 0x300000U),
+          "0x29 keeps two distinct DRAM MiBs and VRAM at 0x200000");
+
+  run_ops(instance, image, wide, COUNT_OF(wide));
+  REQUIRE(word_at(instance, 0x100000U) == 0x0102037eU &&
+              word_at(instance, 0x500000U) == 0x11121314U &&
+              word_at(instance, 0x000000U) != word_at(instance, 0x400000U),
+          "0x52 repeats each DRAM set every MiB and keeps the sets apart");
+  REQUIRE(word_at(instance, 0x800000U) == 0x21222324U &&
+              word_at(instance, 0x900000U) == 0U &&
+              unmapped(instance, 0xa00000U),
+          "0x52 puts VRAM at 0x800000 with an unfitted second MiB");
+  REQUIRE(reg(instance, 4U) == 0x7eU && reg(instance, 5U) == 0U &&
+              reg(instance, 6U) == 0U && reg(instance, 7U) == 0x22U,
+          "0x52 byte access agrees with word access");
+
+  run_ops(instance, image, half, COUNT_OF(half));
+  REQUIRE(word_at(instance, 0x100000U) == 0x22000001U &&
+              word_at(instance, 0x200000U) == 0U &&
+              unmapped(instance, 0x300000U),
+          "0x22 starts VRAM at 0x100000 and leaves 0x200000 unfitted");
+  run_ops(instance, image, half_back, COUNT_OF(half_back));
+  REQUIRE(word_at(instance, 0x200000U) == 0x22000001U &&
+              word_at(instance, 0x100000U) == 0U,
+          "the word written at 0x100000 under 0x22 is in VRAM");
+
+  run_ops(instance, image, second_set, COUNT_OF(second_set));
+  REQUIRE(word_at(instance, 0x100000U) == 0x0a000001U &&
+              word_at(instance, 0x000000U) == 0U,
+          "an empty first set takes no address space");
+
+  run_ops(instance, image, clipped, COUNT_OF(clipped));
+  REQUIRE(word_at(instance, 0xe00000U) == 0x1a000001U &&
+              word_at(instance, 0xf00000U) == 0U &&
+              unmapped(instance, 0x1000000U),
+          "0x1a clips DRAM so VRAM sits at 0xe00000 below 16 MiB");
+  run_ops(instance, image, clipped_back, COUNT_OF(clipped_back));
+  REQUIRE(word_at(instance, 0x200000U) == 0x1a000001U,
+          "the word written at 0xe00000 under 0x1a is in VRAM");
+  run_ops(instance, image, single_vram, COUNT_OF(single_vram));
+  REQUIRE(word_at(instance, 0x200000U) == 0x19000001U,
+          "0x19 puts VRAM at 0xf00000");
+  REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK &&
+              word_at(instance, 0x03300004U) == 0x29U,
+          "a cold reset restores the fitted configuration");
+}
+
+static void test_layout_sweep(machine *instance, uint8_t *image) {
+  uint32_t value;
+  unsigned accepted = 0U;
+  for (value = 0U; value < 128U; value += 1U) {
+    guest_op ops[] = {SET_MSYSBITS(0U), REMAP};
+    uint32_t address;
+    int okay = 1;
+    if (((value & 7U) != 1U && (value & 7U) != 2U) || (value >> 5U) == 3U) {
+      continue;
+    }
+    accepted += 1U;
+    ops[0].value = value;
+    run_ops(instance, image, ops, COUNT_OF(ops));
+    okay &= word_at(instance, 0x03300004U) == value;
+    for (address = 0U; address <= 0x1100000U; address += 0x40000U) {
+      uint32_t word = 0U;
+      machine_status status = machine_inspect_word(instance, address, &word);
+      okay &= status == MACHINE_STATUS_DATA_UNMAPPED ||
+              (address < 0x1000000U && status == MACHINE_STATUS_OK);
+    }
+    if (!okay) {
+      (void)fprintf(stderr, "msysbits %02x\n", (unsigned)value);
+      REQUIRE(0, "every accepted configuration decodes within bounds");
+    }
+  }
+  REQUIRE(accepted == 24U, "the sweep covers all accepted configurations");
+}
+
+typedef struct block_provider {
+  unsigned calls;
+} block_provider;
+
+static int provide_block(void *context, uint32_t lba, uint8_t *scratch,
+                         size_t capacity, size_t *out_actual) {
+  block_provider *provider = (block_provider *)context;
+  size_t index;
+  provider->calls += 1U;
+  for (index = 0U; index < capacity; index += 1U) {
+    scratch[index] = (uint8_t)(index + 3U + (size_t)lba);
+  }
+  *out_actual = capacity;
+  return 1;
+}
+
+/* Selects the drive, sends a one-sector READ of LBA 0 and programs DMA. An
+   optional last operation changes MSYSBits while the transfer is in flight. */
+static void run_sector_dma(machine *instance, uint8_t *image, uint32_t msys,
+                           uint32_t destination, uint32_t later) {
+  static const uint8_t command[7] = {0x10U, 0U, 0U, 0U, 1U, 0U, 1U};
+  guest_op ops[14] = {SET_MSYSBITS(0U), REMAP,
+                      {OP_STRB, 0x03400500U, 0U}};
+  size_t count = 3U;
+  size_t index;
+  machine_stop stop;
+  ops[0].value = msys;
+  for (index = 0U; index < 7U; index += 1U) {
+    ops[count].word = OP_STRB;
+    ops[count].address = 0x03400580U;
+    ops[count].value = command[index];
+    count += 1U;
+  }
+  ops[count].word = OP_STR;
+  ops[count].address = 0x03300540U;
+  ops[count].value = destination;
+  count += 1U;
+  ops[count].word = OP_STR;
+  ops[count].address = 0x03300544U;
+  ops[count].value = 2048U;
+  count += 1U;
+  if (later != 0U) {
+    ops[count].word = OP_STR;
+    ops[count].address = 0x03300004U;
+    ops[count].value = later;
+    count += 1U;
+  }
+  build_access_image(image, ops, count);
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 1U + 3U * count + 32U, NULL, NULL,
+                          &stop) == MACHINE_STATUS_BUDGET,
+          "sector guest runs past the completion deadline");
+}
+
+static void test_dma_layout(machine *instance, uint8_t *image) {
+  static const struct {
+    uint32_t msys;
+    uint32_t destination;
+    uint32_t later;
+  } refused[] = {
+      {0x52U, 0x800000U, 0U},    /* VRAM. */
+      {0x52U, 0x0ffc00U, 0U},    /* Crosses a first-set alias. */
+      {0x52U, 0x400000U, 0x22U}, /* Unmapped by completion time. */
+  };
+  block_provider provider = {0U};
+  size_t index;
+  REQUIRE(machine_attach_media(instance, 2048U, provide_block, &provider) ==
+              MACHINE_STATUS_OK,
+          "layout media attachment");
+  run_sector_dma(instance, image, 0x52U, 0x400000U, 0U);
+  REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_COMPLETE &&
+              provider.calls == 1U &&
+              word_at(instance, 0x400000U) == 0x03040506U &&
+              word_at(instance, 0x4007fcU) == 0xff000102U &&
+              word_at(instance, 0x000000U) == 0U,
+          "sector DMA under 0x52 lands in the second set and not at zero");
+  for (index = 0U; index < COUNT_OF(refused); index += 1U) {
+    provider.calls = 0U;
+    run_sector_dma(instance, image, refused[index].msys,
+                   refused[index].destination, refused[index].later);
+    if (machine_sector_status(instance) != MACHINE_SECTOR_DMA_REJECTED ||
+        provider.calls != 0U) {
+      (void)fprintf(stderr, "dma row %zu\n", index);
+      REQUIRE(0, "an unbacked DMA span is rejected without a provider call");
+    }
+  }
+}
+
+#define FIELD_BUDGET UINT64_C(230000)
+
+static void test_player_bus_layout(machine *instance, uint8_t *image) {
+  static const guest_op wide[] = {
+      SET_MSYSBITS(0x52U),
+      REMAP,
+      {OP_STR, 0x03300570U, 0x400000U},
+      {OP_STR, 0x03300574U, 4U},
+  };
+  static const guest_op vram[] = {
+      SET_MSYSBITS(0x22U),
+      REMAP,
+      {OP_STR, 0x100000U, 0x5a5a5a5aU},
+      {OP_STR, 0x03300570U, 0x100000U},
+      {OP_STR, 0x03300574U, 4U},
+  };
+  static const guest_op moved[] = {
+      REMAP,
+      {OP_STR, 0x03300570U, 0x100000U},
+      {OP_STR, 0x03300574U, 4U},
+      SET_MSYSBITS(0x22U),
+      {OP_STR, 0x100000U, 0x5a5a5a5aU},
+  };
+  machine_stop stop;
+
+  build_access_image(image, wide, COUNT_OF(wide));
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, FIELD_BUDGET, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              word_at(instance, 0x400000U) == 0x80000000U &&
+              word_at(instance, 0x000000U) == 0U,
+          "the player bus latches into 0x400000 under 0x52");
+  build_access_image(image, vram, COUNT_OF(vram));
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, FIELD_BUDGET, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              word_at(instance, 0x100000U) == 0x5a5a5a5aU,
+          "a VRAM player bus destination is left unchanged");
+  build_access_image(image, moved, COUNT_OF(moved));
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, FIELD_BUDGET, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              word_at(instance, 0x100000U) == 0x5a5a5a5aU,
+          "the player bus destination is translated again at the latch");
+}
+
+typedef struct frame_record {
+  unsigned frames;
+  uint32_t first_pixel;
+} frame_record;
+
+static void record_frame(void *context, uint64_t tick, const uint32_t *pixels,
+                         uint32_t width, uint32_t height,
+                         size_t stride_pixels) {
+  frame_record *record = (frame_record *)context;
+  (void)tick;
+  (void)width;
+  (void)height;
+  (void)stride_pixels;
+  record->frames += 1U;
+  record->first_pixel = pixels[0];
+}
+
+static void test_scanout_layout(machine *instance, uint8_t *image) {
+  static const struct {
+    uint32_t list;
+    uint32_t bitmap;
+    unsigned frames;
+  } rows[] = {
+      {0x800000U, 0x801000U, 1U},
+      {0x200000U, 0x801000U, 0U}, /* DRAM under 0x52. */
+      {0x900000U, 0x801000U, 0U}, /* Unfitted VRAM. */
+      {0x800000U, 0x201000U, 0U}, /* Bitmap in DRAM. */
+      {0x800000U, 0x8fff00U, 0U}, /* Bitmap runs into the unfitted MiB. */
+  };
+  size_t index;
+  for (index = 0U; index < COUNT_OF(rows); index += 1U) {
+    guest_op ops[] = {
+        SET_MSYSBITS(0x52U),
+        REMAP,
+        {OP_STR, 0U, 0x00258200U},
+        {OP_STR, 0U, 0U},
+        {OP_STR, 0U, 0U},
+        {OP_STR, 0U, 0U},
+        {OP_STR, 0U, 0xc0000000U},
+        {OP_STR, 0U, 0x7c000000U},
+        {OP_STR, 0x03300580U, 0U},
+    };
+    frame_record record = {0U, 0U};
+    machine_sinks sinks = {record_frame, NULL, NULL};
+    machine_stop stop;
+    uint32_t word;
+    sinks.context = &record;
+    for (word = 0U; word < 5U; word += 1U) {
+      ops[2U + word].address = rows[index].list + word * 4U;
+    }
+    ops[3].value = rows[index].bitmap;
+    ops[4].value = rows[index].bitmap;
+    ops[5].value = rows[index].list;
+    ops[7].address = rows[index].bitmap;
+    ops[8].value = rows[index].list;
+    build_access_image(image, ops, COUNT_OF(ops));
+    load_fixture(instance, image);
+    if (machine_advance_observed(instance, FIELD_BUDGET, NULL, NULL, &sinks,
+                                 &stop) != MACHINE_STATUS_BUDGET ||
+        record.frames != rows[index].frames ||
+        (rows[index].frames != 0U && record.first_pixel != 0xffff0000U)) {
+      (void)fprintf(stderr, "scanout row %zu\n", index);
+      REQUIRE(0, "scanout follows the programmed VRAM window");
+    }
+  }
+}
+
+static void test_refresh_reads(machine *instance, uint8_t *image) {
+  static const guest_op accepted[] = {
+      {OP_LDR(4), 0x03000000U, 0U},
+      {OP_LDR(5), 0x03000000U, 0U},
+      {OP_LDR(4), 0x03206100U, 0U},
+      {OP_LDR(5), 0x03206900U, 0U},
+  };
+  static const guest_op refused[] = {
+      {OP_LDRB(4), 0x03206100U, 0U}, {OP_LDRB(4), 0x03206900U, 0U},
+      {OP_STR, 0x03206100U, 1U},     {OP_STR, 0x03206900U, 1U},
+      {OP_STRB, 0x03206100U, 1U},    {OP_STRB, 0x03206900U, 1U},
+      {OP_LDR(4), 0x032060fcU, 0U},  {OP_LDR(4), 0x03206104U, 0U},
+      {OP_LDR(4), 0x032068fcU, 0U},  {OP_LDR(4), 0x03206904U, 0U},
+  };
+  size_t index;
+  run_ops(instance, image, accepted, COUNT_OF(accepted));
+  REQUIRE(reg(instance, 4U) == 0U && reg(instance, 5U) == 0U &&
+              word_at(instance, 0x03206100U) == 0U &&
+              word_at(instance, 0x03206900U) == 0U &&
+              word_at(instance, 0x03300004U) == 0x29U &&
+              machine_current_mapping(instance) == MACHINE_MAPPING_LOW_ROM,
+          "word reads of both refresh addresses return zero with no effect");
+  for (index = 0U; index < COUNT_OF(refused); index += 1U) {
+    machine_stop stop;
+    build_access_image(image, &refused[index], 1U);
+    load_fixture(instance, image);
+    if (machine_advance(instance, 4U, NULL, NULL, &stop) !=
+            MACHINE_STATUS_DATA_UNMAPPED ||
+        reg(instance, 4U) != 0U) {
+      (void)fprintf(stderr, "refresh row %zu\n", index);
+      REQUIRE(0, "other widths, writes and neighbours are refused");
+    }
+  }
+}
+
+/* Authored sizing guest: program 0x52, remap, then try candidate
+   configurations until every MiB of one holds its own value and complement.
+   It then copies a program to address zero and enters it. */
+typedef struct sizing_candidate {
+  uint32_t msys;
+  uint32_t mib;
+} sizing_candidate;
+
+static const sizing_candidate sizing_all[] = {
+    {0x1aU, 16U}, {0x49U, 6U}, {0x22U, 3U}, {0x29U, 3U}, {0x09U, 2U}};
+static const sizing_candidate sizing_wrong[] = {{0x22U, 3U}, {0x49U, 6U}};
+
+static void build_sizing_image(uint8_t *image,
+                               const sizing_candidate *candidates,
+                               size_t count) {
+  static const uint32_t program[] = {
+      0xe3a08633U, /* 0x10 MOV r8, #0x03300000. */
+      0xe3a01052U, /* 0x14 MOV r1, #0x52. */
+      0xe5881004U, /* 0x18 STR r1, [r8, #4]. */
+      0xe3a00000U, /* 0x1c MOV r0, #0. */
+      0xe5800000U, /* 0x20 STR r0, [r0]. */
+      0xe59f90d4U, /* 0x24 LDR r9, =table. */
+      0xe59f70d4U, /* 0x28 LDR r7, =first value. */
+      0xe3a0a000U, /* 0x2c MOV r10, #candidates. */
+      0xe4991004U, /* 0x30 next candidate: LDR r1, [r9], #4. */
+      0xe4992004U, /* 0x34 LDR r2, [r9], #4. */
+      0xe5881004U, /* 0x38 STR r1, [r8, #4]. */
+      0xe3a03000U, /* 0x3c MOV r3, #0. */
+      0xe0874003U, /* 0x40 write: ADD r4, r7, r3. */
+      0xe1e05004U, /* 0x44 MVN r5, r4. */
+      0xe1a06a03U, /* 0x48 MOV r6, r3, LSL #20. */
+      0xe8860030U, /* 0x4c STMIA r6, {r4, r5}. */
+      0xe2833001U, /* 0x50 ADD r3, r3, #1. */
+      0xe1530002U, /* 0x54 CMP r3, r2. */
+      0x1afffff8U, /* 0x58 BNE write. */
+      0xe3a03000U, /* 0x5c MOV r3, #0. */
+      0xe0874003U, /* 0x60 check: ADD r4, r7, r3. */
+      0xe1e05004U, /* 0x64 MVN r5, r4. */
+      0xe1a06a03U, /* 0x68 MOV r6, r3, LSL #20. */
+      0xe8961800U, /* 0x6c LDMIA r6, {r11, r12}. */
+      0xe15b0004U, /* 0x70 CMP r11, r4. */
+      0x015c0005U, /* 0x74 CMPEQ r12, r5. */
+      0x1a000003U, /* 0x78 BNE failed. */
+      0xe2833001U, /* 0x7c ADD r3, r3, #1. */
+      0xe1530002U, /* 0x80 CMP r3, r2. */
+      0x1afffff5U, /* 0x84 BNE check. */
+      0xea000001U, /* 0x88 B found. */
+      0xe25aa001U, /* 0x8c failed: SUBS r10, r10, #1. */
+      0x1affffe6U, /* 0x90 BNE next candidate. */
+      0xe3a01403U, /* 0x94 found: MOV r1, #0x03000000. */
+      0xe2811f60U, /* 0x98 ADD r1, r1, #0x180. */
+      0xe8b1003cU, /* 0x9c LDMIA r1!, {r2-r5}. */
+      0xe8a0003cU, /* 0xa0 STMIA r0!, {r2-r5}. */
+      0xe3a0f000U, /* 0xa4 MOV pc, #0. */
+  };
+  size_t index;
+  (void)memset(image, 0, BOOT_IMAGE_SIZE);
+  put_be32(image, 0x00U, UINT32_C(0xe59ff000)); /* LDR pc, [pc]. */
+  put_be32(image, 0x08U, UINT32_C(0x03000010));
+  for (index = 0U; index < COUNT_OF(program); index += 1U) {
+    put_be32(image, 0x10U + index * 4U, program[index]);
+  }
+  put_be32(image, 0x2cU, UINT32_C(0xe3a0a000) | (uint32_t)count);
+  put_be32(image, 0x100U, UINT32_C(0x03000200));
+  put_be32(image, 0x104U, UINT32_C(0x5a000001));
+  for (index = 0U; index < 4U; index += 1U) {
+    put_be32(image, 0x180U + index * 4U, dram_program[index]);
+  }
+  for (index = 0U; index < count; index += 1U) {
+    put_be32(image, 0x200U + index * 8U, candidates[index].msys);
+    put_be32(image, 0x204U + index * 8U, candidates[index].mib);
+  }
+}
+
+static int export_sizing_fixture(const char *path) {
+  uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, (size_t)1);
+  int okay;
+  if (image == NULL) {
+    return 0;
+  }
+  build_sizing_image(image, sizing_all, COUNT_OF(sizing_all));
+  okay = write_bytes(path, image, BOOT_IMAGE_SIZE);
+  free(image);
+  return okay;
+}
+
+static void check_sizing(machine *instance, uint8_t *image,
+                         const sizing_candidate *candidates, size_t count,
+                         uint32_t msys, uint64_t fault_tick,
+                         const char *label) {
+  machine_stop stop;
+  build_sizing_image(image, candidates, count);
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 1000U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_DATA_UNMAPPED &&
+              stop.tick == fault_tick && stop.cpu_address == 8U &&
+              reg(instance, 6U) == 0x5aU &&
+              word_at(instance, 0U) == dram_program[0] &&
+              word_at(instance, 0x03300004U) == msys,
+          label);
+}
+
+static void test_memory_configuration(void) {
+  machine *instance;
+  uint8_t *image;
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  test_memory_layout(instance, image);
+  test_layout_sweep(instance, image);
+  test_dma_layout(instance, image);
+  test_player_bus_layout(instance, image);
+  test_scanout_layout(instance, image);
+  test_refresh_reads(instance, image);
+  check_sizing(instance, image, sizing_all, COUNT_OF(sizing_all), 0x29U, 310U,
+               "the sizing guest enters DRAM with MSYSBits 0x29");
+  check_sizing(instance, image, sizing_wrong, COUNT_OF(sizing_wrong), 0x49U,
+               127U, "a failed sizing still enters DRAM and ends with 0x49");
+  free(image);
+  machine_destroy(instance);
+}
+
 #define SWEEP_SEED UINT32_C(0x2545f491)
 #define SWEEP_RANDOM_CASES 2048U
 #define SWEEP_FORCED_CASES 256U
@@ -2711,12 +3256,16 @@ int main(int argc, char **argv) {
     return export_dram_fixture(argv[2], DRAM_STAY) ? EXIT_SUCCESS
                                                    : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-sizing-entry") == 0) {
+    return export_sizing_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (argc != 1) {
     (void)fprintf(stderr,
                   "usage: boot_witness [--write-fixture PATH|--write-short PATH|"
                   "--write-remap-fault PATH|--write-loop PATH|--write-full-rom PATH|"
                   "--write-config-remap PATH|--write-config-stop PATH|"
-                  "--write-dram-entry PATH|--write-dram-stay PATH]\n");
+                  "--write-dram-entry PATH|--write-dram-stay PATH|"
+                  "--write-sizing-entry PATH]\n");
     return EXIT_FAILURE;
   }
 
@@ -2753,6 +3302,7 @@ int main(int argc, char **argv) {
   test_single_transfer();
   test_dram_entry_guest();
   test_block_transfer();
+  test_memory_configuration();
   test_decoder_sweep();
   if (failures != 0U) {
     (void)fprintf(stderr, "boot witness: %u assertion(s) failed\n", failures);

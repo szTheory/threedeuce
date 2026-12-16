@@ -87,6 +87,7 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-config-stop "$task_dir/config-stop.bin"
   "$task_dir/boot_witness" --write-dram-entry "$task_dir/dram-entry.bin"
   "$task_dir/boot_witness" --write-dram-stay "$task_dir/dram-stay.bin"
+  "$task_dir/boot_witness" --write-sizing-entry "$task_dir/sizing-entry.bin"
 
   positive_output=$("$task_dir/trace-firmware" "$task_dir/authored.bin")
   repeat_output=$("$task_dir/trace-firmware" "$task_dir/authored.bin")
@@ -196,6 +197,21 @@ trace_smoke() {
     'first-stop reason=unsupported stage=decode tick=8 address=03000030' \
     'guest-work attempted=9' > "$task_dir/dram-stay.expected"
   cmp "$task_dir/dram-stay.expected" "$task_dir/dram-stay.out"
+
+  "$task_dir/trace-firmware" "$task_dir/sizing-entry.bin" > "$task_dir/sizing-entry.out"
+  "$task_dir/trace-firmware" "$task_dir/sizing-entry.bin" > "$task_dir/sizing-entry-repeat.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=5 instruction=03000020 address=00000000' \
+    'post-remap-fetch tick=6 address=03000024' \
+    'dram-entry tick=308 address=00000000' \
+    'data-fault address=03300008' \
+    'first-stop reason=data-unmapped stage=data-write tick=310 address=00000008' \
+    'guest-work attempted=311' > "$task_dir/sizing-entry.expected"
+  cmp "$task_dir/sizing-entry.expected" "$task_dir/sizing-entry.out"
+  cmp "$task_dir/sizing-entry.expected" "$task_dir/sizing-entry-repeat.out"
 
   if negative_output=$("$task_dir/trace-firmware" "$task_dir/short.bin"); then
     echo "short trace input unexpectedly admitted" >&2
