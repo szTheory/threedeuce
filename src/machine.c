@@ -669,7 +669,6 @@ static machine_status write_byte_at(machine *instance, uint32_t address,
     instance->clio_irq_pending &= ~MACHINE_CLIO_XBUS_IRQ;
     instance->sector_result = value == UINT8_C(0) ? MACHINE_SECTOR_IDLE
                                                   : MACHINE_SECTOR_REJECTED;
-    instance->clio_irq_pending &= ~MACHINE_CLIO_XBUS_IRQ;
     return MACHINE_STATUS_OK;
   }
   if (address >= MACHINE_XBUS_COMMAND &&
@@ -701,6 +700,10 @@ static machine_status write_byte_at(machine *instance, uint32_t address,
       address - MACHINE_VRAM_BASE_U32 < MACHINE_VRAM_SIZE_U32) {
     instance->vram[(size_t)(address - MACHINE_VRAM_BASE_U32)] = value;
     return MACHINE_STATUS_OK;
+  }
+  if (contained_word(address & ~UINT32_C(3), MACHINE_ROM_BASE,
+                     instance->firmware_extent)) {
+    return MACHINE_STATUS_READ_ONLY;
   }
   return MACHINE_STATUS_DATA_UNMAPPED;
 }
@@ -1243,7 +1246,9 @@ static machine_status execute_single_transfer(
                  instruction_address, address, value & UINT32_C(0xff),
                  access_status == MACHINE_STATUS_OK
                      ? MACHINE_BUS_OK
-                     : MACHINE_BUS_UNMAPPED,
+                     : (access_status == MACHINE_STATUS_READ_ONLY
+                                ? MACHINE_BUS_READ_ONLY
+                                : MACHINE_BUS_UNMAPPED),
                  previous, previous);
       if (instance->mapping != previous) {
         emit_event(observer, observer_context, MACHINE_EVENT_MAPPING,

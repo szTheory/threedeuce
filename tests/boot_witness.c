@@ -1383,6 +1383,25 @@ static void test_madam_configuration(void) {
   machine_destroy(instance);
 }
 
+static void test_byte_store_to_rom_is_read_only(void) {
+  machine *instance;
+  uint8_t *image;
+  machine_stop stop;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  put_be32(image, 0U, UINT32_C(0xe3a01403)); /* MOV r1, #0x03000000. */
+  put_be32(image, 4U, UINT32_C(0xe5c11000)); /* STRB r1, [r1]. */
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 2U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_READ_ONLY &&
+              stop.stage == MACHINE_STAGE_DATA_WRITE && stop.cpu_address == 4U,
+          "a byte store to ROM stops as read-only");
+  free(image);
+  machine_destroy(instance);
+}
+
 static void test_condition_field(void) {
   /* One flag vector that passes and one that fails for EQ through LE. */
   static const uint32_t vectors[14][2] = {
@@ -1431,6 +1450,16 @@ static void test_condition_field(void) {
                   stop.cpu_address == 12U && reg(instance, 5U) == expected,
               "a condition gates the marker move");
     }
+  }
+  /* HI and LS with carry and zero both clear isolate the carry term. */
+  for (condition = 8U; condition < 10U; condition += 1U) {
+    put_be32(image, 8U, (condition << 28U) | UINT32_C(0x03a05001));
+    put_be32(image, 16U, UINT32_C(0xd3));
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 3U, NULL, NULL, &stop) ==
+                    MACHINE_STATUS_BUDGET &&
+                reg(instance, 5U) == (condition == 9U ? 1U : 0U),
+            "HI needs carry and LS passes without it");
   }
   put_be32(image, 8U, UINT32_C(0xf3a05001));
   load_fixture(instance, image);
@@ -2273,6 +2302,7 @@ int main(int argc, char **argv) {
   test_instances_and_edges();
   test_config_to_remap();
   test_madam_configuration();
+  test_byte_store_to_rom_is_read_only();
   test_condition_field();
   test_data_processing();
   test_single_transfer();
