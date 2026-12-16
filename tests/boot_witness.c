@@ -471,6 +471,65 @@ static void test_supervisor_saved_status(void) {
   machine_destroy(instance);
 }
 
+static void test_clio_power_on_latch(void) {
+  machine *instance = NULL;
+  uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, 1U);
+  machine_stop stop;
+  uint32_t value;
+
+  REQUIRE(image != NULL, "CLIO cold-reset fixture allocation");
+  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK,
+          "CLIO cold-reset machine");
+  if (image == NULL || instance == NULL) {
+    free(image);
+    machine_destroy(instance);
+    return;
+  }
+  put_be32(image, 0U, UINT32_C(0xe59f101c));  /* LDR r1, [pc, #28]. */
+  put_be32(image, 4U, UINT32_C(0xe5912000));  /* LDR r2, [r1]. */
+  put_be32(image, 8U, UINT32_C(0xe3a03001));  /* MOV r3, #1. */
+  put_be32(image, 12U, UINT32_C(0xe5813000)); /* STR r3, [r1]. */
+  put_be32(image, 16U, UINT32_C(0xe5914000)); /* LDR r4, [r1]. */
+  put_be32(image, 20U, UINT32_C(0xe3a03000)); /* MOV r3, #0. */
+  put_be32(image, 24U, UINT32_C(0xe5813000)); /* STR r3, [r1]. */
+  put_be32(image, 28U, UINT32_C(0xe5814000)); /* STR r4, [r1]. */
+  put_be32(image, 32U, UINT32_C(0xe5915000)); /* LDR r5, [r1]. */
+  put_be32(image, 36U, UINT32_C(0x03400028));
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "CLIO cold-reset fixture admission");
+  REQUIRE(machine_advance(instance, 9U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET && stop.cpu_address == 36U,
+          "guest can read and acknowledge the CLIO power-on latch");
+  REQUIRE(machine_read_register(instance, 2U, &value) == MACHINE_STATUS_OK &&
+              value == 1U,
+          "cold reset sets only the CLIO power-on latch");
+  REQUIRE(machine_read_register(instance, 4U, &value) == MACHINE_STATUS_OK &&
+              value == 1U,
+          "writing one preserves a set latch");
+  REQUIRE(machine_read_register(instance, 5U, &value) == MACHINE_STATUS_OK &&
+              value == 0U,
+          "writing zero clears the latch and writing one cannot reassert it");
+  REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK &&
+              machine_inspect_word(instance, UINT32_C(0x03400028), &value) ==
+                  MACHINE_STATUS_OK && value == 1U,
+          "a new cold reset reasserts the latch");
+
+  put_be32(image, 8U, UINT32_C(0xe3a03010)); /* Request CLIO soft reset. */
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "unsupported CLIO reset fixture admission");
+  REQUIRE(machine_advance(instance, 4U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_DATA_UNMAPPED &&
+              stop.stage == MACHINE_STAGE_DATA_WRITE && stop.cpu_address == 12U,
+          "unmodeled CLIO reset commands are refused");
+  REQUIRE(machine_inspect_word(instance, UINT32_C(0x03400028), &value) ==
+              MACHINE_STATUS_OK && value == 1U,
+          "a refused CLIO command leaves the latch intact");
+  free(image);
+  machine_destroy(instance);
+}
+
 static void test_first_stops_and_budgets(void) {
   machine *instance = NULL;
   uint8_t *generated;
@@ -899,6 +958,7 @@ int main(int argc, char **argv) {
   test_register_mov();
   test_cpsr_write_preserves_reset_control();
   test_supervisor_saved_status();
+  test_clio_power_on_latch();
   test_first_stops_and_budgets();
   test_mapping_sensitive_negative();
   test_upper_low_window_write();

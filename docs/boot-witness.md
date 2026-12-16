@@ -74,6 +74,11 @@ The implemented ARM60 subset is:
 - AL `B` without link, with the signed 24-bit displacement relative to PC plus
   eight and modulo-32-bit target arithmetic.
 
+The modeled cold reset sets CLIO CSTATBITS bit 0 at `0x03400028`. Word
+reads return the power-on latch. Writing zero clears it. Writing one can
+preserve it, and a cold reset can reassert it. Other command bits remain
+unsupported. See the [Opera hardware address specification](https://3dodev.com/_media/documentation/hardware/opera/opera_-_hardware_addresses_1993-10-20_.pdf#page=23).
+
 Other conditions, instruction encodings, register/writeback forms, unaligned
 accesses, unsupported or unbacked addresses, exceptions, and device behavior
 stop at the first attempted instruction. Every attempted instruction counts

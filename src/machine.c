@@ -14,6 +14,8 @@
 #define MACHINE_MADAM_PBUS_DEST UINT32_C(0x03300570)
 #define MACHINE_MADAM_PBUS_LENGTH UINT32_C(0x03300574)
 #define MACHINE_MADAM_VDL_START UINT32_C(0x03300580)
+#define MACHINE_CLIO_CSTATBITS UINT32_C(0x03400028)
+#define MACHINE_CLIO_POWER_ON UINT32_C(0x00000001)
 #define MACHINE_CLIO_IRQ UINT32_C(0x03400040)
 #define MACHINE_CLIO_IRQ_CLEAR UINT32_C(0x03400044)
 #define MACHINE_XBUS_SELECT UINT32_C(0x03400500)
@@ -65,6 +67,7 @@ struct machine {
   uint16_t dsp_ei[128];
   uint64_t dsp_samples;
   machine_dsp_result dsp_result;
+  uint32_t clio_cstatbits;
   uint32_t clio_irq_pending;
   uint32_t xbus_dma_address;
   uint32_t xbus_dma_length;
@@ -181,6 +184,7 @@ static void reset_device_state(machine *instance) {
   (void)memset(instance->dsp_ei, 0, sizeof(instance->dsp_ei));
   instance->dsp_samples = UINT64_C(0);
   instance->dsp_result = MACHINE_DSP_UNARMED;
+  instance->clio_cstatbits = MACHINE_CLIO_POWER_ON;
   instance->clio_irq_pending = UINT32_C(0);
   instance->xbus_dma_address = UINT32_C(0);
   instance->xbus_dma_length = UINT32_C(0);
@@ -272,6 +276,10 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
       address - MACHINE_DSP_EI_BASE < UINT32_C(512)) {
     size_t index = (size_t)((address - MACHINE_DSP_EI_BASE) / UINT32_C(4));
     *out_value = (uint32_t)instance->dsp_ei[index];
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_CLIO_CSTATBITS) {
+    *out_value = instance->clio_cstatbits;
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_CLIO_IRQ) {
@@ -368,6 +376,15 @@ static machine_status write_word_at(machine *instance, uint32_t address,
     instance->xbus_dma_length = value;
     instance->xbus_dma_programmed = 1;
     try_start_sector(instance);
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  /* Only the cold power-on latch is modeled. Its bit clears on zero. */
+  if (address == MACHINE_CLIO_CSTATBITS &&
+      (value & ~MACHINE_CLIO_POWER_ON) == 0U) {
+    instance->clio_cstatbits &= value;
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);
