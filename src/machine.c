@@ -3,9 +3,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MACHINE_VRAM_BASE_U32 UINT32_C(0x00200000)
-#define MACHINE_VRAM_SIZE_U32 UINT32_C(0x00100000)
-#define MACHINE_LOW_DRAM_SIZE UINT32_C(2097152)
+#define MACHINE_MIB UINT32_C(0x00100000)
+/* The CPU window shared by the DRAM sets and VRAM. */
+#define MACHINE_RAM_WINDOW UINT32_C(0x01000000)
 #define MACHINE_CPSR_FLAGS UINT32_C(0xf0000000)
 #define MACHINE_CPSR_RESET_CONTROL UINT32_C(0x000000d3)
 #define MACHINE_PSR_DEFINED_BITS UINT32_C(0xf00000df)
@@ -24,6 +24,9 @@
 #define MACHINE_MADAM_PBUS_DEST UINT32_C(0x03300570)
 #define MACHINE_MADAM_PBUS_LENGTH UINT32_C(0x03300574)
 #define MACHINE_MADAM_VDL_START UINT32_C(0x03300580)
+/* The two VRAM refresh addresses that accept a word read. */
+#define MACHINE_VRAM_REFRESH_0 UINT32_C(0x03206100)
+#define MACHINE_VRAM_REFRESH_1 UINT32_C(0x03206900)
 /* SlowBus range 0 is wired to the Brooktree video encoder. */
 #define MACHINE_BROOKTREE_BASE UINT32_C(0x03100000)
 #define MACHINE_CLIO_AUDOUT UINT32_C(0x03400024)
@@ -82,8 +85,8 @@ struct machine {
   int latched_a;
   uint32_t vdl_start;
   uint32_t vdl_status;
-  /* Stored for readback only. Neither word changes address decode or timing;
-     MSYSBits-driven decode is the open prerequisite for memory sizing. */
+  /* MSYSBits selects the DRAM and VRAM map. SLTime is stored for readback
+     only and changes no timing. */
   uint32_t madam_msysbits;
   uint32_t madam_sltime;
   uint16_t dsp_nmem[512];
@@ -150,24 +153,72 @@ static uint32_t rotate_right(uint32_t value, unsigned amount) {
   return (value >> amount) | (value << (32U - amount));
 }
 
-static int contained_range(uint32_t address, uint32_t base, uint32_t extent,
-                           size_t length) {
+typedef enum ram_region {
+  RAM_NONE = 0,
+  RAM_DRAM,
+  RAM_VRAM,
+  RAM_VRAM_UNFITTED
+} ram_region;
+
+typedef struct ram_location {
+  ram_region region;
   uint32_t offset;
-  if (address < base || length > (size_t)UINT32_MAX) {
+} ram_location;
+
+/* The one MSYSBits decode. DRAM sets come first and VRAM follows, all within
+   16 MiB. Each fitted DRAM set repeats every MiB of its window, and only the
+   first VRAM MiB is fitted. Offsets are bounded by the two host buffers. */
+static ram_location translate_ram(uint32_t msysbits, uint32_t address) {
+  static const uint32_t first_mib[4] = {0U, 1U, 4U, 0U};
+  static const uint32_t second_mib[4] = {0U, 1U, 4U, 16U};
+  uint32_t first = first_mib[(msysbits >> 5U) & UINT32_C(3)] * MACHINE_MIB;
+  uint32_t second = second_mib[(msysbits >> 3U) & UINT32_C(3)] * MACHINE_MIB;
+  uint32_t vram = (msysbits & UINT32_C(7)) * MACHINE_MIB;
+  uint32_t window = first + second;
+  ram_location location = {RAM_NONE, UINT32_C(0)};
+  if (window > MACHINE_RAM_WINDOW - vram) {
+    window = MACHINE_RAM_WINDOW - vram;
+  }
+  if (address < window) {
+    location.region = RAM_DRAM;
+    location.offset =
+        address < first
+            ? address & (MACHINE_MIB - UINT32_C(1))
+            : MACHINE_MIB + ((address - first) & (MACHINE_MIB - UINT32_C(1)));
+  } else if (address - window < vram) {
+    if (address - window < MACHINE_MIB) {
+      location.region = RAM_VRAM;
+      location.offset = address - window;
+    } else {
+      location.region = RAM_VRAM_UNFITTED;
+    }
+  }
+  return location;
+}
+
+/* A multi-byte range is usable only when its first and last bytes are backed
+   by the same region at contiguous offsets. Every caller's length is below
+   one MiB, so no alias can hide inside the range. */
+static int ram_span(uint32_t msysbits, uint32_t address, size_t length,
+                    ram_region region, uint32_t *out_offset) {
+  ram_location first;
+  ram_location last;
+  uint32_t extra;
+  if (length == (size_t)0 || length > (size_t)MACHINE_MIB) {
     return 0;
   }
-  offset = address - base;
-  return offset <= extent && length <= (size_t)(extent - offset);
-}
-
-static int dram_range(uint32_t address, size_t length) {
-  return address <= MACHINE_LOW_DRAM_SIZE &&
-         length <= (size_t)(MACHINE_LOW_DRAM_SIZE - address);
-}
-
-static int vram_range(uint32_t address, size_t length) {
-  return contained_range(address, MACHINE_VRAM_BASE_U32,
-                         MACHINE_VRAM_SIZE_U32, length);
+  extra = (uint32_t)(length - (size_t)1);
+  if (address > UINT32_MAX - extra) {
+    return 0;
+  }
+  first = translate_ram(msysbits, address);
+  last = translate_ram(msysbits, address + extra);
+  if (first.region != region || last.region != region ||
+      last.offset < first.offset || last.offset - first.offset != extra) {
+    return 0;
+  }
+  *out_offset = first.offset;
+  return 1;
 }
 
 static void init_deadline(device_deadline *deadline, uint64_t numerator,
@@ -236,6 +287,18 @@ static void reset_device_state(machine *instance) {
                 MACHINE_AUDIO_DENOM);
 }
 
+/* RAM as the CPU sees it. Before the remap the low MiB belongs to the ROM
+   overlay and DRAM is hidden everywhere; VRAM above that MiB stays visible. */
+static ram_location cpu_ram(const machine *instance, machine_mapping mapping,
+                            uint32_t address) {
+  ram_location location = translate_ram(instance->madam_msysbits, address);
+  if (mapping == MACHINE_MAPPING_LOW_ROM &&
+      (address < MACHINE_FZ1_ROM_SIZE || location.region == RAM_DRAM)) {
+    location.region = RAM_NONE;
+  }
+  return location;
+}
+
 static void process_deadlines(machine *instance, uint64_t tick,
                               const machine_sinks *sinks);
 static machine_status read_byte_at(const machine *instance, uint32_t address,
@@ -270,22 +333,24 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
   if (!aligned_word(address)) {
     return MACHINE_STATUS_DATA_UNALIGNED;
   }
-  if (vram_range(address, (size_t)4)) {
-    offset = address - MACHINE_VRAM_BASE_U32;
-    *out_value = assemble_be32(&instance->vram[(size_t)offset]);
-    return MACHINE_STATUS_OK;
-  }
   if (instance->mapping == MACHINE_MAPPING_LOW_ROM &&
       contained_word(address, UINT32_C(0), instance->firmware_extent)) {
     offset = address;
     *out_value = assemble_be32(&instance->firmware[(size_t)offset]);
     return MACHINE_STATUS_OK;
   }
-  if (instance->mapping == MACHINE_MAPPING_LOW_DRAM &&
-      contained_word(address, UINT32_C(0), MACHINE_LOW_DRAM_SIZE)) {
-    offset = address;
-    *out_value = assemble_be32(&instance->dram[(size_t)offset]);
-    return MACHINE_STATUS_OK;
+  {
+    ram_location ram = cpu_ram(instance, instance->mapping, address);
+    if (ram.region == RAM_DRAM) {
+      *out_value = assemble_be32(&instance->dram[(size_t)ram.offset]);
+      return MACHINE_STATUS_OK;
+    }
+    if (ram.region != RAM_NONE) {
+      *out_value = ram.region == RAM_VRAM
+                       ? assemble_be32(&instance->vram[(size_t)ram.offset])
+                       : UINT32_C(0);
+      return MACHINE_STATUS_OK;
+    }
   }
   if (contained_word(address, MACHINE_ROM_BASE, instance->firmware_extent)) {
     offset = address - MACHINE_ROM_BASE;
@@ -307,6 +372,11 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
       address - MACHINE_DSP_EI_BASE < UINT32_C(512)) {
     size_t index = (size_t)((address - MACHINE_DSP_EI_BASE) / UINT32_C(4));
     *out_value = (uint32_t)instance->dsp_ei[index];
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_VRAM_REFRESH_0 ||
+      address == MACHINE_VRAM_REFRESH_1) {
+    *out_value = UINT32_C(0);
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_MADAM_REVISION) {
@@ -355,8 +425,7 @@ static int valid_msysbits(uint32_t value) {
   uint32_t vram = value & UINT32_C(7);
   return (value & ~MACHINE_MADAM_MSYSBITS_FIELDS) == UINT32_C(0) &&
          (vram == UINT32_C(1) || vram == UINT32_C(2)) &&
-         ((value >> 5U) & UINT32_C(3)) != UINT32_C(3) &&
-         ((value >> 3U) & UINT32_C(3)) != UINT32_C(3);
+         ((value >> 5U) & UINT32_C(3)) != UINT32_C(3);
 }
 
 static machine_status write_word_at(machine *instance, uint32_t address,
@@ -364,16 +433,20 @@ static machine_status write_word_at(machine *instance, uint32_t address,
                                     machine_observer_fn observer,
                                     void *observer_context, uint64_t tick,
                                     uint32_t instruction_address) {
-  uint32_t offset;
+  ram_location ram;
   if (!aligned_word(address)) {
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_UNALIGNED,
                instance->mapping, instance->mapping);
     return MACHINE_STATUS_DATA_UNALIGNED;
   }
-  if (vram_range(address, (size_t)4)) {
-    offset = address - MACHINE_VRAM_BASE_U32;
-    disassemble_be32(&instance->vram[(size_t)offset], value);
+  ram = cpu_ram(instance, instance->mapping, address);
+  if (ram.region != RAM_NONE) {
+    if (ram.region == RAM_DRAM) {
+      disassemble_be32(&instance->dram[(size_t)ram.offset], value);
+    } else if (ram.region == RAM_VRAM) {
+      disassemble_be32(&instance->vram[(size_t)ram.offset], value);
+    }
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);
@@ -438,12 +511,15 @@ static machine_status write_word_at(machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_MADAM_PBUS_LENGTH) {
+    uint32_t offset = UINT32_C(0);
     instance->pbus_length = value;
     instance->pbus_armed = value == UINT32_C(4) &&
                            instance->pbus_destination_written != 0 &&
                            aligned_word(instance->pbus_destination) &&
-                           dram_range(instance->pbus_destination,
-                                      MACHINE_PLAYER_PACKET_SIZE);
+                           ram_span(instance->madam_msysbits,
+                                    instance->pbus_destination,
+                                    MACHINE_PLAYER_PACKET_SIZE, RAM_DRAM,
+                                    &offset);
     instance->pbus_destination_written = 0;
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
@@ -552,15 +628,6 @@ static machine_status write_word_at(machine *instance, uint32_t address,
                instance->mapping);
     return MACHINE_STATUS_OK;
   }
-  if (instance->mapping == MACHINE_MAPPING_LOW_DRAM &&
-      contained_word(address, UINT32_C(0), MACHINE_LOW_DRAM_SIZE)) {
-    offset = address;
-    disassemble_be32(&instance->dram[(size_t)offset], value);
-    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
-               instruction_address, address, value, MACHINE_BUS_OK,
-               instance->mapping, instance->mapping);
-    return MACHINE_STATUS_OK;
-  }
   if (contained_word(address, MACHINE_ROM_BASE, instance->firmware_extent)) {
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_READ_ONLY,
@@ -574,6 +641,7 @@ static machine_status write_word_at(machine *instance, uint32_t address,
 }
 
 static void try_start_sector(machine *instance) {
+  uint32_t offset = UINT32_C(0);
   if (instance->sector_result != MACHINE_SECTOR_IN_FLIGHT ||
       instance->xbus_command_length != MACHINE_SECTOR_COMMAND_SIZE ||
       !instance->xbus_dma_address_written ||
@@ -582,7 +650,8 @@ static void try_start_sector(machine *instance) {
   }
   if (instance->xbus_dma_length != (uint32_t)MACHINE_SECTOR_SIZE ||
       (instance->xbus_dma_address & UINT32_C(3)) != UINT32_C(0) ||
-      !dram_range(instance->xbus_dma_address, MACHINE_SECTOR_SIZE)) {
+      !ram_span(instance->madam_msysbits, instance->xbus_dma_address,
+                MACHINE_SECTOR_SIZE, RAM_DRAM, &offset)) {
     instance->sector_result = MACHINE_SECTOR_DMA_REJECTED;
     return;
   }
@@ -629,20 +698,20 @@ static machine_status read_byte_at(const machine *instance, uint32_t address,
     *out_value = instance->firmware[(size_t)address];
     return MACHINE_STATUS_OK;
   }
-  if (address < MACHINE_LOW_DRAM_SIZE &&
-      instance->mapping == MACHINE_MAPPING_LOW_DRAM) {
-    *out_value = instance->dram[(size_t)address];
-    return MACHINE_STATUS_OK;
-  }
   if (address >= MACHINE_ROM_BASE &&
       address - MACHINE_ROM_BASE < instance->firmware_extent) {
     *out_value = instance->firmware[(size_t)(address - MACHINE_ROM_BASE)];
     return MACHINE_STATUS_OK;
   }
-  if (address >= MACHINE_VRAM_BASE_U32 &&
-      address - MACHINE_VRAM_BASE_U32 < MACHINE_VRAM_SIZE_U32) {
-    *out_value = instance->vram[(size_t)(address - MACHINE_VRAM_BASE_U32)];
-    return MACHINE_STATUS_OK;
+  {
+    ram_location ram = cpu_ram(instance, instance->mapping, address);
+    if (ram.region != RAM_NONE) {
+      *out_value = ram.region == RAM_DRAM ? instance->dram[(size_t)ram.offset]
+                   : ram.region == RAM_VRAM
+                       ? instance->vram[(size_t)ram.offset]
+                       : UINT8_C(0);
+      return MACHINE_STATUS_OK;
+    }
   }
   if (address >= MACHINE_XBUS_POLL &&
       address - MACHINE_XBUS_POLL < UINT32_C(4)) {
@@ -691,15 +760,16 @@ static machine_status write_byte_at(machine *instance, uint32_t address,
     instance->mapping = MACHINE_MAPPING_LOW_DRAM;
     return MACHINE_STATUS_OK;
   }
-  if (instance->mapping == MACHINE_MAPPING_LOW_DRAM &&
-      address < MACHINE_LOW_DRAM_SIZE) {
-    instance->dram[(size_t)address] = value;
-    return MACHINE_STATUS_OK;
-  }
-  if (address >= MACHINE_VRAM_BASE_U32 &&
-      address - MACHINE_VRAM_BASE_U32 < MACHINE_VRAM_SIZE_U32) {
-    instance->vram[(size_t)(address - MACHINE_VRAM_BASE_U32)] = value;
-    return MACHINE_STATUS_OK;
+  {
+    ram_location ram = cpu_ram(instance, instance->mapping, address);
+    if (ram.region != RAM_NONE) {
+      if (ram.region == RAM_DRAM) {
+        instance->dram[(size_t)ram.offset] = value;
+      } else if (ram.region == RAM_VRAM) {
+        instance->vram[(size_t)ram.offset] = value;
+      }
+      return MACHINE_STATUS_OK;
+    }
   }
   if (contained_word(address & ~UINT32_C(3), MACHINE_ROM_BASE,
                      instance->firmware_extent)) {
@@ -708,17 +778,21 @@ static machine_status write_byte_at(machine *instance, uint32_t address,
   return MACHINE_STATUS_DATA_UNMAPPED;
 }
 
+/* out_bitmap receives the VRAM offset of the validated bitmap. */
 static int validate_vdl(const machine *instance, uint32_t *out_bitmap) {
   uint32_t control;
   uint32_t bitmap;
   uint32_t display;
   size_t entry_offset;
+  uint32_t list_offset = UINT32_C(0);
+  uint32_t bitmap_offset = UINT32_C(0);
   uint32_t expected = UINT32_C(0x00200000) | UINT32_C(0x00040000) |
                       UINT32_C(0x00018000) | UINT32_C(0x00000200);
-  if (!vram_range(instance->vdl_start, (size_t)20)) {
+  if (!ram_span(instance->madam_msysbits, instance->vdl_start, (size_t)20,
+                RAM_VRAM, &list_offset)) {
     return 0;
   }
-  entry_offset = (size_t)(instance->vdl_start - MACHINE_VRAM_BASE_U32);
+  entry_offset = (size_t)list_offset;
   control = assemble_be32(&instance->vram[entry_offset]);
   bitmap = assemble_be32(&instance->vram[entry_offset + (size_t)4]);
   display = assemble_be32(&instance->vram[entry_offset + (size_t)16]);
@@ -730,11 +804,12 @@ static int validate_vdl(const machine *instance, uint32_t *out_bitmap) {
     return 0;
   }
   if ((bitmap & UINT32_C(1)) != UINT32_C(0) ||
-      !vram_range(bitmap, MACHINE_FRAME_WIDTH * MACHINE_FRAME_HEIGHT *
-                               (size_t)2)) {
+      !ram_span(instance->madam_msysbits, bitmap,
+                MACHINE_FRAME_WIDTH * MACHINE_FRAME_HEIGHT * (size_t)2,
+                RAM_VRAM, &bitmap_offset)) {
     return 0;
   }
-  *out_bitmap = bitmap;
+  *out_bitmap = bitmap_offset;
   return 1;
 }
 
@@ -757,7 +832,6 @@ static void scanout_frame(machine *instance, uint64_t tick,
     return;
   }
   instance->vdl_status = UINT32_C(1);
-  bitmap -= MACHINE_VRAM_BASE_U32;
   for (index = 0U; index < MACHINE_PIXEL_COUNT; index += (size_t)1) {
     size_t byte_offset = (size_t)bitmap + index * (size_t)2;
     uint16_t pixel = (uint16_t)(((uint16_t)instance->vram[byte_offset] << 8U) |
@@ -853,6 +927,7 @@ static void execute_dsp_sample(machine *instance, uint64_t tick,
 static void complete_sector(machine *instance) {
   size_t actual = (size_t)0;
   int provider_ok;
+  uint32_t offset = UINT32_C(0);
   if (instance->sector_result != MACHINE_SECTOR_IN_FLIGHT) {
     return;
   }
@@ -863,7 +938,8 @@ static void complete_sector(machine *instance) {
     return;
   }
   if (instance->sector_length != (uint32_t)MACHINE_SECTOR_SIZE ||
-      !dram_range(instance->sector_destination, MACHINE_SECTOR_SIZE)) {
+      !ram_span(instance->madam_msysbits, instance->sector_destination,
+                MACHINE_SECTOR_SIZE, RAM_DRAM, &offset)) {
     instance->sector_result = MACHINE_SECTOR_DMA_REJECTED;
     return;
   }
@@ -875,7 +951,7 @@ static void complete_sector(machine *instance) {
     instance->sector_result = MACHINE_SECTOR_PROVIDER_FAILED;
     return;
   }
-  (void)memcpy(&instance->dram[(size_t)instance->sector_destination],
+  (void)memcpy(&instance->dram[(size_t)offset],
                instance->sector_scratch, MACHINE_SECTOR_SIZE);
   instance->sector_result = MACHINE_SECTOR_COMPLETE;
   instance->clio_irq_pending |= MACHINE_CLIO_XBUS_IRQ;
@@ -889,10 +965,12 @@ static void process_deadlines(machine *instance, uint64_t tick,
     complete_sector(instance);
   }
   if (tick == instance->next_field.next) {
+    uint32_t offset = UINT32_C(0);
     if (instance->pbus_armed && instance->pbus_length == UINT32_C(4) &&
         aligned_word(instance->pbus_destination) &&
-        dram_range(instance->pbus_destination, MACHINE_PLAYER_PACKET_SIZE)) {
-      size_t destination = (size_t)instance->pbus_destination;
+        ram_span(instance->madam_msysbits, instance->pbus_destination,
+                 MACHINE_PLAYER_PACKET_SIZE, RAM_DRAM, &offset)) {
+      size_t destination = (size_t)offset;
       instance->dram[destination] = instance->pending_a ? UINT8_C(0x81)
                                                         : UINT8_C(0x80);
       instance->dram[destination + 1U] = UINT8_C(0);
@@ -1277,9 +1355,7 @@ static machine_status execute_single_transfer(
 static machine_status classify_block_store(const machine *instance,
                                            uint32_t address,
                                            machine_mapping *mapping) {
-  if (vram_range(address, (size_t)4) ||
-      (*mapping == MACHINE_MAPPING_LOW_DRAM &&
-       dram_range(address, (size_t)4))) {
+  if (cpu_ram(instance, *mapping, address).region != RAM_NONE) {
     return MACHINE_STATUS_OK;
   }
   if (*mapping == MACHINE_MAPPING_LOW_ROM &&
