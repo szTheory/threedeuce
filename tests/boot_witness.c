@@ -324,11 +324,14 @@ static void test_admission_and_owned_firmware(void) {
 }
 
 static void test_register_mov(void) {
-  static const uint32_t refused[] = {
-      UINT32_C(0xe1a03080), /* MOV with LSL #1. */
-      UINT32_C(0xe1b03000), /* MOVS. */
-      UINT32_C(0xe1a0300f), /* PC as source. */
-      UINT32_C(0xe1a0f000), /* PC as destination. */
+  static const struct {
+    uint32_t word;
+    uint32_t value;
+    uint32_t next;
+  } forms[] = {
+      {0xe1a03080U, 0xb4U, 0x14U}, /* MOV with LSL #1. */
+      {0xe1b03000U, 0x5aU, 0x10U}, /* MOVS clears Z, so BEQ falls through. */
+      {0xe1a0300fU, 0x10U, 0x14U}, /* PC as source. */
   };
   machine *instance = NULL;
   uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, 1U);
@@ -358,20 +361,26 @@ static void test_register_mov(void) {
   REQUIRE(machine_read_register(instance, 3U, &value) == MACHINE_STATUS_OK &&
               value == UINT32_C(0x5a),
           "register MOV copies a nonzero value");
-  for (i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i) {
-    put_be32(image, 8U, refused[i]);
+  for (i = 0; i < sizeof(forms) / sizeof(forms[0]); ++i) {
+    put_be32(image, 8U, forms[i].word);
     REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
                 MACHINE_STATUS_OK,
-            "unsupported MOV fixture admission");
+            "MOV form fixture admission");
     REQUIRE(machine_advance(instance, 4U, NULL, NULL, &stop) ==
-                MACHINE_STATUS_UNSUPPORTED &&
-                stop.stage == MACHINE_STAGE_DECODE && stop.tick == 2U &&
-                stop.cpu_address == 8U,
-            "unsupported MOV form stops before execution");
+                MACHINE_STATUS_BUDGET && stop.cpu_address == forms[i].next,
+            "MOV form executes with its flag effect");
     REQUIRE(machine_read_register(instance, 3U, &value) == MACHINE_STATUS_OK &&
-                value == 0U,
-            "refused MOV does not write the destination");
+                value == forms[i].value,
+            "MOV form writes its operand");
   }
+  put_be32(image, 8U, UINT32_C(0xe1a0f000)); /* PC as destination. */
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "MOV to PC fixture admission");
+  REQUIRE(machine_advance(instance, 4U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_FETCH_UNALIGNED &&
+              stop.stage == MACHINE_STAGE_FETCH && stop.cpu_address == 0x5aU,
+          "MOV to PC transfers and an unaligned target stops at fetch");
   free(image);
   machine_destroy(instance);
 }
@@ -690,17 +699,16 @@ static void test_immediate_and(void) {
   REQUIRE(machine_read_register(instance, 3U, &value) == MACHINE_STATUS_OK &&
               value == UINT32_C(0x80000000),
           "immediate AND applies the rotated mask");
-  put_be32(image, 8U, UINT32_C(0xe2103102)); /* ANDS remains unsupported. */
+  put_be32(image, 8U, UINT32_C(0xe2103102)); /* ANDS r3, r0, #0x80000000. */
   REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
               MACHINE_STATUS_OK,
-          "unsupported ANDS fixture admission");
+          "ANDS fixture admission");
   REQUIRE(machine_advance(instance, 4U, NULL, NULL, &stop) ==
-              MACHINE_STATUS_UNSUPPORTED &&
-              stop.stage == MACHINE_STAGE_DECODE && stop.cpu_address == 8U,
-          "ANDS stops before modifying flags or destination");
+              MACHINE_STATUS_BUDGET && stop.cpu_address == UINT32_C(0x10),
+          "ANDS clears Z, so the branch falls through");
   REQUIRE(machine_read_register(instance, 3U, &value) == MACHINE_STATUS_OK &&
-              value == 0U,
-          "refused ANDS preserves the destination register");
+              value == UINT32_C(0x80000000),
+          "ANDS writes its result");
   free(image);
   machine_destroy(instance);
 }
@@ -987,7 +995,7 @@ static void test_instances_and_edges(void) {
       UINT32_C(0xeb000000), UINT32_C(0xe590f000), UINT32_C(0xf3a00000),
       UINT32_C(0xe5101000), UINT32_C(0xe5d0f000)};
   static const machine_status edge_statuses[] = {
-      MACHINE_STATUS_BUDGET, MACHINE_STATUS_UNSUPPORTED,
+      MACHINE_STATUS_BUDGET, MACHINE_STATUS_BUDGET,
       MACHINE_STATUS_DATA_UNALIGNED, MACHINE_STATUS_UNSUPPORTED,
       MACHINE_STATUS_BUDGET, MACHINE_STATUS_BUDGET, MACHINE_STATUS_BUDGET,
       MACHINE_STATUS_BUDGET, MACHINE_STATUS_UNSUPPORTED,
@@ -1461,6 +1469,363 @@ static void test_condition_field(void) {
   machine_destroy(instance);
 }
 
+/* One data-processing word under test. The operands are Rn=r0, Rm=r1, Rs=r2
+   and Rd=r4. Flags are NZCV nibbles. */
+typedef struct alu_vector {
+  uint32_t word;
+  uint32_t rn;
+  uint32_t rm;
+  uint32_t rs;
+  uint32_t flags_in;
+  uint32_t expected_rd;
+  uint32_t flags_out;
+} alu_vector;
+
+#define ALU_SENTINEL UINT32_C(0x13579bdf)
+#define ALU_WORD_ADDRESS UINT32_C(0x18)
+
+static void build_alu_image(uint8_t *image, const alu_vector *vector) {
+  static const uint32_t program[] = {
+      UINT32_C(0xe59f0078), /* 0x00 LDR r0, [0x80]. */
+      UINT32_C(0xe59f1078), /* 0x04 LDR r1, [0x84]. */
+      UINT32_C(0xe59f2078), /* 0x08 LDR r2, [0x88]. */
+      UINT32_C(0xe59f4078), /* 0x0c LDR r4, [0x8c]. */
+      UINT32_C(0xe59f3078), /* 0x10 LDR r3, [0x90]. */
+      UINT32_C(0xe129f003), /* 0x14 MSR CPSR, r3. */
+      UINT32_C(0x00000000), /* 0x18 word under test. */
+      UINT32_C(0x43a08001), /* 0x1c MOVMI r8, #1. */
+      UINT32_C(0x03a09001), /* 0x20 MOVEQ r9, #1. */
+      UINT32_C(0x23a0a001), /* 0x24 MOVCS r10, #1. */
+      UINT32_C(0x63a0b001), /* 0x28 MOVVS r11, #1. */
+  };
+  size_t index;
+  for (index = 0U; index < sizeof(program) / sizeof(program[0]); index += 1U) {
+    put_be32(image, index * 4U, program[index]);
+  }
+  put_be32(image, ALU_WORD_ADDRESS, vector->word);
+  put_be32(image, 0x80U, vector->rn);
+  put_be32(image, 0x84U, vector->rm);
+  put_be32(image, 0x88U, vector->rs);
+  put_be32(image, 0x8cU, ALU_SENTINEL);
+  put_be32(image, 0x90U, (vector->flags_in << 28U) | UINT32_C(0xd3));
+}
+
+static void check_alu(machine *instance, uint8_t *image,
+                      const alu_vector *vector, size_t index) {
+  machine_stop stop;
+  uint32_t flags;
+  build_alu_image(image, vector);
+  load_fixture(instance, image);
+  if (machine_advance(instance, 11U, NULL, NULL, &stop) !=
+          MACHINE_STATUS_BUDGET ||
+      stop.cpu_address != UINT32_C(0x2c)) {
+    (void)fprintf(stderr, "vector %zu word %08x\n", index,
+                  (unsigned)vector->word);
+    REQUIRE(0, "data-processing vector executes");
+    return;
+  }
+  flags = (reg(instance, 8U) << 3U) | (reg(instance, 9U) << 2U) |
+          (reg(instance, 10U) << 1U) | reg(instance, 11U);
+  if (reg(instance, 4U) != vector->expected_rd || flags != vector->flags_out) {
+    (void)fprintf(stderr, "vector %zu word %08x: rd %08x flags %x\n", index,
+                  (unsigned)vector->word, (unsigned)reg(instance, 4U),
+                  (unsigned)flags);
+    REQUIRE(0, "data-processing result and flags");
+  }
+}
+
+static void test_opcode_forms(machine *instance, uint8_t *image) {
+  /* Rn is 0x81000001 and the second operand is 0xff000000 in every form.
+     Carry and overflow start set. A logical row lists only N and Z. */
+  static const struct {
+    uint32_t result;
+    uint32_t flags;
+    int writes;
+    int logical;
+  } rows[16] = {
+      {0x81000000U, 0x8U, 1, 1}, /* AND */
+      {0x7e000001U, 0x0U, 1, 1}, /* EOR */
+      {0x82000001U, 0x8U, 1, 0}, /* SUB */
+      {0x7dffffffU, 0x2U, 1, 0}, /* RSB */
+      {0x80000001U, 0xaU, 1, 0}, /* ADD */
+      {0x80000002U, 0xaU, 1, 0}, /* ADC */
+      {0x82000001U, 0x8U, 1, 0}, /* SBC */
+      {0x7dffffffU, 0x2U, 1, 0}, /* RSC */
+      {0x81000000U, 0x8U, 0, 1}, /* TST */
+      {0x7e000001U, 0x0U, 0, 1}, /* TEQ */
+      {0x82000001U, 0x8U, 0, 0}, /* CMP */
+      {0x80000001U, 0xaU, 0, 0}, /* CMN */
+      {0xff000001U, 0x8U, 1, 1}, /* ORR */
+      {0xff000000U, 0x8U, 1, 1}, /* MOV */
+      {0x00000001U, 0x0U, 1, 1}, /* BIC */
+      {0x00ffffffU, 0x0U, 1, 1}, /* MVN */
+  };
+  static const struct {
+    uint32_t operand;
+    uint32_t rm;
+    uint32_t rs;
+    uint32_t carry;
+  } forms[3] = {
+      {0x020004ffU, 0U, 0U, 0x2U},           /* #0xff ROR 8. */
+      {0x00000201U, 0x0ff00000U, 0U, 0x0U},  /* r1, LSL #4. */
+      {0x00000211U, 0x00000ff0U, 20U, 0x0U}, /* r1, LSL r2. */
+  };
+  uint32_t opcode;
+  size_t form;
+  for (opcode = 0U; opcode < 16U; opcode += 1U) {
+    for (form = 0U; form < 3U; form += 1U) {
+      uint32_t compare = opcode >= 8U && opcode <= 11U ? 1U : 0U;
+      uint32_t move = opcode == 13U || opcode == 15U ? 1U : 0U;
+      alu_vector vector;
+      vector.word = UINT32_C(0xe0100000) | (opcode << 21U) |
+                    (compare != 0U ? 0U : UINT32_C(0x4000)) |
+                    forms[form].operand;
+      vector.rn = move != 0U ? 0U : UINT32_C(0x81000001);
+      vector.rm = forms[form].rm;
+      vector.rs = forms[form].rs;
+      vector.flags_in = 0x3U;
+      vector.expected_rd =
+          rows[opcode].writes ? rows[opcode].result : ALU_SENTINEL;
+      vector.flags_out = rows[opcode].logical
+                             ? rows[opcode].flags | forms[form].carry | 0x1U
+                             : rows[opcode].flags;
+      check_alu(instance, image, &vector, (size_t)opcode * 3U + form);
+    }
+  }
+}
+
+static void test_shifter_rows(machine *instance, uint8_t *image) {
+  /* MOVS r4, <operand>. V starts set and a logical operation keeps it. */
+  static const alu_vector rows[] = {
+      /* word, rn, rm, rs, flags in, rd, flags out */
+      {0xe3b04080U, 0U, 0U, 0U, 0x1U, 0x80U, 0x1U}, /* #0x80 keeps C clear. */
+      {0xe3b04080U, 0U, 0U, 0U, 0x3U, 0x80U, 0x3U}, /* #0x80 keeps C set. */
+      {0xe3b04102U, 0U, 0U, 0U, 0x1U, 0x80000000U, 0xbU}, /* rotated, C=1. */
+      {0xe3b04801U, 0U, 0U, 0U, 0x3U, 0x00010000U, 0x1U}, /* rotated, C=0. */
+      {0xe1b04001U, 0U, 0x80000001U, 0U, 0x1U, 0x80000001U, 0x9U}, /* LSL #0 */
+      {0xe1b04001U, 0U, 0x80000001U, 0U, 0x3U, 0x80000001U, 0xbU},
+      {0xe1b04081U, 0U, 0x80000001U, 0U, 0x1U, 0x00000002U, 0x3U}, /* LSL #1 */
+      {0xe1b04f81U, 0U, 0x80000003U, 0U, 0x1U, 0x80000000U, 0xbU}, /* LSL #31 */
+      {0xe1b04201U, 0U, 0x0ff00000U, 0U, 0x3U, 0xff000000U, 0x9U}, /* LSL #4 */
+      {0xe1b04021U, 0U, 0x80000000U, 0U, 0x1U, 0U, 0x7U}, /* LSR #32 */
+      {0xe1b04021U, 0U, 0x7fffffffU, 0U, 0x3U, 0U, 0x5U},
+      {0xe1b040a1U, 0U, 3U, 0U, 0x1U, 1U, 0x3U},           /* LSR #1 */
+      {0xe1b04fa1U, 0U, 0x80000000U, 0U, 0x3U, 1U, 0x1U},  /* LSR #31 */
+      {0xe1b04041U, 0U, 0x80000000U, 0U, 0x1U, 0xffffffffU, 0xbU}, /* ASR #32 */
+      {0xe1b04041U, 0U, 0x7fffffffU, 0U, 0x3U, 0U, 0x5U},
+      {0xe1b04241U, 0U, 0x80000008U, 0U, 0x1U, 0xf8000000U, 0xbU}, /* ASR #4 */
+      {0xe1b04fc1U, 0U, 0x40000000U, 0U, 0x1U, 0U, 0x7U},  /* ASR #31 */
+      {0xe1b04061U, 0U, 3U, 0U, 0x1U, 1U, 0x3U},           /* RRX, C clear. */
+      {0xe1b04061U, 0U, 3U, 0U, 0x3U, 0x80000001U, 0xbU},  /* RRX, C set. */
+      {0xe1b04061U, 0U, 2U, 0U, 0x3U, 0x80000001U, 0x9U},
+      {0xe1b04461U, 0U, 0xffU, 0U, 0x1U, 0xff000000U, 0xbU}, /* ROR #8 */
+      /* LSL r2: only the low byte of Rs counts. */
+      {0xe1b04211U, 0U, 0x80000001U, 0U, 0x1U, 0x80000001U, 0x9U},
+      {0xe1b04211U, 0U, 0x80000001U, 0U, 0x3U, 0x80000001U, 0xbU},
+      {0xe1b04211U, 0U, 0x80000001U, 1U, 0x1U, 2U, 0x3U},
+      {0xe1b04211U, 0U, 0x80000001U, 31U, 0x3U, 0x80000000U, 0x9U},
+      {0xe1b04211U, 0U, 0x80000001U, 32U, 0x1U, 0U, 0x7U},
+      {0xe1b04211U, 0U, 0x80000000U, 32U, 0x3U, 0U, 0x5U},
+      {0xe1b04211U, 0U, 0x80000001U, 33U, 0x3U, 0U, 0x5U},
+      {0xe1b04211U, 0U, 0x80000001U, 256U, 0x1U, 0x80000001U, 0x9U},
+      /* LSR r2. */
+      {0xe1b04231U, 0U, 0x80000001U, 0U, 0x3U, 0x80000001U, 0xbU},
+      {0xe1b04231U, 0U, 0x80000001U, 1U, 0x1U, 0x40000000U, 0x3U},
+      {0xe1b04231U, 0U, 0x80000001U, 31U, 0x3U, 1U, 0x1U},
+      {0xe1b04231U, 0U, 0x80000001U, 32U, 0x1U, 0U, 0x7U},
+      {0xe1b04231U, 0U, 0x00000001U, 32U, 0x3U, 0U, 0x5U},
+      {0xe1b04231U, 0U, 0x80000001U, 33U, 0x3U, 0U, 0x5U},
+      {0xe1b04231U, 0U, 0x80000001U, 256U, 0x1U, 0x80000001U, 0x9U},
+      /* ASR r2. */
+      {0xe1b04251U, 0U, 0x80000001U, 0U, 0x3U, 0x80000001U, 0xbU},
+      {0xe1b04251U, 0U, 0x80000001U, 1U, 0x1U, 0xc0000000U, 0xbU},
+      {0xe1b04251U, 0U, 0x80000001U, 31U, 0x3U, 0xffffffffU, 0x9U},
+      {0xe1b04251U, 0U, 0x80000001U, 32U, 0x1U, 0xffffffffU, 0xbU},
+      {0xe1b04251U, 0U, 0x80000001U, 33U, 0x1U, 0xffffffffU, 0xbU},
+      {0xe1b04251U, 0U, 0x7fffffffU, 33U, 0x3U, 0U, 0x5U},
+      {0xe1b04251U, 0U, 0x80000001U, 256U, 0x1U, 0x80000001U, 0x9U},
+      /* ROR r2. */
+      {0xe1b04271U, 0U, 0x80000001U, 0U, 0x3U, 0x80000001U, 0xbU},
+      {0xe1b04271U, 0U, 0x80000001U, 1U, 0x1U, 0xc0000000U, 0xbU},
+      {0xe1b04271U, 0U, 0x80000001U, 31U, 0x3U, 3U, 0x1U},
+      {0xe1b04271U, 0U, 0x80000001U, 32U, 0x1U, 0x80000001U, 0xbU},
+      {0xe1b04271U, 0U, 0x80000001U, 33U, 0x1U, 0xc0000000U, 0xbU},
+      {0xe1b04271U, 0U, 0x80000001U, 256U, 0x1U, 0x80000001U, 0x9U},
+      /* R15 reads the instruction address plus eight. */
+      {0xe1a0400fU, 0U, 0U, 0U, 0x0U, 0x20U, 0x0U},  /* MOV r4, pc. */
+      {0xe28f4000U, 0U, 0U, 0U, 0x0U, 0x20U, 0x0U},  /* ADD r4, pc, #0. */
+      {0xe1a0408fU, 0U, 0U, 0U, 0x0U, 0x40U, 0x0U},  /* MOV r4, pc, LSL #1. */
+      /* A false condition leaves a flag-setting operation without effect. */
+      {0x10904001U, 1U, 1U, 0U, 0x4U, ALU_SENTINEL, 0x4U}, /* ADDSNE. */
+  };
+  size_t index;
+  for (index = 0U; index < sizeof(rows) / sizeof(rows[0]); index += 1U) {
+    check_alu(instance, image, &rows[index], index);
+  }
+}
+
+static int64_t as_signed(uint32_t value) {
+  return value >= UINT32_C(0x80000000) ? (int64_t)value - INT64_C(0x100000000)
+                                       : (int64_t)value;
+}
+
+static void test_arithmetic_sweep(machine *instance, uint8_t *image) {
+  static const uint32_t values[] = {0U, 1U, 0x7fffffffU, 0x80000000U,
+                                    0xffffffffU};
+  static const uint32_t opcodes[] = {2U, 3U, 4U, 5U, 6U, 7U, 10U, 11U};
+  size_t op;
+  size_t i;
+  size_t j;
+  uint32_t carry;
+  for (op = 0U; op < sizeof(opcodes) / sizeof(opcodes[0]); op += 1U) {
+    for (i = 0U; i < 5U; i += 1U) {
+      for (j = 0U; j < 5U; j += 1U) {
+        for (carry = 0U; carry < 2U; carry += 1U) {
+          uint32_t opcode = opcodes[op];
+          int reverse = opcode == 3U || opcode == 7U;
+          int add = opcode == 4U || opcode == 5U || opcode == 11U;
+          uint32_t x = reverse ? values[j] : values[i];
+          uint32_t y = reverse ? values[i] : values[j];
+          uint64_t extra = 0U;
+          uint32_t result;
+          int64_t wide;
+          uint32_t carry_out;
+          alu_vector vector;
+          if (opcode == 5U) {
+            extra = carry;
+          } else if (opcode == 6U || opcode == 7U) {
+            extra = 1U - carry; /* Borrow. */
+          }
+          if (add) {
+            result = (uint32_t)((uint64_t)x + y + extra);
+            carry_out = (uint64_t)x + y + extra > UINT64_C(0xffffffff);
+            wide = as_signed(x) + as_signed(y) + (int64_t)extra;
+          } else {
+            result = (uint32_t)((uint64_t)x - y - extra);
+            carry_out = (uint64_t)x >= (uint64_t)y + extra;
+            wide = as_signed(x) - as_signed(y) - (int64_t)extra;
+          }
+          vector.word = UINT32_C(0xe0100001) | (opcode << 21U) |
+                        (opcode >= 8U ? 0U : UINT32_C(0x4000));
+          vector.rn = values[i];
+          vector.rm = values[j];
+          vector.rs = 0U;
+          vector.flags_in = carry << 1U;
+          vector.expected_rd = opcode >= 8U ? ALU_SENTINEL : result;
+          vector.flags_out =
+              ((result >> 31U) << 3U) | ((result == 0U ? 1U : 0U) << 2U) |
+              (carry_out << 1U) |
+              (wide < INT32_MIN || wide > INT32_MAX ? 1U : 0U);
+          check_alu(instance, image, &vector,
+                    op * 100U + i * 20U + j * 2U + carry);
+        }
+      }
+    }
+  }
+}
+
+static void test_signed_branches(machine *instance, uint8_t *image) {
+  /* Both comparisons overflow: the first is signed less, the second greater. */
+  static const uint32_t pairs[2][2] = {{0x80000000U, 1U},
+                                       {0x7fffffffU, 0xffffffffU}};
+  static const struct {
+    uint32_t condition;
+    int taken[2];
+  } branches[] = {
+      {0xaU, {0, 1}}, {0xbU, {1, 0}}, {0xcU, {0, 1}}, {0xdU, {1, 0}}};
+  machine_stop stop;
+  size_t pair;
+  size_t index;
+  for (pair = 0U; pair < 2U; pair += 1U) {
+    for (index = 0U; index < 4U; index += 1U) {
+      (void)memset(image, 0, BOOT_IMAGE_SIZE);
+      put_be32(image, 0U, UINT32_C(0xe59f0078)); /* LDR r0, [0x80]. */
+      put_be32(image, 4U, UINT32_C(0xe59f1078)); /* LDR r1, [0x84]. */
+      put_be32(image, 8U, UINT32_C(0xe1500001)); /* CMP r0, r1. */
+      put_be32(image, 12U,
+               (branches[index].condition << 28U) | UINT32_C(0x0a000001));
+      put_be32(image, 0x80U, pairs[pair][0]);
+      put_be32(image, 0x84U, pairs[pair][1]);
+      load_fixture(instance, image);
+      REQUIRE(machine_advance(instance, 4U, NULL, NULL, &stop) ==
+                      MACHINE_STATUS_BUDGET &&
+                  stop.cpu_address ==
+                      (branches[index].taken[pair] ? UINT32_C(0x18)
+                                                   : UINT32_C(0x10)),
+              "a signed branch follows an overflowing comparison");
+    }
+  }
+}
+
+static void test_pc_writes_and_refusals(machine *instance, uint8_t *image) {
+  static const uint32_t transfers[] = {
+      0xe1a0f001U, /* MOV pc, r1. */
+      0xe281f000U, /* ADD pc, r1, #0. */
+  };
+  static const uint32_t refused[] = {
+      0xe080f211U, 0xe08f4211U, 0xe080421fU, 0xe0804f11U, /* R15 shifts. */
+      0xe1b0f001U, 0xe25ef004U, 0xe3b0f000U, /* S with Rd of 15. */
+      0xe1004001U, 0xe3204001U, 0xe1404001U, 0xe1604001U, /* S clear. */
+      0xe10f4000U, 0xe329f0d3U, /* MRS CPSR and MSR immediate. */
+      0xe0040291U, 0xe1004091U, 0xe1d040b0U, 0xe0004ff1U, /* Bits 7 and 4. */
+      0xe1104001U, 0xe1304001U, 0xe1504001U, 0xe1704001U, /* Compare Rd. */
+      0xe3504001U,
+      0xe1a14001U, 0xe1e14001U, 0xe3a14001U, /* Move with Rn. */
+      0xf1a04001U, /* Condition 1111. */
+  };
+  machine_stop stop;
+  alu_vector vector = {0U, 1U, 0x40U, 1U, 0x0U, 0U, 0U};
+  size_t index;
+  for (index = 0U; index < sizeof(transfers) / sizeof(transfers[0]);
+       index += 1U) {
+    vector.word = transfers[index];
+    build_alu_image(image, &vector);
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 7U, NULL, NULL, &stop) ==
+                    MACHINE_STATUS_BUDGET &&
+                stop.cpu_address == 0x40U,
+            "a data-processing write to R15 transfers control");
+  }
+  for (index = 0U; index < sizeof(refused) / sizeof(refused[0]); index += 1U) {
+    unsigned number;
+    int unchanged = 1;
+    vector.word = refused[index];
+    build_alu_image(image, &vector);
+    load_fixture(instance, image);
+    if (machine_advance(instance, 11U, NULL, NULL, &stop) !=
+            MACHINE_STATUS_UNSUPPORTED ||
+        stop.stage != MACHINE_STAGE_DECODE ||
+        stop.cpu_address != ALU_WORD_ADDRESS) {
+      (void)fprintf(stderr, "word %08x\n", (unsigned)refused[index]);
+      REQUIRE(0, "a refused encoding stops at decode");
+      continue;
+    }
+    for (number = 5U; number < 15U; number += 1U) {
+      unchanged &= reg(instance, number) == 0U;
+    }
+    unchanged &= reg(instance, 0U) == 1U && reg(instance, 1U) == 0x40U &&
+                 reg(instance, 2U) == 1U && reg(instance, 3U) == 0xd3U &&
+                 reg(instance, 4U) == ALU_SENTINEL &&
+                 reg(instance, 15U) == ALU_WORD_ADDRESS;
+    REQUIRE(unchanged, "a refused encoding changes no register");
+  }
+}
+
+static void test_data_processing(void) {
+  machine *instance;
+  uint8_t *image;
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  test_opcode_forms(instance, image);
+  test_shifter_rows(instance, image);
+  test_arithmetic_sweep(instance, image);
+  test_signed_branches(instance, image);
+  test_pc_writes_and_refusals(instance, image);
+  free(image);
+  machine_destroy(instance);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--write-fixture") == 0) {
     return export_fixture(argv[2], BOOT_IMAGE_SIZE) ? EXIT_SUCCESS
@@ -1526,6 +1891,7 @@ int main(int argc, char **argv) {
   test_config_to_remap();
   test_madam_configuration();
   test_condition_field();
+  test_data_processing();
   if (failures != 0U) {
     (void)fprintf(stderr, "boot witness: %u assertion(s) failed\n", failures);
     return EXIT_FAILURE;
