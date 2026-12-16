@@ -1066,18 +1066,18 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     return MACHINE_STATUS_OK;
   }
 
-  /* Unconditional or conditionally executed branch without link. */
+  /* ARM branch with optional link. */
   if ((word & UINT32_C(0x0e000000)) == UINT32_C(0x0a000000)) {
     uint32_t immediate;
     int64_t signed_immediate;
     int64_t displacement;
     uint32_t branch_base;
-    if ((word & UINT32_C(0x01000000)) != UINT32_C(0)) {
-      return MACHINE_STATUS_UNSUPPORTED;
-    }
     if (!condition_passes(condition, instance->cpsr_flags)) {
       instance->pc = next_pc;
       return MACHINE_STATUS_OK;
+    }
+    if ((word & UINT32_C(0x01000000)) != UINT32_C(0)) {
+      instance->registers[14] = next_pc;
     }
     immediate = word & UINT32_C(0x00ffffff);
     signed_immediate = (int64_t)immediate;

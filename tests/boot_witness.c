@@ -608,6 +608,44 @@ static void test_immediate_and(void) {
   machine_destroy(instance);
 }
 
+static void test_branch_with_link(void) {
+  machine *instance = NULL;
+  uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, 1U);
+  machine_stop stop;
+  uint32_t value;
+
+  REQUIRE(image != NULL, "branch-link fixture allocation");
+  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK, "branch-link machine");
+  if (image == NULL || instance == NULL) {
+    free(image);
+    machine_destroy(instance);
+    return;
+  }
+  put_be32(image, 0U, UINT32_C(0x0b000002));  /* BLEQ to 0x10 skips on reset. */
+  put_be32(image, 4U, UINT32_C(0xeb000001));  /* BL forward to 0x10. */
+  put_be32(image, 16U, UINT32_C(0xebfffffb)); /* BL backward to 0x04. */
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "branch-link fixture admission");
+  REQUIRE(machine_advance(instance, 1U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET && stop.cpu_address == 4U &&
+              machine_read_register(instance, 14U, &value) == MACHINE_STATUS_OK &&
+              value == 0U,
+          "a skipped BL advances without writing LR");
+  REQUIRE(machine_advance(instance, 1U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET && stop.cpu_address == 16U &&
+              machine_read_register(instance, 14U, &value) == MACHINE_STATUS_OK &&
+              value == 8U,
+          "forward BL writes the return address and branches");
+  REQUIRE(machine_advance(instance, 1U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET && stop.cpu_address == 4U &&
+              machine_read_register(instance, 14U, &value) == MACHINE_STATUS_OK &&
+              value == 20U,
+          "backward BL sign-extends its displacement and replaces LR");
+  free(image);
+  machine_destroy(instance);
+}
+
 static void test_first_stops_and_budgets(void) {
   machine *instance = NULL;
   uint8_t *generated;
@@ -817,7 +855,7 @@ static void test_instances_and_edges(void) {
   static const machine_status edge_statuses[] = {
       MACHINE_STATUS_BUDGET, MACHINE_STATUS_UNSUPPORTED,
       MACHINE_STATUS_DATA_UNALIGNED, MACHINE_STATUS_UNSUPPORTED,
-      MACHINE_STATUS_BUDGET, MACHINE_STATUS_BUDGET, MACHINE_STATUS_UNSUPPORTED,
+      MACHINE_STATUS_BUDGET, MACHINE_STATUS_BUDGET, MACHINE_STATUS_BUDGET,
       MACHINE_STATUS_BUDGET, MACHINE_STATUS_UNSUPPORTED,
       MACHINE_STATUS_UNSUPPORTED, MACHINE_STATUS_UNSUPPORTED};
   machine *left = NULL;
@@ -1039,6 +1077,7 @@ int main(int argc, char **argv) {
   test_clio_power_on_latch();
   test_madam_revision_diagnostic_write();
   test_immediate_and();
+  test_branch_with_link();
   test_first_stops_and_budgets();
   test_mapping_sensitive_negative();
   test_upper_low_window_write();

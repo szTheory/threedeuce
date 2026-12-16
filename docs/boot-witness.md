@@ -73,8 +73,9 @@ The implemented ARM60 subset is:
   writeback. PC-relative literal loads use the ARM PC operand of instruction
   address plus eight, with a 12-bit offset. `LDR pc` and PC-based literal
   loads are supported. Stores through or from PC are rejected.
-- AL `B` without link, with the signed 24-bit displacement relative to PC plus
-  eight and modulo-32-bit target arithmetic.
+- `B` and `BL` use the signed 24-bit displacement relative to PC plus eight
+  and modulo-32-bit target arithmetic. A taken `BL` saves the following
+  instruction address in R14. A skipped `BL` leaves R14 intact.
 
 The modeled cold reset sets CLIO CSTATBITS bit 0 at `0x03400028`. Word
 reads return the power-on latch. Writing zero clears it. Writing one can
