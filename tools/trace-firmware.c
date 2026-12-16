@@ -11,6 +11,9 @@ typedef struct trace_state {
   int permanent_fetch_seen;
   int remap_seen;
   int post_remap_fetch_seen;
+  int dram_entry_seen;
+  int data_fault_seen;
+  uint32_t data_fault_address;
 } trace_state;
 
 static const char *bus_name(machine_bus_status status) {
@@ -63,6 +66,21 @@ static void trace_event(void *context, const machine_event *event) {
     (void)printf("post-remap-fetch tick=%" PRIu64 " address=%08" PRIx32
                  "\n",
                  event->tick, event->address);
+  }
+  /* A fetch report only: it says nothing about how DRAM got its words. */
+  if (event->kind == MACHINE_EVENT_FETCH && !state->dram_entry_seen &&
+      event->address == UINT32_C(0) && event->bus_status == MACHINE_BUS_OK &&
+      event->mapping_before == MACHINE_MAPPING_LOW_DRAM &&
+      event->mapping_after == MACHINE_MAPPING_LOW_DRAM) {
+    state->dram_entry_seen = 1;
+    (void)printf("dram-entry tick=%" PRIu64 " address=%08" PRIx32 "\n",
+                 event->tick, event->address);
+  }
+  if ((event->kind == MACHINE_EVENT_READ ||
+       event->kind == MACHINE_EVENT_WRITE) &&
+      event->bus_status != MACHINE_BUS_OK) {
+    state->data_fault_seen = 1;
+    state->data_fault_address = event->address;
   }
 }
 
@@ -135,6 +153,11 @@ int main(int argc, char **argv) {
   }
   (void)puts("admission ok");
   status = machine_advance(instance, TRACE_BUDGET, trace_event, &trace, &stop);
+  if (trace.data_fault_seen && (stop.stage == MACHINE_STAGE_DATA_READ ||
+                                stop.stage == MACHINE_STAGE_DATA_WRITE)) {
+    (void)printf("data-fault address=%08" PRIx32 "\n",
+                 trace.data_fault_address);
+  }
   (void)printf("first-stop reason=%s stage=%s tick=%" PRIu64
                " address=%08" PRIx32 "\n",
                machine_status_name(status), machine_stage_name(stop.stage),

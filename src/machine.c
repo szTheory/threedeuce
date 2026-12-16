@@ -1271,6 +1271,146 @@ static machine_status execute_single_transfer(
   return MACHINE_STATUS_OK;
 }
 
+/* A block store word is acceptable when it lands in RAM under the mapping in
+   force when it would be written, or in the low window that the first such
+   word remaps. Everything else is refused, device registers included. */
+static machine_status classify_block_store(const machine *instance,
+                                           uint32_t address,
+                                           machine_mapping *mapping) {
+  if (vram_range(address, (size_t)4) ||
+      (*mapping == MACHINE_MAPPING_LOW_DRAM &&
+       dram_range(address, (size_t)4))) {
+    return MACHINE_STATUS_OK;
+  }
+  if (*mapping == MACHINE_MAPPING_LOW_ROM &&
+      contained_word(address, UINT32_C(0), MACHINE_FZ1_ROM_SIZE)) {
+    *mapping = MACHINE_MAPPING_LOW_DRAM;
+    return MACHINE_STATUS_OK;
+  }
+  if (contained_word(address, MACHINE_ROM_BASE, instance->firmware_extent)) {
+    return MACHINE_STATUS_READ_ONLY;
+  }
+  return MACHINE_STATUS_DATA_UNMAPPED;
+}
+
+static machine_bus_status failed_bus_status(machine_status status) {
+  if (status == MACHINE_STATUS_DATA_UNALIGNED) {
+    return MACHINE_BUS_UNALIGNED;
+  }
+  return status == MACHINE_STATUS_READ_ONLY ? MACHINE_BUS_READ_ONLY
+                                            : MACHINE_BUS_UNMAPPED;
+}
+
+/* LDM and STM. Loads commit registers only after every word was read, and
+   stores classify every target before the first write. */
+static machine_status execute_block_transfer(
+    machine *instance, uint32_t word, uint32_t instruction_address,
+    uint64_t tick, machine_observer_fn observer, void *observer_context,
+    machine_stage *out_stage) {
+  uint32_t next_pc = instruction_address + UINT32_C(4);
+  unsigned pre = (unsigned)((word >> 24U) & UINT32_C(1));
+  unsigned up = (unsigned)((word >> 23U) & UINT32_C(1));
+  unsigned psr = (unsigned)((word >> 22U) & UINT32_C(1));
+  unsigned writeback = (unsigned)((word >> 21U) & UINT32_C(1));
+  unsigned load = (unsigned)((word >> 20U) & UINT32_C(1));
+  unsigned register_n = (unsigned)((word >> 16U) & UINT32_C(15));
+  uint32_t list = word & UINT32_C(0xffff);
+  unsigned registers[16];
+  uint32_t values[16];
+  uint32_t count = UINT32_C(0);
+  uint32_t base;
+  uint32_t lowest;
+  uint32_t index;
+  unsigned number;
+
+  if (psr != 0U || register_n == 15U || list == UINT32_C(0) ||
+      (writeback != 0U && (list & (UINT32_C(1) << register_n)) != 0U)) {
+    return MACHINE_STATUS_UNSUPPORTED;
+  }
+  for (number = 0U; number < 16U; number += 1U) {
+    if ((list & (UINT32_C(1) << number)) != 0U) {
+      registers[count] = number;
+      count += UINT32_C(1);
+    }
+  }
+  base = instance->registers[register_n];
+  if (up != 0U) {
+    lowest = pre != 0U ? base + UINT32_C(4) : base;
+  } else {
+    lowest = base - count * UINT32_C(4) +
+             (pre != 0U ? UINT32_C(0) : UINT32_C(4));
+  }
+  *out_stage = load != 0U ? MACHINE_STAGE_DATA_READ : MACHINE_STAGE_DATA_WRITE;
+  if (load == 0U) {
+    for (index = UINT32_C(0); index < count; index += UINT32_C(1)) {
+      /* A stored R15 is the instruction address plus twelve. */
+      values[index] = registers[index] == 15U
+                          ? instruction_address + UINT32_C(12)
+                          : instance->registers[registers[index]];
+    }
+  }
+  if (!aligned_word(lowest)) {
+    emit_event(observer, observer_context,
+               load != 0U ? MACHINE_EVENT_READ : MACHINE_EVENT_WRITE, tick,
+               instruction_address, lowest,
+               load != 0U ? UINT32_C(0) : values[0], MACHINE_BUS_UNALIGNED,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_DATA_UNALIGNED;
+  }
+  if (load != 0U) {
+    for (index = UINT32_C(0); index < count; index += UINT32_C(1)) {
+      uint32_t address = lowest + index * UINT32_C(4);
+      uint32_t value = UINT32_C(0);
+      machine_status status = read_word_at(instance, address, &value);
+      emit_event(observer, observer_context, MACHINE_EVENT_READ, tick,
+                 instruction_address, address,
+                 status == MACHINE_STATUS_OK ? value : UINT32_C(0),
+                 status == MACHINE_STATUS_OK ? MACHINE_BUS_OK
+                                             : failed_bus_status(status),
+                 instance->mapping, instance->mapping);
+      if (status != MACHINE_STATUS_OK) {
+        return status;
+      }
+      values[index] = value;
+    }
+    for (index = UINT32_C(0); index < count; index += UINT32_C(1)) {
+      if (registers[index] == 15U) {
+        next_pc = values[index];
+      } else {
+        instance->registers[registers[index]] = values[index];
+      }
+    }
+  } else {
+    machine_mapping mapping = instance->mapping;
+    for (index = UINT32_C(0); index < count; index += UINT32_C(1)) {
+      uint32_t address = lowest + index * UINT32_C(4);
+      machine_status status =
+          classify_block_store(instance, address, &mapping);
+      if (status != MACHINE_STATUS_OK) {
+        emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+                   instruction_address, address, values[index],
+                   failed_bus_status(status), instance->mapping,
+                   instance->mapping);
+        return status;
+      }
+    }
+    for (index = UINT32_C(0); index < count; index += UINT32_C(1)) {
+      machine_status status = write_word_at(
+          instance, lowest + index * UINT32_C(4), values[index], observer,
+          observer_context, tick, instruction_address);
+      if (status != MACHINE_STATUS_OK) {
+        return status;
+      }
+    }
+  }
+  if (writeback != 0U) {
+    instance->registers[register_n] =
+        up != 0U ? base + count * UINT32_C(4) : base - count * UINT32_C(4);
+  }
+  instance->pc = next_pc;
+  return MACHINE_STATUS_OK;
+}
+
 static machine_status execute_instruction(machine *instance, uint32_t word,
                                           uint32_t instruction_address,
                                           uint64_t tick,
@@ -1345,6 +1485,11 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
   if ((word & UINT32_C(0x0c000000)) == UINT32_C(0x04000000)) {
     return execute_single_transfer(instance, word, instruction_address, tick,
                                    observer, observer_context, out_stage);
+  }
+
+  if ((word & UINT32_C(0x0e000000)) == UINT32_C(0x08000000)) {
+    return execute_block_transfer(instance, word, instruction_address, tick,
+                                  observer, observer_context, out_stage);
   }
 
   /* ARM branch with optional link. */
