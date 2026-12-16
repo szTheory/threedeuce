@@ -996,10 +996,10 @@ static void test_instances_and_edges(void) {
       UINT32_C(0xe5101000), UINT32_C(0xe5d0f000)};
   static const machine_status edge_statuses[] = {
       MACHINE_STATUS_BUDGET, MACHINE_STATUS_BUDGET,
-      MACHINE_STATUS_DATA_UNALIGNED, MACHINE_STATUS_UNSUPPORTED,
+      MACHINE_STATUS_DATA_UNALIGNED, MACHINE_STATUS_BUDGET,
       MACHINE_STATUS_BUDGET, MACHINE_STATUS_BUDGET, MACHINE_STATUS_BUDGET,
       MACHINE_STATUS_BUDGET, MACHINE_STATUS_UNSUPPORTED,
-      MACHINE_STATUS_UNSUPPORTED, MACHINE_STATUS_UNSUPPORTED};
+      MACHINE_STATUS_BUDGET, MACHINE_STATUS_UNSUPPORTED};
   machine *left = NULL;
   machine *right = NULL;
   uint8_t *generated;
@@ -1826,6 +1826,389 @@ static void test_data_processing(void) {
   machine_destroy(instance);
 }
 
+/* One transfer word under test with Rn=r0, Rm=r1 and Rd=r2. It sits at
+   0x14 after the operand loads and the flag write. */
+#define XFER_WORD_ADDRESS UINT32_C(0x14)
+#define XFER_TABLE UINT32_C(0x03000200)
+#define XFER_SCRATCH UINT32_C(0x00200100)
+#define XFER_DATA UINT32_C(0xaabbccdd)
+
+static void build_transfer_image(uint8_t *image, uint32_t word, uint32_t base,
+                                 uint32_t index, uint32_t flags) {
+  static const uint32_t program[] = {
+      UINT32_C(0xe59f0078), /* 0x00 LDR r0, [0x80]. */
+      UINT32_C(0xe59f1078), /* 0x04 LDR r1, [0x84]. */
+      UINT32_C(0xe59f2078), /* 0x08 LDR r2, [0x88]. */
+      UINT32_C(0xe59f3078), /* 0x0c LDR r3, [0x8c]. */
+      UINT32_C(0xe129f003), /* 0x10 MSR CPSR, r3. */
+      UINT32_C(0x00000000), /* 0x14 word under test. */
+      UINT32_C(0x43a08001), /* 0x18 MOVMI r8, #1. */
+      UINT32_C(0x03a09001), /* 0x1c MOVEQ r9, #1. */
+      UINT32_C(0x23a0a001), /* 0x20 MOVCS r10, #1. */
+      UINT32_C(0x63a0b001), /* 0x24 MOVVS r11, #1. */
+  };
+  size_t offset;
+  for (offset = 0U; offset < sizeof(program) / sizeof(program[0]);
+       offset += 1U) {
+    put_be32(image, offset * 4U, program[offset]);
+  }
+  put_be32(image, XFER_WORD_ADDRESS, word);
+  put_be32(image, 0x80U, base);
+  put_be32(image, 0x84U, index);
+  put_be32(image, 0x88U, XFER_DATA);
+  put_be32(image, 0x8cU, (flags << 28U) | UINT32_C(0xd3));
+  put_be32(image, 0x1f8U, UINT32_C(0x0f1e2d3c));
+  put_be32(image, 0x1fcU, UINT32_C(0x55667788));
+  put_be32(image, 0x200U, UINT32_C(0x11223344));
+  put_be32(image, 0x204U, UINT32_C(0x99aabbcc));
+  put_be32(image, 0x208U, UINT32_C(0xddeeff00));
+  put_be32(image, 0x20cU, UINT32_C(0x00000040));
+}
+
+static uint32_t flag_markers(const machine *instance) {
+  return (reg(instance, 8U) << 3U) | (reg(instance, 9U) << 2U) |
+         (reg(instance, 10U) << 1U) | reg(instance, 11U);
+}
+
+static void test_loads(machine *instance, uint8_t *image) {
+  static const struct {
+    uint32_t word;
+    uint32_t base;
+    uint32_t index;
+    uint32_t flags;
+    uint32_t address;
+    uint32_t value;
+    uint32_t base_after;
+  } rows[] = {
+      /* 12-bit immediate offsets. */
+      {0xe5902004U, XFER_TABLE, 0U, 0xaU, 0x03000204U, 0x99aabbccU,
+       XFER_TABLE},
+      {0xe5102004U, XFER_TABLE, 0U, 0x5U, 0x030001fcU, 0x55667788U,
+       XFER_TABLE},
+      {0xe5b02004U, XFER_TABLE, 0U, 0U, 0x03000204U, 0x99aabbccU, 0x03000204U},
+      {0xe5302004U, XFER_TABLE, 0U, 0U, 0x030001fcU, 0x55667788U, 0x030001fcU},
+      {0xe4902004U, XFER_TABLE, 0U, 0U, XFER_TABLE, 0x11223344U, 0x03000204U},
+      {0xe4102004U, XFER_TABLE, 0U, 0U, XFER_TABLE, 0x11223344U, 0x030001fcU},
+      /* Register offsets. */
+      {0xe7902001U, XFER_TABLE, 8U, 0U, 0x03000208U, 0xddeeff00U, XFER_TABLE},
+      {0xe7102001U, XFER_TABLE, 8U, 0U, 0x030001f8U, 0x0f1e2d3cU, XFER_TABLE},
+      {0xe7b02001U, XFER_TABLE, 8U, 0U, 0x03000208U, 0xddeeff00U, 0x03000208U},
+      {0xe7302001U, XFER_TABLE, 8U, 0U, 0x030001f8U, 0x0f1e2d3cU, 0x030001f8U},
+      {0xe6902001U, XFER_TABLE, 8U, 0U, XFER_TABLE, 0x11223344U, 0x03000208U},
+      {0xe6102001U, XFER_TABLE, 8U, 0U, XFER_TABLE, 0x11223344U, 0x030001f8U},
+      /* Offsets shifted by an immediate. */
+      {0xe7902101U, XFER_TABLE, 2U, 0U, 0x03000208U, 0xddeeff00U, XFER_TABLE},
+      {0xe79020a1U, XFER_TABLE, 8U, 0U, 0x03000204U, 0x99aabbccU, XFER_TABLE},
+      {0xe7902021U, XFER_TABLE, 0xffffffffU, 0U, XFER_TABLE, 0x11223344U,
+       XFER_TABLE},
+      {0xe7902141U, XFER_TABLE, 0xfffffff0U, 0U, 0x030001fcU, 0x55667788U,
+       XFER_TABLE},
+      {0xe7d02041U, XFER_TABLE, 0x80000000U, 0U, 0x030001ffU, 0x88U,
+       XFER_TABLE},
+      {0xe7902261U, XFER_TABLE, 0x80U, 0U, 0x03000208U, 0xddeeff00U,
+       XFER_TABLE},
+      {0xe7902061U, XFER_TABLE, 8U, 0U, 0x03000204U, 0x99aabbccU, XFER_TABLE},
+      {0xe7102061U, 0x83000200U, 8U, 0x2U, 0x030001fcU, 0x55667788U,
+       0x83000200U},
+      /* Byte lanes, most significant first. */
+      {0xe5d02000U, XFER_TABLE, 0U, 0U, 0x03000200U, 0x11U, XFER_TABLE},
+      {0xe5d02001U, XFER_TABLE, 0U, 0U, 0x03000201U, 0x22U, XFER_TABLE},
+      {0xe5d02002U, XFER_TABLE, 0U, 0U, 0x03000202U, 0x33U, XFER_TABLE},
+      {0xe5d02003U, XFER_TABLE, 0U, 0U, 0x03000203U, 0x44U, XFER_TABLE},
+      {0xe4d02001U, XFER_TABLE, 0U, 0U, XFER_TABLE, 0x11U, 0x03000201U},
+      /* R15 base reads the instruction address plus eight. */
+      {0xe51f2014U, 0U, 0U, 0U, 0x00000008U, 0xe59f2078U, 0U},
+      {0xe79f2001U, 0U, 0x030001e4U, 0U, 0x03000200U, 0x11223344U, 0U},
+  };
+  machine_stop stop;
+  event_log log;
+  size_t index;
+  for (index = 0U; index < sizeof(rows) / sizeof(rows[0]); index += 1U) {
+    const machine_event *read;
+    build_transfer_image(image, rows[index].word, rows[index].base,
+                         rows[index].index, rows[index].flags);
+    load_fixture(instance, image);
+    (void)memset(&log, 0, sizeof(log));
+    if (machine_advance(instance, 10U, observe, &log, &stop) !=
+        MACHINE_STATUS_BUDGET) {
+      (void)fprintf(stderr, "load %zu word %08x\n", index,
+                    (unsigned)rows[index].word);
+      REQUIRE(0, "load form executes");
+      continue;
+    }
+    read = find_event(&log, MACHINE_EVENT_READ, 4U);
+    if (read == NULL || read->address != rows[index].address ||
+        reg(instance, 2U) != rows[index].value ||
+        reg(instance, 0U) != rows[index].base_after ||
+        flag_markers(instance) != rows[index].flags) {
+      (void)fprintf(stderr, "load %zu word %08x\n", index,
+                    (unsigned)rows[index].word);
+      REQUIRE(0, "load address, value, base and flags");
+    }
+  }
+}
+
+static void test_stores(machine *instance, uint8_t *image) {
+  static const struct {
+    uint32_t word;
+    uint32_t index;
+    uint32_t address; /* Word holding the stored bytes. */
+    uint32_t value;
+    uint32_t base_after;
+  } rows[] = {
+      {0xe5802004U, 0U, 0x00200104U, XFER_DATA, XFER_SCRATCH},
+      {0xe5002004U, 0U, 0x002000fcU, XFER_DATA, XFER_SCRATCH},
+      {0xe5a02004U, 0U, 0x00200104U, XFER_DATA, 0x00200104U},
+      {0xe5202004U, 0U, 0x002000fcU, XFER_DATA, 0x002000fcU},
+      {0xe4802004U, 0U, XFER_SCRATCH, XFER_DATA, 0x00200104U},
+      {0xe4002004U, 0U, XFER_SCRATCH, XFER_DATA, 0x002000fcU},
+      {0xe7802101U, 2U, 0x00200108U, XFER_DATA, XFER_SCRATCH},
+      {0xe6002001U, 8U, XFER_SCRATCH, XFER_DATA, 0x002000f8U},
+      {0xe5c02001U, 0U, XFER_SCRATCH, 0x00dd0000U, XFER_SCRATCH},
+      {0xe4c02001U, 0U, XFER_SCRATCH, 0xdd000000U, 0x00200101U},
+      /* STR of R15 stores the instruction address plus twelve. */
+      {0xe580f000U, 0U, XFER_SCRATCH, 0x20U, XFER_SCRATCH},
+  };
+  machine_stop stop;
+  size_t index;
+  for (index = 0U; index < sizeof(rows) / sizeof(rows[0]); index += 1U) {
+    build_transfer_image(image, rows[index].word, XFER_SCRATCH,
+                         rows[index].index, 0xbU);
+    load_fixture(instance, image);
+    if (machine_advance(instance, 10U, NULL, NULL, &stop) !=
+            MACHINE_STATUS_BUDGET ||
+        word_at(instance, rows[index].address) != rows[index].value ||
+        reg(instance, 0U) != rows[index].base_after ||
+        reg(instance, 2U) != XFER_DATA || flag_markers(instance) != 0xbU) {
+      (void)fprintf(stderr, "store %zu word %08x\n", index,
+                    (unsigned)rows[index].word);
+      REQUIRE(0, "store bytes, base and flags");
+    }
+  }
+}
+
+static void test_transfer_control_and_remap(machine *instance,
+                                            uint8_t *image) {
+  static const uint32_t remapping[] = {
+      0xe5a02004U, /* STR r2, [r0, #4]! */
+      0xe4c02001U, /* STRB r2, [r0], #1 */
+  };
+  static const uint32_t after[] = {0x104U, 0x101U};
+  machine_stop stop;
+  event_log log;
+  size_t index;
+
+  build_transfer_image(image, UINT32_C(0xe590f000), 0x0300020cU, 0U, 0U);
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 6U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              stop.cpu_address == 0x40U,
+          "LDR to R15 transfers control");
+  build_transfer_image(image, UINT32_C(0xe490f004), 0x0300020cU, 0U, 0U);
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 6U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              stop.cpu_address == 0x40U && reg(instance, 0U) == 0x03000210U,
+          "a post-indexed LDR to R15 also updates the base");
+
+  for (index = 0U; index < 2U; index += 1U) {
+    build_transfer_image(image, remapping[index], 0x100U, 0U, 0U);
+    load_fixture(instance, image);
+    (void)memset(&log, 0, sizeof(log));
+    REQUIRE(machine_advance(instance, 6U, observe, &log, &stop) ==
+                    MACHINE_STATUS_BUDGET &&
+                reg(instance, 0U) == after[index] &&
+                count_kind(&log, MACHINE_EVENT_MAPPING) == 1U &&
+                machine_current_mapping(instance) == MACHINE_MAPPING_LOW_DRAM,
+            "a writeback store that remaps still updates the base");
+  }
+}
+
+static void test_failed_and_skipped_transfers(machine *instance,
+                                              uint8_t *image) {
+  static const struct {
+    uint32_t word;
+    uint32_t base;
+    machine_status status;
+    machine_stage stage;
+  } failed[] = {
+      {0xe4902004U, 0x00700000U, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_READ},
+      {0xe4d02001U, 0x00700000U, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_READ},
+      {0xe490f004U, 0x00700000U, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_READ},
+      {0xe5b02001U, XFER_TABLE, MACHINE_STATUS_DATA_UNALIGNED,
+       MACHINE_STAGE_DATA_READ},
+      {0xe4802004U, 0x00200102U, MACHINE_STATUS_DATA_UNALIGNED,
+       MACHINE_STAGE_DATA_WRITE},
+      {0xe5a02004U, XFER_TABLE, MACHINE_STATUS_READ_ONLY,
+       MACHINE_STAGE_DATA_WRITE},
+      {0xe4802004U, 0x00700000U, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {0xe4c02001U, 0x00700000U, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+  };
+  static const uint32_t skipped[] = {0x14902004U, 0x14802004U, 0x15b02004U,
+                                     0x14c02001U};
+  machine_stop stop;
+  event_log log;
+  size_t index;
+  for (index = 0U; index < sizeof(failed) / sizeof(failed[0]); index += 1U) {
+    build_transfer_image(image, failed[index].word, failed[index].base, 0U, 0U);
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 6U, NULL, NULL, &stop) ==
+                    failed[index].status &&
+                stop.stage == failed[index].stage &&
+                stop.cpu_address == XFER_WORD_ADDRESS,
+            "a failed access has its typed stop");
+    REQUIRE(reg(instance, 0U) == failed[index].base &&
+                reg(instance, 2U) == XFER_DATA &&
+                reg(instance, 15U) == XFER_WORD_ADDRESS,
+            "a failed access changes no register");
+  }
+  for (index = 0U; index < sizeof(skipped) / sizeof(skipped[0]); index += 1U) {
+    build_transfer_image(image, skipped[index], XFER_SCRATCH, 0U, 0x4U);
+    load_fixture(instance, image);
+    (void)memset(&log, 0, sizeof(log));
+    REQUIRE(machine_advance(instance, 6U, observe, &log, &stop) ==
+                    MACHINE_STATUS_BUDGET &&
+                count_kind(&log, MACHINE_EVENT_READ) == 4U &&
+                count_kind(&log, MACHINE_EVENT_WRITE) == 0U &&
+                reg(instance, 0U) == XFER_SCRATCH &&
+                reg(instance, 2U) == XFER_DATA,
+            "a skipped transfer touches no bus");
+  }
+}
+
+static void test_refused_transfers(machine *instance, uint8_t *image) {
+  static const uint32_t refused[] = {
+      0xe7902011U,                           /* Register offset, bit 4. */
+      0xe5bf2004U, 0xe49f2004U,              /* Writeback to R15. */
+      0xe5b00004U, 0xe4900004U, 0xe5a00004U, /* Writeback with Rn as Rd. */
+      0xe4800004U,
+      0xe790200fU,                           /* Rm of R15. */
+      0xe7b02000U, 0xe6902000U,              /* Rm as Rn with writeback. */
+      0xe4b02004U, 0xe4a02004U,              /* Post-indexed with W. */
+      0xe5d0f000U, 0xe5c0f000U,              /* Byte transfer of R15. */
+  };
+  machine_stop stop;
+  event_log log;
+  size_t index;
+  for (index = 0U; index < sizeof(refused) / sizeof(refused[0]); index += 1U) {
+    build_transfer_image(image, refused[index], XFER_SCRATCH, 4U, 0U);
+    load_fixture(instance, image);
+    (void)memset(&log, 0, sizeof(log));
+    if (machine_advance(instance, 6U, observe, &log, &stop) !=
+            MACHINE_STATUS_UNSUPPORTED ||
+        stop.stage != MACHINE_STAGE_DECODE ||
+        count_kind(&log, MACHINE_EVENT_WRITE) != 0U ||
+        count_kind(&log, MACHINE_EVENT_READ) != 4U ||
+        reg(instance, 0U) != XFER_SCRATCH || reg(instance, 2U) != XFER_DATA ||
+        reg(instance, 15U) != XFER_WORD_ADDRESS) {
+      (void)fprintf(stderr, "word %08x\n", (unsigned)refused[index]);
+      REQUIRE(0, "a refused transfer stops at decode without effect");
+    }
+  }
+}
+
+static void test_single_transfer(void) {
+  machine *instance;
+  uint8_t *image;
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  test_loads(instance, image);
+  test_stores(instance, image);
+  test_transfer_control_and_remap(instance, image);
+  test_failed_and_skipped_transfers(instance, image);
+  test_refused_transfers(instance, image);
+  free(image);
+  machine_destroy(instance);
+}
+
+#define SWEEP_SEED UINT32_C(0x2545f491)
+#define SWEEP_RANDOM_CASES 2048U
+#define SWEEP_FORCED_CASES 256U
+
+static uint32_t xorshift32(uint32_t *state) {
+  uint32_t value = *state;
+  value ^= value << 13U;
+  value ^= value >> 17U;
+  value ^= value << 5U;
+  *state = value;
+  return value;
+}
+
+/* Runs one word once, after distinct values are loaded into R0 to R3. */
+static void sweep_case(machine *instance, uint8_t *image, uint32_t word,
+                       size_t index, int must_refuse) {
+  static const uint32_t seeded[4] = {0x00200100U, 0x03000200U, 0x00000004U,
+                                     0x80000001U};
+  machine_stop stop;
+  machine_status status;
+  unsigned number;
+  int okay = 1;
+  put_be32(image, 0x10U, word);
+  load_fixture(instance, image);
+  status = machine_advance(instance, 5U, NULL, NULL, &stop);
+  okay &= status == MACHINE_STATUS_BUDGET ||
+          status == MACHINE_STATUS_UNSUPPORTED ||
+          status == MACHINE_STATUS_DATA_UNMAPPED ||
+          status == MACHINE_STATUS_DATA_UNALIGNED ||
+          status == MACHINE_STATUS_READ_ONLY;
+  if (must_refuse) {
+    okay &= status == MACHINE_STATUS_UNSUPPORTED;
+  }
+  if (status != MACHINE_STATUS_BUDGET) {
+    for (number = 0U; number < 15U; number += 1U) {
+      okay &= reg(instance, number) == (number < 4U ? seeded[number] : 0U);
+    }
+    okay &= reg(instance, 15U) == UINT32_C(0x10);
+    okay &= machine_current_mapping(instance) == MACHINE_MAPPING_LOW_ROM;
+  }
+  if (!okay) {
+    (void)fprintf(stderr, "sweep case %zu word %08x seed %08x\n", index,
+                  (unsigned)word, (unsigned)SWEEP_SEED);
+    REQUIRE(0, "a swept word ends in success or a clean typed stop");
+  }
+}
+
+static void test_decoder_sweep(void) {
+  machine *instance;
+  uint8_t *image;
+  uint32_t state = SWEEP_SEED;
+  size_t index;
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  put_be32(image, 0x00U, UINT32_C(0xe59f0078)); /* LDR r0, [0x80]. */
+  put_be32(image, 0x04U, UINT32_C(0xe59f1078)); /* LDR r1, [0x84]. */
+  put_be32(image, 0x08U, UINT32_C(0xe59f2078)); /* LDR r2, [0x88]. */
+  put_be32(image, 0x0cU, UINT32_C(0xe59f3078)); /* LDR r3, [0x8c]. */
+  put_be32(image, 0x80U, UINT32_C(0x00200100));
+  put_be32(image, 0x84U, UINT32_C(0x03000200));
+  put_be32(image, 0x88U, UINT32_C(0x00000004));
+  put_be32(image, 0x8cU, UINT32_C(0x80000001));
+  for (index = 0U; index < SWEEP_RANDOM_CASES; index += 1U) {
+    sweep_case(instance, image, xorshift32(&state), index, 0);
+  }
+  for (index = 0U; index < SWEEP_FORCED_CASES; index += 1U) {
+    uint32_t bits = xorshift32(&state);
+    /* LDM and STM. */
+    sweep_case(instance, image,
+               UINT32_C(0xe8000000) | (bits & UINT32_C(0x01ffffff)), index, 1);
+    /* Coprocessor and SWI. */
+    sweep_case(instance, image,
+               UINT32_C(0xec000000) | (bits & UINT32_C(0x03ffffff)), index, 1);
+    /* Register offset with bit 4 set. */
+    sweep_case(instance, image,
+               UINT32_C(0xe6000010) | (bits & UINT32_C(0x01ffffef)), index, 1);
+  }
+  free(image);
+  machine_destroy(instance);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--write-fixture") == 0) {
     return export_fixture(argv[2], BOOT_IMAGE_SIZE) ? EXIT_SUCCESS
@@ -1892,6 +2275,8 @@ int main(int argc, char **argv) {
   test_madam_configuration();
   test_condition_field();
   test_data_processing();
+  test_single_transfer();
+  test_decoder_sweep();
   if (failures != 0U) {
     (void)fprintf(stderr, "boot witness: %u assertion(s) failed\n", failures);
     return EXIT_FAILURE;
