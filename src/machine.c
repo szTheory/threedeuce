@@ -944,6 +944,12 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     }
     is_subtract = opcode == UINT32_C(2) || opcode == UINT32_C(10);
     switch (opcode) {
+    case UINT32_C(0):
+      if (writes_flags != 0 || register_n == 15U || destination == 15U) {
+        return MACHINE_STATUS_UNSUPPORTED;
+      }
+      result = left & operand2;
+      break;
     case UINT32_C(2):
     case UINT32_C(10):
       result = left - operand2;

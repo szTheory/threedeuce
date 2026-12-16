@@ -62,6 +62,8 @@ The implemented ARM60 subset is:
   transfer.
 - AL register `MOV` with an unshifted source and the S bit clear. Both
   operands are general-purpose registers R0–R14, and the flags are preserved.
+- AL immediate `AND` uses the rotated immediate, reads and writes R0–R14,
+  and preserves flags. The flag-setting form remains unsupported.
 - AL register `MSR CPSR, Rm` updates N, Z, C and V when the supplied control
   bits match the modeled reset state and the reserved bits are clear.
 - In supervisor mode, AL register `MSR SPSR, Rm` stores the saved status

@@ -566,6 +566,48 @@ static void test_madam_revision_diagnostic_write(void) {
   machine_destroy(instance);
 }
 
+static void test_immediate_and(void) {
+  machine *instance = NULL;
+  uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, 1U);
+  machine_stop stop;
+  uint32_t value;
+
+  REQUIRE(image != NULL, "immediate AND fixture allocation");
+  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK, "immediate AND machine");
+  if (image == NULL || instance == NULL) {
+    free(image);
+    machine_destroy(instance);
+    return;
+  }
+  put_be32(image, 0U, UINT32_C(0xe3a004ff)); /* MOV r0, #0xff000000. */
+  put_be32(image, 4U, UINT32_C(0xe35004ff)); /* CMP sets Z. */
+  put_be32(image, 8U, UINT32_C(0xe2003102)); /* AND r3, r0, #0x80000000. */
+  put_be32(image, 12U, UINT32_C(0x0a000000)); /* BEQ to 0x14. */
+  put_be32(image, 16U, UINT32_C(0xef000000)); /* Failure stop. */
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "immediate AND fixture admission");
+  REQUIRE(machine_advance(instance, 4U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET && stop.cpu_address == UINT32_C(0x14),
+          "immediate AND preserves the flags used by the branch");
+  REQUIRE(machine_read_register(instance, 3U, &value) == MACHINE_STATUS_OK &&
+              value == UINT32_C(0x80000000),
+          "immediate AND applies the rotated mask");
+  put_be32(image, 8U, UINT32_C(0xe2103102)); /* ANDS remains unsupported. */
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "unsupported ANDS fixture admission");
+  REQUIRE(machine_advance(instance, 4U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_UNSUPPORTED &&
+              stop.stage == MACHINE_STAGE_DECODE && stop.cpu_address == 8U,
+          "ANDS stops before modifying flags or destination");
+  REQUIRE(machine_read_register(instance, 3U, &value) == MACHINE_STATUS_OK &&
+              value == 0U,
+          "refused ANDS preserves the destination register");
+  free(image);
+  machine_destroy(instance);
+}
+
 static void test_first_stops_and_budgets(void) {
   machine *instance = NULL;
   uint8_t *generated;
@@ -996,6 +1038,7 @@ int main(int argc, char **argv) {
   test_supervisor_saved_status();
   test_clio_power_on_latch();
   test_madam_revision_diagnostic_write();
+  test_immediate_and();
   test_first_stops_and_budgets();
   test_mapping_sensitive_negative();
   test_upper_low_window_write();
