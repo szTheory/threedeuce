@@ -1163,8 +1163,8 @@ static machine_status execute_data_processing(machine *instance, uint32_t word,
   return MACHINE_STATUS_OK;
 }
 
-/* Pre-indexed, incrementing LDR/STR and LDRB/STRB without writeback, with an
-   immediate or unshifted register offset. */
+/* LDR, STR, LDRB and STRB. Register state is committed only after the bus
+   access succeeds. */
 static machine_status execute_single_transfer(
     machine *instance, uint32_t word, uint32_t instruction_address,
     uint64_t tick, machine_observer_fn observer, void *observer_context,
@@ -1175,26 +1175,37 @@ static machine_status execute_single_transfer(
   unsigned byte = (unsigned)((word >> 22U) & UINT32_C(1));
   unsigned pre = (unsigned)((word >> 24U) & UINT32_C(1));
   unsigned up = (unsigned)((word >> 23U) & UINT32_C(1));
-  unsigned writeback = (unsigned)((word >> 21U) & UINT32_C(1));
+  unsigned w_bit = (unsigned)((word >> 21U) & UINT32_C(1));
+  unsigned writeback = (pre == 0U || w_bit != 0U) ? 1U : 0U;
   unsigned register_n = (unsigned)((word >> 16U) & UINT32_C(15));
   unsigned destination = (unsigned)((word >> 12U) & UINT32_C(15));
+  unsigned register_m = (unsigned)(word & UINT32_C(15));
   uint32_t offset = word & UINT32_C(0xfff);
+  uint32_t base;
+  uint32_t indexed;
   uint32_t address;
   uint32_t value = UINT32_C(0);
   machine_status access_status;
-  if (pre == 0U || up == 0U || writeback != 0U ||
-      (byte != 0U && destination == 15U) ||
-      (!load && (register_n == 15U || destination == 15U))) {
+  /* Refused: the undefined bit 4 space, the T forms, and the R15 and
+     overlapping-register cases that ARM leaves unpredictable. */
+  if ((register_offset != 0U &&
+       ((word & UINT32_C(0x10)) != UINT32_C(0) || register_m == 15U ||
+        (writeback != 0U && register_m == register_n))) ||
+      (pre == 0U && w_bit != 0U) ||
+      (writeback != 0U && (register_n == 15U || register_n == destination)) ||
+      (byte != 0U && destination == 15U)) {
     return MACHINE_STATUS_UNSUPPORTED;
   }
   if (register_offset != 0U) {
-    unsigned source = (unsigned)(word & UINT32_C(15));
-    if ((word & UINT32_C(0xff0)) != UINT32_C(0) || source == 15U) {
-      return MACHINE_STATUS_UNSUPPORTED;
-    }
-    offset = instance->registers[source];
+    uint32_t carry =
+        (instance->cpsr_flags & UINT32_C(0x20000000)) != UINT32_C(0)
+            ? UINT32_C(1)
+            : UINT32_C(0);
+    offset = shifter_operand(instance, word, instruction_address, 0, &carry);
   }
-  address = register_value(instance, register_n, instruction_address) + offset;
+  base = register_value(instance, register_n, instruction_address);
+  indexed = up != 0U ? base + offset : base - offset;
+  address = pre != 0U ? indexed : base;
   *out_stage = load != 0U ? MACHINE_STAGE_DATA_READ : MACHINE_STAGE_DATA_WRITE;
   if (load != 0U) {
     if (byte != 0U) {
@@ -1222,7 +1233,9 @@ static machine_status execute_single_transfer(
       instance->registers[destination] = value;
     }
   } else {
-    value = instance->registers[destination];
+    /* A stored R15 is the instruction address plus twelve. */
+    value = destination == 15U ? instruction_address + UINT32_C(12)
+                               : instance->registers[destination];
     if (byte != 0U) {
       machine_mapping previous = instance->mapping;
       access_status = write_byte_at(instance, address, (uint8_t)value);
@@ -1245,6 +1258,9 @@ static machine_status execute_single_transfer(
     if (access_status != MACHINE_STATUS_OK) {
       return access_status;
     }
+  }
+  if (writeback != 0U) {
+    instance->registers[register_n] = indexed;
   }
   instance->pc = next_pc;
   return MACHINE_STATUS_OK;

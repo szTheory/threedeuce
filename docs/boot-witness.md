@@ -51,31 +51,57 @@ authored profile backs its first half. Writes in the 1 MiB low decode
 window select the 2 MiB low DRAM range. The store that triggers the
 map change is discarded as a modeling choice because the guide does not specify
 whether that write reaches the newly selected RAM. A later independent store,
-read, and instruction fetch establish the RAM result. The upper ROM half is unbacked with the 512 KiB fixture. The boot witness
-uses neither the 1 MiB VRAM region nor other device addresses.
+read, and instruction fetch establish the RAM result. The upper ROM half is unbacked with the 512 KiB fixture. The boot
+fixture touches no device address. Its trace runs on through zeroed DRAM and
+VRAM, whose all-zero words are skipped conditional instructions, and stops at
+the first unmapped fetch. The boot witness also uses VRAM as scratch memory.
 
-The implemented ARM60 subset is:
+The implemented ARM60 behavior is below. It follows the ARM60 data sheet
+sections on the condition field, data processing and single data transfer.
 
-- AL immediate `MOV`, with the S bit clear; the source field must be zero.
-  Rotated immediates use ARM's 32-bit rotate-right rule, with rotate-by-zero
-  handled explicitly. `MOV pc, #imm` performs the supported absolute PC
-  transfer.
-- AL register `MOV` with an unshifted source and the S bit clear. Both
-  operands are general-purpose registers R0–R14, and the flags are preserved.
-- AL immediate `AND` uses the rotated immediate, reads and writes R0–R14,
-  and preserves flags. The flag-setting form remains unsupported.
-- AL register `MSR CPSR, Rm` updates N, Z, C and V when the supplied control
+Every instruction honors its condition field. A failed condition advances
+the program counter and does no register, flag or bus work. Condition `1111`
+stops at decode.
+
+Data processing covers all sixteen operations:
+
+- The second operand is a rotated immediate, a register shifted by an
+  immediate, or a register shifted by the low byte of another register. LSL,
+  LSR, ASR, ROR and RRX follow the data sheet, including amounts of zero, 32
+  and above.
+- With the S bit set, logical operations update N and Z, take C from the
+  shifter and keep V. Arithmetic operations set N, Z, C and V.
+- R15 as an operand reads the instruction address plus eight. A destination of
+  R15 with the S bit clear transfers control.
+- Refused: a register-specified shift naming R15 in any field; a destination
+  of R15 with the S bit set; `TST`, `TEQ`, `CMP` and `CMN` with the S bit
+  clear or a nonzero destination field; `MOV` and `MVN` with a nonzero first
+  operand field; and the multiply, swap and halfword encodings.
+
+Single data transfer covers word and byte `LDR` and `STR`:
+
+- Offsets are a 12-bit immediate or a register shifted by an immediate, added
+  or subtracted. Addressing is pre-indexed with or without writeback, or
+  post-indexed with writeback.
+- Byte loads zero-extend, and the lowest address is the most significant
+  byte. A stored R15 is the instruction address plus twelve, and a loaded R15
+  transfers control.
+- A failed access changes no register. Unaligned word access stops, because
+  the hardware specification says the memory system aborts it.
+- Refused: a register offset with bit 4 set; writeback to R15 or to the
+  transfer register; an offset register of R15, or equal to a base that is
+  written back; post-indexing with the W bit set; and a byte transfer of R15.
+
+Other supported forms:
+
+- Register `MSR CPSR, Rm` updates N, Z, C and V when the supplied control
   bits match the modeled reset state and the reserved bits are clear.
-- In supervisor mode, AL register `MSR SPSR, Rm` stores the saved status
+- In supervisor mode, register `MSR SPSR, Rm` stores the saved status
   separately from the current flags. `MRS Rd, SPSR` reads it after a guest
   write. The model refuses reserved-bit writes and reads before initialization.
-- AL `MOVS pc, lr` restores flags from the initialized supervisor SPSR and
+- `MOVS pc, lr` restores flags from the initialized supervisor SPSR and
   branches to an aligned link address when the saved control matches the
   modeled reset state.
-- AL immediate word `LDR` and `STR`, pre-indexed, incrementing, and without
-  writeback. PC-relative literal loads use the ARM PC operand of instruction
-  address plus eight, with a 12-bit offset. `LDR pc` and PC-based literal
-  loads are supported. Stores through or from PC are rejected.
 - `B` and `BL` use the signed 24-bit displacement relative to PC plus eight
   and modulo-32-bit target arithmetic. A taken `BL` saves the following
   instruction address in R14. A skipped `BL` leaves R14 intact.
@@ -110,11 +136,30 @@ effect, and reads and other offsets stop at the bus boundary. See the [SlowBus
 map](https://3dodev.com/_media/documentation/hardware/opera/opera_-_hardware_addresses_1993-10-20_.pdf#page=21).
 
 Supervisor word writes to MADAMREV at `0x03300000` are diagnostic strobes.
-The bus observer reports the write and the device state is preserved. The
-revision read and adjacent system-control behavior remain outside this slice.
-See the [MADAM register specification](https://3dodev.com/_media/documentation/hardware/opera/opera_-_hardware_addresses_1993-10-20_.pdf#page=8).
+The bus observer reports the write and the device state is preserved. A word
+read returns `0x01020000`, the documented Green revision. No FZ-1 board was
+measured, so that value is an assumption about this unit.
 
-Other conditions, instruction encodings, register/writeback forms, unaligned
+MADAM MSYSBits at `0x03300004` is a read/write word that resets to `0x29`,
+the fitted 1 MiB + 1 MiB DRAM and 1 MiB VRAM map. The specification gives
+zero at reset; the fitted value is a modeling choice. A write is accepted
+when all bits above 6 are clear, the VRAM field in bits 2:0 is 1 or 2, and
+the DRAM set fields in bits 6:5 and 4:3 are each 0, 1 or 2. SLTime at
+`0x0330000c` is a read/write word that resets to `0x007fffff` and accepts
+bits 22:0. A refused value stops at data-write and preserves the stored word.
+Byte access and MCTL at offset 8 are refused. See the [MADAM register
+specification](https://3dodev.com/_media/documentation/hardware/opera/opera_-_hardware_addresses_1993-10-20_.pdf#page=8).
+
+The model has these open limits:
+
+- MSYSBits does not yet drive address decode or bank aliasing, so memory
+  sizing is not modeled. SLTime has no timing effect.
+- Reads of the high part of the low overlay and accesses to the SVF range are
+  refused.
+- The store that triggers the remap is discarded.
+- `LDM`, `STM`, multiply, swap and exceptions stop at decode.
+
+Other instruction encodings, unaligned
 accesses, unsupported or unbacked addresses, exceptions, and device behavior
 stop at the first attempted instruction. Every attempted instruction counts
 one provisional guest tick, including a failed attempt. This work quantum is
