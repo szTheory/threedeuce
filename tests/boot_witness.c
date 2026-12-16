@@ -2996,9 +2996,17 @@ static void test_scanout_layout(machine *instance, uint8_t *image) {
   };
   size_t index;
   for (index = 0U; index < COUNT_OF(rows); index += 1U) {
+    /* The list is written at its row address and again at VRAM offset 0,
+       which a translation that skips the region check would read. Both copies
+       name the row address, so only that check keeps a refused list dark. */
     guest_op ops[] = {
         SET_MSYSBITS(0x52U),
         REMAP,
+        {OP_STR, 0U, 0x00258200U},
+        {OP_STR, 0U, 0U},
+        {OP_STR, 0U, 0U},
+        {OP_STR, 0U, 0U},
+        {OP_STR, 0U, 0xc0000000U},
         {OP_STR, 0U, 0x00258200U},
         {OP_STR, 0U, 0U},
         {OP_STR, 0U, 0U},
@@ -3014,12 +3022,16 @@ static void test_scanout_layout(machine *instance, uint8_t *image) {
     sinks.context = &record;
     for (word = 0U; word < 5U; word += 1U) {
       ops[2U + word].address = rows[index].list + word * 4U;
+      ops[7U + word].address = 0x800000U + word * 4U;
     }
-    ops[3].value = rows[index].bitmap;
-    ops[4].value = rows[index].bitmap;
-    ops[5].value = rows[index].list;
-    ops[7].address = rows[index].bitmap;
-    ops[8].value = rows[index].list;
+    for (word = 0U; word < 2U; word += 1U) {
+      uint32_t copy = 2U + word * 5U;
+      ops[copy + 1U].value = rows[index].bitmap;
+      ops[copy + 2U].value = rows[index].bitmap;
+      ops[copy + 3U].value = rows[index].list;
+    }
+    ops[12].address = rows[index].bitmap;
+    ops[13].value = rows[index].list;
     build_access_image(image, ops, COUNT_OF(ops));
     load_fixture(instance, image);
     if (machine_advance_observed(instance, FIELD_BUDGET, NULL, NULL, &sinks,
