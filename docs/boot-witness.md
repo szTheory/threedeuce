@@ -1,0 +1,150 @@
+# Boot witness profile and trace procedure
+
+## Authored fixture
+
+`fixtures/boot_image.h` is an original project-authored 512 KiB image. It
+contains no copied firmware or third-party code. Its sparse initializer
+zero-fills the image and writes these words as explicit big-endian bytes:
+
+| Offset | Word | Purpose |
+| --- | --- | --- |
+| `0x00` | `e59ff000` | Load the reset target from the literal at `0x08`. |
+| `0x08` | `03000010` | Enter the permanent ROM window. |
+| `0x10` | `e3a00000` | Set `R0` to zero. |
+| `0x14` | `e5800000` | Guest store selects the low DRAM mapping. |
+| `0x18` | `e59f1010` | Load the independent instruction literal at `0x30`. |
+| `0x1c` | `e5801100` | Store that instruction at guest RAM address `0x100`. |
+| `0x20` | `e5903100` | Read the guest RAM word into `R3`. |
+| `0x24` | `e3a0ff40` | Set `PC` to `0x100` using the rotated immediate. |
+| `0x30` | `e3a0205a` | Executed guest RAM instruction sets `R2` to `0x5a`. |
+
+The independent byte-table SHA-256 is
+`e769d90319bbacc53f7607e8bd62334d3e96c6624295d75e348a8df280ee7156`.
+This digest identifies the authored bytes; geometry admission does not
+authenticate firmware content.
+The canonical replay is `tools/check.sh --boot-quick`; the normal local and CI
+gate is `tools/check.sh`. Both compile the authored C fixture from source.
+Generated image files and compiler outputs stay in a temporary directory and
+are removed when the check exits.
+
+## Modeled reset and execution limits
+
+The first profile follows the US NTSC Panasonic FZ-1 reset and memory
+description in CPD9310013GO section 3-1-4, with the documented ARM60 semantics
+for only the instructions listed below. The reset model starts at PC zero,
+selects a low-ROM overlay, and clears instance-owned DRAM so replays are
+deterministic. The implemented execution assumes supervisor mode with IRQ and
+FIQ masked; it does not model or expose CPSR or exception handling. The guest
+transition and instructions are based on
+the [Panasonic FZ-1 technical guide](https://3dodev.com/_media/documentation/manuals/panasonic_fz-1_-_technical_guide_us.pdf),
+the [ARM60 data sheet](https://3dodev.com/_media/documentation/hardware/arm60_datasheet_-_zarlink_semiconductor.pdf),
+and the [Opera memory map](https://www.3dodev.com/documentation/hardware/opera/memory_mappings).
+
+One owned 512 KiB image backs both the low overlay and permanent ROM at
+`0x03000000`. The documented ROM decode window is 1 MiB, but only backed
+offsets below 512 KiB are accepted. While the overlay is selected, reads are
+backed only in its first 512 KiB, while aligned writes anywhere in the 1 MiB
+low decode window select the 2 MiB low DRAM range. The store that triggers the
+map change is discarded as a modeling choice because the guide does not specify
+whether that write reaches the newly selected RAM. A later independent store,
+read, and instruction fetch establish the RAM result. The rest of the ROM
+decode window, the 1 MiB VRAM region, and other addresses are outside this
+profile.
+
+The implemented ARM60 subset is:
+
+- AL immediate `MOV`, with the S bit clear; the source field must be zero.
+  Rotated immediates use ARM's 32-bit rotate-right rule, with rotate-by-zero
+  handled explicitly. `MOV pc, #imm` performs the supported absolute PC
+  transfer.
+- AL immediate word `LDR` and `STR`, pre-indexed, incrementing, and without
+  writeback. PC-relative literal loads use the ARM PC operand of instruction
+  address plus eight, with a 12-bit offset. `LDR pc` and PC-based literal
+  loads are supported. Stores through or from PC are rejected.
+- AL `B` without link, with the signed 24-bit displacement relative to PC plus
+  eight and modulo-32-bit target arithmetic.
+
+Other conditions, instruction encodings, register/writeback forms, unaligned
+accesses, unsupported or unbacked addresses, exceptions, and device behavior
+stop at the first attempted instruction. Every attempted instruction counts
+one provisional guest tick, including a failed attempt. This work quantum is
+independent of the nominal 12.5 MHz clock and makes no cycle-timing claim.
+Budget exhaustion is resumable; guest faults retain their first stop until a
+successful load or reset. Event callbacks are synchronous and instance-local;
+they must not re-enter the same machine.
+
+## Conditional supplied-firmware comparison
+
+The comparison selector is the Opera BIOS inventory entry Panasonic FZ-1 US,
+`panafz1.bin`, 512 KiB, MD5
+`f47264dd47fe30f73ab3c010015c155b`. That published identifier is only a
+candidate selector. It establishes neither rights to any image nor a match to
+an individual board. The supplied-firmware trace is **unexecuted**. Phase 1
+checks use authored bytes only and do not acquire, open, or run external
+firmware.
+
+When a lawful local image and separate execution authorization are available,
+use this bounded procedure:
+
+1. Record the source revision, host and compiler versions, and the scope of
+   authorization. Establish the image's lawful provenance separately from
+   matching its candidate identifier.
+2. Confirm the extent is exactly 524288 bytes and compute its MD5 and SHA-256
+   locally. Compare the extent and MD5 with the candidate selector above.
+   Keep the image and its path in ignored local or external storage.
+3. Build and run the same trace entry point used by the smoke test. From the
+   repository root, set `TRACE_EXE` and `IMAGE` to local paths, then run:
+
+   ```sh
+   clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion \
+     -Wshadow -Wstrict-prototypes -Werror -O2 src/machine.c \
+     tools/trace-firmware.c -o "$TRACE_EXE"
+   wc -c < "$IMAGE"
+   openssl dgst -md5 "$IMAGE"
+   openssl dgst -sha256 "$IMAGE"
+   perl -e 'alarm 15; exec @ARGV' "$TRACE_EXE" "$IMAGE"
+   ```
+
+   The runner admits at most 524289 bytes, starts from cold reset, and allows
+   4096 attempted guest instructions. The 15-second host alarm bounds an
+   unexpected host-side hang separately from the guest work budget. Output
+   contains only the first fetch, first successful permanent-ROM fetch, first
+   low-map transition, and first stop tuple. It omits the local path, raw ROM
+   words, and other registers.
+4. Preserve only the candidate identity, source and environment, local digest,
+   authorized scope, sanitized milestone/stop tuples, and disposition in
+   ignored local or external storage. Record the outcome as unavailable,
+   mismatched, unsupported before milestone, budget-stopped, or reached.
+
+The source trace smoke covers only the authored fixture, an authored short
+span, an absent input, and a missing host path. It does not stand in for a
+supplied-firmware result.
+
+## Native source contract inspected
+
+The adjacent `../libfuturo` checkout was inspected read-only at revision
+`267122b8bd8dad82707c10444bbf25eaa33f65a5`. Its public header blob is
+`4f98144f43bf944c69897d741bb7e2f410276782`. Reproduce the evidence from that
+checkout with:
+
+```sh
+git show 267122b8bd8dad82707c10444bbf25eaa33f65a5:include/libfuturo/libfuturo.h
+git rev-parse 267122b8bd8dad82707c10444bbf25eaa33f65a5:include/libfuturo/libfuturo.h
+```
+
+`lf_load_request` contains one borrowed `content_data` span, its byte extent,
+and a configuration ID. The `lf_load` contract borrows the input byte span for
+that call; a successful implementation owns any retained copy. There is no
+second field for firmware. `lf_copy_media` copies the loaded profile's
+persistent-media span to caller-owned memory. `lf_import_media` borrows a
+caller-owned media span for the call and imports it into the matching loaded
+media slot before positive guest advancement. Neither function is a bounded
+random-access sector provider.
+
+Phase 2 should evaluate `lf_set_input` sampling, `lf_run_request` video and
+audio capacities, and `lf_profile` work limits (`max_work_units`,
+`max_guest_units`, `atomic_quantum_units`, and `max_overshoot_units`),
+`time_unit`, and `input_sampling`. The independent machine API already has a
+typed firmware admission result and owns its accepted 512 KiB copy. It needs
+no libfuturo build or link; installed-consumer and adapter decisions remain
+for their assigned phase.

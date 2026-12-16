@@ -1,0 +1,635 @@
+#include "../fixtures/boot_image.h"
+#include "../src/machine.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define LOG_CAPACITY 128U
+
+typedef struct event_log {
+  machine_event events[LOG_CAPACITY];
+  size_t count;
+  int overflow;
+} event_log;
+
+static unsigned failures;
+
+#define REQUIRE(condition, label)                                             \
+  do {                                                                         \
+    if (!(condition)) {                                                        \
+      (void)fprintf(stderr, "FAIL: %s\n", (label));                            \
+      failures += 1U;                                                          \
+    }                                                                          \
+  } while (0)
+
+static void observe(void *context, const machine_event *event) {
+  event_log *log = (event_log *)context;
+  if (log->count < LOG_CAPACITY) {
+    log->events[log->count] = *event;
+    log->count += 1U;
+  } else {
+    log->overflow = 1;
+  }
+}
+
+static void put_be32(uint8_t *bytes, size_t offset, uint32_t value) {
+  bytes[offset] = (uint8_t)(value >> 24U);
+  bytes[offset + 1U] = (uint8_t)(value >> 16U);
+  bytes[offset + 2U] = (uint8_t)(value >> 8U);
+  bytes[offset + 3U] = (uint8_t)value;
+}
+
+static int write_bytes(const char *path, const uint8_t *bytes, size_t length) {
+  FILE *file;
+  size_t written;
+  if (path == NULL || bytes == NULL) {
+    return 0;
+  }
+  file = fopen(path, "wb");
+  if (file == NULL) {
+    return 0;
+  }
+  written = fwrite(bytes, 1U, length, file);
+  if (fclose(file) != 0 || written != length) {
+    return 0;
+  }
+  return 1;
+}
+
+static size_t count_kind(const event_log *log, machine_event_kind kind) {
+  size_t count = 0U;
+  size_t index;
+  for (index = 0U; index < log->count; index += 1U) {
+    if (log->events[index].kind == kind) {
+      count += 1U;
+    }
+  }
+  return count;
+}
+
+static const machine_event *find_event(const event_log *log,
+                                       machine_event_kind kind,
+                                       size_t ordinal) {
+  size_t index;
+  size_t found = 0U;
+  for (index = 0U; index < log->count; index += 1U) {
+    if (log->events[index].kind == kind) {
+      if (found == ordinal) {
+        return &log->events[index];
+      }
+      found += 1U;
+    }
+  }
+  return NULL;
+}
+
+static int stops_equal(const machine_stop *left, const machine_stop *right) {
+  return left->reason == right->reason && left->stage == right->stage &&
+         left->tick == right->tick && left->cpu_address == right->cpu_address;
+}
+
+static int trace_equal(const event_log *left, const event_log *right) {
+  size_t index;
+  if (left->count != right->count || left->overflow != right->overflow) {
+    return 0;
+  }
+  for (index = 0U; index < left->count; index += 1U) {
+    const machine_event *a = &left->events[index];
+    const machine_event *b = &right->events[index];
+    if (a->kind != b->kind || a->tick != b->tick ||
+        a->instruction_address != b->instruction_address ||
+        a->address != b->address || a->value != b->value ||
+        a->bus_status != b->bus_status ||
+        a->mapping_before != b->mapping_before ||
+        a->mapping_after != b->mapping_after) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int positive_predicate(machine *instance, event_log *log) {
+  static const uint32_t expected_fetches[8] = {
+      UINT32_C(0x00000000), UINT32_C(0x03000010), UINT32_C(0x03000014),
+      UINT32_C(0x03000018), UINT32_C(0x0300001c), UINT32_C(0x03000020),
+      UINT32_C(0x03000024), UINT32_C(0x00000100)};
+  machine_stop stop;
+  uint32_t value;
+  size_t fetch_index = 0U;
+  size_t index;
+  int okay = 1;
+  machine_status status;
+
+  (void)memset(log, 0, sizeof(*log));
+  status = machine_advance(instance, UINT64_C(8), observe, log, &stop);
+  okay &= status == MACHINE_STATUS_BUDGET;
+  okay &= stop.reason == MACHINE_STATUS_BUDGET;
+  okay &= stop.stage == MACHINE_STAGE_BUDGET;
+  okay &= stop.tick == UINT64_C(8);
+  okay &= stop.cpu_address == UINT32_C(0x00000104);
+  okay &= !log->overflow;
+
+  for (index = 0U; index < log->count; index += 1U) {
+    if (log->events[index].kind == MACHINE_EVENT_FETCH) {
+      okay &= fetch_index < 8U;
+      if (fetch_index < 8U) {
+        okay &= log->events[index].address == expected_fetches[fetch_index];
+        okay &= log->events[index].bus_status == MACHINE_BUS_OK;
+        okay &= log->events[index].tick == (uint64_t)fetch_index;
+      }
+      fetch_index += 1U;
+    }
+  }
+  okay &= fetch_index == 8U;
+  okay &= count_kind(log, MACHINE_EVENT_MAPPING) == 1U;
+  okay &= count_kind(log, MACHINE_EVENT_WRITE) == 2U;
+  okay &= count_kind(log, MACHINE_EVENT_READ) == 3U;
+
+  {
+    const machine_event *mapping = find_event(log, MACHINE_EVENT_MAPPING, 0U);
+    const machine_event *write = find_event(log, MACHINE_EVENT_WRITE, 1U);
+    const machine_event *read = find_event(log, MACHINE_EVENT_READ, 2U);
+    const machine_event *last_fetch = find_event(log, MACHINE_EVENT_FETCH, 7U);
+    okay &= mapping != NULL && mapping->tick == UINT64_C(2) &&
+            mapping->mapping_before == MACHINE_MAPPING_LOW_ROM &&
+            mapping->mapping_after == MACHINE_MAPPING_LOW_DRAM;
+    okay &= write != NULL && write->tick == UINT64_C(4) &&
+            write->instruction_address == UINT32_C(0x0300001c) &&
+            write->address == UINT32_C(0x00000100) &&
+            write->value == UINT32_C(0xe3a0205a);
+    okay &= read != NULL && read->tick == UINT64_C(5) &&
+            read->instruction_address == UINT32_C(0x03000020) &&
+            read->address == UINT32_C(0x00000100) &&
+            read->value == UINT32_C(0xe3a0205a);
+    okay &= last_fetch != NULL && last_fetch->value == UINT32_C(0xe3a0205a);
+  }
+
+  okay &= machine_read_register(instance, 2U, &value) == MACHINE_STATUS_OK;
+  okay &= value == UINT32_C(0x5a);
+  okay &= machine_read_register(instance, 3U, &value) == MACHINE_STATUS_OK;
+  okay &= value == UINT32_C(0xe3a0205a);
+  okay &= machine_inspect_word(instance, UINT32_C(0x00000100), &value) ==
+          MACHINE_STATUS_OK;
+  okay &= value == UINT32_C(0xe3a0205a);
+  okay &= machine_inspect_word(instance, MACHINE_ROM_BASE + UINT32_C(0x100),
+                               &value) == MACHINE_STATUS_OK;
+  okay &= value == UINT32_C(0);
+  okay &= machine_ticks(instance) == UINT64_C(8);
+  return okay;
+}
+
+static void test_positive_and_reset(void) {
+  machine *instance = NULL;
+  event_log first;
+  event_log second;
+  event_log split;
+  machine_stop stop;
+  uint32_t value = UINT32_C(99);
+
+  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK, "machine create");
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_load_firmware(instance, boot_image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "authored image admission");
+  REQUIRE(machine_current_mapping(instance) == MACHINE_MAPPING_LOW_ROM,
+          "cold reset low ROM map");
+  REQUIRE(machine_advance(instance, UINT64_C(0), NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET &&
+              stop.tick == UINT64_C(0) &&
+              stop.cpu_address == UINT32_C(0),
+          "zero budget at reset runs no guest instructions");
+  REQUIRE(positive_predicate(instance, &first), "independent positive oracle");
+
+  REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK, "explicit cold reset");
+  REQUIRE(machine_current_mapping(instance) == MACHINE_MAPPING_LOW_ROM,
+          "reset restores low ROM map");
+  REQUIRE(machine_advance(instance, UINT64_C(3), NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET &&
+              machine_current_mapping(instance) == MACHINE_MAPPING_LOW_DRAM,
+          "reset replay reaches guest DRAM selection");
+  REQUIRE(machine_inspect_word(instance, UINT32_C(0x100), &value) ==
+              MACHINE_STATUS_OK &&
+              value == UINT32_C(0),
+          "reset creates zeroed DRAM");
+  REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK,
+          "reset again before exact replay");
+  REQUIRE(positive_predicate(instance, &second), "positive replay after reset");
+  REQUIRE(trace_equal(&first, &second), "reset replay trace equality");
+
+  REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK,
+          "split replay starts from reset");
+  (void)memset(&split, 0, sizeof(split));
+  REQUIRE(machine_advance(instance, UINT64_C(3), observe, &split, &stop) ==
+              MACHINE_STATUS_BUDGET &&
+              stop.tick == UINT64_C(3) &&
+              stop.cpu_address == UINT32_C(0x03000018),
+          "first split advance returns its boundary");
+  REQUIRE(machine_advance(instance, UINT64_C(5), observe, &split, &stop) ==
+              MACHINE_STATUS_BUDGET &&
+              stop.tick == UINT64_C(8) &&
+              stop.cpu_address == UINT32_C(0x00000104),
+          "second split advance returns final boundary");
+  REQUIRE(trace_equal(&first, &split),
+          "split execution reproduces full transcript");
+  REQUIRE(machine_read_register(instance, 2U, &value) == MACHINE_STATUS_OK &&
+              value == UINT32_C(0x5a),
+          "split execution reproduces final register state");
+
+  REQUIRE(machine_advance(instance, UINT64_C(0), NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET,
+          "zero budget is bounded");
+  REQUIRE(stop.stage == MACHINE_STAGE_BUDGET && stop.tick == UINT64_C(8) &&
+              stop.cpu_address == UINT32_C(0x00000104),
+          "zero budget preserves next fetch after replay");
+  REQUIRE(machine_read_register(instance, 16U, &value) ==
+              MACHINE_STATUS_INVALID,
+          "register inspection bounds");
+  REQUIRE(machine_read_register(instance, 0U, NULL) == MACHINE_STATUS_INVALID,
+          "register inspection output validation");
+  machine_destroy(instance);
+}
+
+static void test_admission_and_owned_firmware(void) {
+  static const size_t lengths[] = {
+      (size_t)0, (size_t)1, BOOT_IMAGE_SIZE - (size_t)1, BOOT_IMAGE_SIZE,
+      BOOT_IMAGE_SIZE + (size_t)1, SIZE_MAX};
+  machine *instance = NULL;
+  uint8_t *generated;
+  event_log log;
+  machine_stop stop;
+  size_t index;
+  uint32_t value;
+
+  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK, "admission machine");
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance(instance, UINT64_C(1), NULL, NULL, &stop) ==
+              MACHINE_STATUS_UNLOADED,
+          "unloaded machine has typed outcome");
+  REQUIRE(machine_load_firmware(instance, NULL, (size_t)0) ==
+              MACHINE_STATUS_ABSENT,
+          "absent firmware shape");
+
+  generated = (uint8_t *)malloc(BOOT_IMAGE_SIZE);
+  REQUIRE(generated != NULL, "fixed-size generated input allocation");
+  if (generated == NULL) {
+    machine_destroy(instance);
+    return;
+  }
+  (void)memcpy(generated, boot_image, BOOT_IMAGE_SIZE);
+  REQUIRE(machine_load_firmware(instance, generated, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "generated exact-size input admitted");
+  (void)memset(&log, 0, sizeof(log));
+  REQUIRE(machine_advance(instance, UINT64_C(2), NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET,
+          "start active session before refused replacement");
+  REQUIRE(machine_load_firmware(instance, NULL, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_INVALID,
+          "null with nonzero length rejected");
+  REQUIRE(machine_load_firmware(instance, NULL, (size_t)0) ==
+              MACHINE_STATUS_ABSENT,
+          "absent replacement is reported without destroying session");
+  REQUIRE(machine_load_firmware(instance, generated, (size_t)0) ==
+              MACHINE_STATUS_INVALID,
+          "nonnull with zero length rejected");
+  for (index = 0U; index < sizeof(lengths) / sizeof(lengths[0]); index += 1U) {
+    if (lengths[index] != BOOT_IMAGE_SIZE && lengths[index] != (size_t)0) {
+      REQUIRE(machine_load_firmware(instance, generated, lengths[index]) ==
+                  MACHINE_STATUS_INVALID,
+              "noncanonical length rejected before span access");
+    }
+  }
+  (void)memset(&log, 0, sizeof(log));
+  REQUIRE(machine_advance(instance, UINT64_C(6), observe, &log, &stop) ==
+              MACHINE_STATUS_BUDGET,
+          "rejected replacement preserves active session");
+  REQUIRE(stop.tick == UINT64_C(8) && stop.cpu_address == UINT32_C(0x104),
+          "preserved session reaches original budget boundary");
+  REQUIRE(machine_read_register(instance, 2U, &value) == MACHINE_STATUS_OK &&
+              value == UINT32_C(0x5a),
+          "preserved session produces original result");
+
+  (void)memset(generated, 0, BOOT_IMAGE_SIZE);
+  REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK,
+          "reset uses owned firmware after caller overwrite");
+  REQUIRE(positive_predicate(instance, &log),
+          "owned firmware survives caller source overwrite");
+  (void)free(generated);
+  machine_destroy(instance);
+}
+
+static void test_first_stops_and_budgets(void) {
+  machine *instance = NULL;
+  uint8_t *generated;
+  machine_stop first;
+  machine_stop repeated;
+  event_log log;
+
+  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK, "stop machine");
+  if (instance == NULL) {
+    return;
+  }
+  generated = (uint8_t *)malloc(BOOT_IMAGE_SIZE);
+  REQUIRE(generated != NULL, "stop fixture allocation");
+  if (generated == NULL) {
+    machine_destroy(instance);
+    return;
+  }
+
+  (void)memset(generated, 0, BOOT_IMAGE_SIZE);
+  put_be32(generated, (size_t)0, UINT32_C(0xef000000));
+  REQUIRE(machine_load_firmware(instance, generated, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "unsupported fixture admission");
+  (void)memset(&log, 0, sizeof(log));
+  REQUIRE(machine_advance(instance, UINT64_C(8), observe, &log, &first) ==
+              MACHINE_STATUS_UNSUPPORTED,
+          "unsupported instruction stops");
+  REQUIRE(first.stage == MACHINE_STAGE_DECODE && first.tick == UINT64_C(0) &&
+              first.cpu_address == UINT32_C(0),
+          "unsupported instruction first-stop details");
+  REQUIRE(machine_advance(instance, UINT64_C(8), observe, &log, &repeated) ==
+              MACHINE_STATUS_UNSUPPORTED &&
+              stops_equal(&first, &repeated) && machine_ticks(instance) == 1U,
+          "terminal fault remains sticky");
+
+  (void)memset(generated, 0, BOOT_IMAGE_SIZE);
+  put_be32(generated, (size_t)0, UINT32_C(0xeafffffe));
+  REQUIRE(machine_load_firmware(instance, generated, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "branch fixture admission");
+  (void)memset(&log, 0, sizeof(log));
+  REQUIRE(machine_advance(instance, UINT64_C(16), observe, &log, &first) ==
+              MACHINE_STATUS_BUDGET,
+          "loop stops at exact work budget");
+  REQUIRE(first.tick == UINT64_C(16) && first.cpu_address == UINT32_C(0) &&
+              machine_ticks(instance) == UINT64_C(16),
+          "branch-to-self consumes sixteen attempts");
+  REQUIRE(machine_advance(instance, UINT64_C(0), NULL, NULL, &repeated) ==
+              MACHINE_STATUS_BUDGET &&
+              repeated.tick == UINT64_C(16) &&
+              repeated.cpu_address == UINT32_C(0),
+          "zero budget on a loop does no guest work");
+
+  (void)memset(generated, 0, BOOT_IMAGE_SIZE);
+  put_be32(generated, (size_t)0, UINT32_C(0xe59ff000));
+  put_be32(generated, (size_t)8, UINT32_C(0x00000001));
+  REQUIRE(machine_load_firmware(instance, generated, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "unaligned fetch fixture admission");
+  (void)memset(&log, 0, sizeof(log));
+  REQUIRE(machine_advance(instance, UINT64_C(4), observe, &log, &first) ==
+              MACHINE_STATUS_FETCH_UNALIGNED,
+          "unaligned target fetch is typed");
+  REQUIRE(first.stage == MACHINE_STAGE_FETCH && first.tick == UINT64_C(1) &&
+              first.cpu_address == UINT32_C(1),
+          "unaligned target first-stop details");
+
+  (void)memset(generated, 0, BOOT_IMAGE_SIZE);
+  put_be32(generated, (size_t)0, UINT32_C(0xe59ff000));
+  put_be32(generated, (size_t)8, UINT32_C(0x0007f000));
+  put_be32(generated, (size_t)0x7f000U, UINT32_C(0xe59f1ffc));
+  REQUIRE(machine_load_firmware(instance, generated, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "out-of-map data fixture admission");
+  (void)memset(&log, 0, sizeof(log));
+  REQUIRE(machine_advance(instance, UINT64_C(4), observe, &log, &first) ==
+              MACHINE_STATUS_DATA_UNMAPPED,
+          "aligned out-of-map LDR is typed");
+  REQUIRE(first.stage == MACHINE_STAGE_DATA_READ && first.tick == UINT64_C(1) &&
+              first.cpu_address == UINT32_C(0x0007f000),
+          "data fault first-stop details");
+  REQUIRE(count_kind(&log, MACHINE_EVENT_READ) == 2U &&
+              find_event(&log, MACHINE_EVENT_READ, 1U)->address ==
+                  UINT32_C(0x00080004) &&
+              find_event(&log, MACHINE_EVENT_READ, 1U)->bus_status ==
+                  MACHINE_BUS_UNMAPPED,
+          "data fault records literal bus address");
+
+  (void)free(generated);
+  machine_destroy(instance);
+}
+
+static void test_mapping_sensitive_negative(void) {
+  machine *instance = NULL;
+  uint8_t *generated;
+  event_log log;
+  machine_stop stop;
+  const machine_event *mapping;
+  uint32_t value;
+  int positive;
+
+  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK, "negative machine");
+  if (instance == NULL) {
+    return;
+  }
+  generated = (uint8_t *)malloc(BOOT_IMAGE_SIZE);
+  REQUIRE(generated != NULL, "negative fixture allocation");
+  if (generated == NULL) {
+    machine_destroy(instance);
+    return;
+  }
+  (void)memcpy(generated, boot_image, BOOT_IMAGE_SIZE);
+  put_be32(generated, (size_t)0x14U, UINT32_C(0xe3a00000));
+  REQUIRE(machine_load_firmware(instance, generated, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "mapping-sensitive fixture admission");
+  positive = positive_predicate(instance, &log);
+  REQUIRE(!positive,
+          "same fixed positive predicate rejects changed mapping");
+  REQUIRE(machine_advance(instance, UINT64_C(8), NULL, NULL, &stop) ==
+              MACHINE_STATUS_UNSUPPORTED,
+          "changed mapping preserves first terminal stop");
+  REQUIRE(stop.stage == MACHINE_STAGE_DECODE && stop.tick == UINT64_C(7) &&
+              stop.cpu_address == UINT32_C(0x100),
+          "changed replay loses RAM instruction");
+  mapping = find_event(&log, MACHINE_EVENT_MAPPING, 0U);
+  REQUIRE(mapping != NULL && mapping->tick == UINT64_C(4),
+          "later store causes delayed mapping");
+  REQUIRE(machine_read_register(instance, 2U, &value) == MACHINE_STATUS_OK &&
+              value == UINT32_C(0),
+          "changed replay does not produce positive result");
+  REQUIRE(machine_inspect_word(instance, UINT32_C(0x100), &value) ==
+              MACHINE_STATUS_OK &&
+              value == UINT32_C(0),
+          "triggering low store payload is discarded");
+  (void)free(generated);
+  machine_destroy(instance);
+}
+
+static void test_upper_low_window_write(void) {
+  machine *instance = NULL;
+  uint8_t *generated;
+  event_log log;
+  machine_stop stop;
+  const machine_event *mapping;
+  uint32_t value;
+
+  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK,
+          "upper-window machine create");
+  if (instance == NULL) {
+    return;
+  }
+  generated = (uint8_t *)calloc(BOOT_IMAGE_SIZE, (size_t)1);
+  REQUIRE(generated != NULL, "upper-window fixture allocation");
+  if (generated == NULL) {
+    machine_destroy(instance);
+    return;
+  }
+  put_be32(generated, (size_t)0, UINT32_C(0xe59f0000));
+  put_be32(generated, (size_t)4, UINT32_C(0xe5801000));
+  put_be32(generated, (size_t)8, UINT32_C(0x00080000));
+  REQUIRE(machine_load_firmware(instance, generated, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "upper-window fixture admission");
+  REQUIRE(machine_inspect_word(instance, UINT32_C(0x00080000), &value) ==
+              MACHINE_STATUS_DATA_UNMAPPED,
+          "upper low-window bytes are not backed ROM");
+  REQUIRE(machine_inspect_word(instance,
+                               MACHINE_ROM_BASE + UINT32_C(0x00080000),
+                               &value) == MACHINE_STATUS_DATA_UNMAPPED,
+          "upper permanent-ROM bytes are not backed ROM");
+  (void)memset(&log, 0, sizeof(log));
+  REQUIRE(machine_advance(instance, UINT64_C(2), observe, &log, &stop) ==
+              MACHINE_STATUS_BUDGET,
+          "upper-window guest store is executed");
+  REQUIRE(machine_current_mapping(instance) == MACHINE_MAPPING_LOW_DRAM,
+          "write in full low decode window selects DRAM");
+  mapping = find_event(&log, MACHINE_EVENT_MAPPING, 0U);
+  REQUIRE(mapping != NULL && mapping->tick == UINT64_C(1) &&
+              mapping->instruction_address == UINT32_C(0x00000004) &&
+              mapping->address == UINT32_C(0x00080000),
+          "upper-window remap event is explicit");
+  (void)free(generated);
+  machine_destroy(instance);
+}
+
+static void test_instances_and_edges(void) {
+  static const uint32_t edge_words[] = {
+      UINT32_C(0xe1a00000), UINT32_C(0xe3b00000), UINT32_C(0xe5901001),
+      UINT32_C(0xe5b01000), UINT32_C(0xe5911000), UINT32_C(0xea000000),
+      UINT32_C(0xeb000000), UINT32_C(0xe590f000), UINT32_C(0xf3a00000),
+      UINT32_C(0xe5101000), UINT32_C(0xe5d01000)};
+  static const machine_status edge_statuses[] = {
+      MACHINE_STATUS_UNSUPPORTED, MACHINE_STATUS_UNSUPPORTED,
+      MACHINE_STATUS_DATA_UNALIGNED, MACHINE_STATUS_UNSUPPORTED,
+      MACHINE_STATUS_BUDGET, MACHINE_STATUS_BUDGET, MACHINE_STATUS_UNSUPPORTED,
+      MACHINE_STATUS_BUDGET, MACHINE_STATUS_UNSUPPORTED,
+      MACHINE_STATUS_UNSUPPORTED, MACHINE_STATUS_UNSUPPORTED};
+  machine *left = NULL;
+  machine *right = NULL;
+  uint8_t *generated;
+  machine_stop stop;
+  event_log left_log;
+  event_log right_log;
+  uint32_t value;
+  size_t index;
+
+  REQUIRE(machine_create(&left) == MACHINE_STATUS_OK, "left instance create");
+  REQUIRE(machine_create(&right) == MACHINE_STATUS_OK, "right instance create");
+  if (left == NULL || right == NULL) {
+    machine_destroy(left);
+    machine_destroy(right);
+    return;
+  }
+  REQUIRE(machine_load_firmware(left, boot_image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "left firmware load");
+  REQUIRE(machine_load_firmware(right, boot_image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "right firmware load");
+  (void)memset(&right_log, 0, sizeof(right_log));
+  (void)memset(&left_log, 0, sizeof(left_log));
+  REQUIRE(machine_advance(left, UINT64_C(3), NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET,
+          "left partial timeline");
+  REQUIRE(machine_advance(right, UINT64_C(8), observe, &right_log, &stop) ==
+              MACHINE_STATUS_BUDGET,
+          "right complete timeline");
+  REQUIRE(machine_read_register(left, 2U, &value) == MACHINE_STATUS_OK &&
+              value == UINT32_C(0),
+          "left instance is independent");
+  REQUIRE(machine_advance(left, UINT64_C(5), observe, &left_log, &stop) ==
+              MACHINE_STATUS_BUDGET,
+          "left resumed timeline");
+  REQUIRE(machine_read_register(left, 2U, &value) == MACHINE_STATUS_OK &&
+              value == UINT32_C(0x5a),
+          "left resumes independently");
+  REQUIRE(machine_read_register(right, 2U, &value) == MACHINE_STATUS_OK &&
+              value == UINT32_C(0x5a),
+          "right result survives interleaving");
+  machine_destroy(left);
+  machine_destroy(right);
+
+  generated = (uint8_t *)malloc(BOOT_IMAGE_SIZE);
+  REQUIRE(generated != NULL, "edge vector allocation");
+  if (generated == NULL) {
+    return;
+  }
+  REQUIRE(machine_create(&left) == MACHINE_STATUS_OK, "edge machine create");
+  if (left == NULL) {
+    (void)free(generated);
+    return;
+  }
+  for (index = 0U; index < sizeof(edge_words) / sizeof(edge_words[0]);
+       index += 1U) {
+    (void)memset(generated, 0, BOOT_IMAGE_SIZE);
+    put_be32(generated, (size_t)0, edge_words[index]);
+    REQUIRE(machine_load_firmware(left, generated, BOOT_IMAGE_SIZE) ==
+                MACHINE_STATUS_OK,
+            "bounded opcode vector admission");
+    REQUIRE(machine_advance(left, UINT64_C(1), NULL, NULL, &stop) ==
+                edge_statuses[index],
+            "opcode and address edge has fixed outcome");
+    REQUIRE(stop.tick <= UINT64_C(1), "opcode edge is bounded");
+  }
+  (void)free(generated);
+  machine_destroy(left);
+}
+
+static int export_fixture(const char *path, size_t length) {
+  uint8_t *short_image;
+  int okay;
+  if (length == BOOT_IMAGE_SIZE) {
+    return write_bytes(path, boot_image, BOOT_IMAGE_SIZE);
+  }
+  short_image = (uint8_t *)calloc(length == 0U ? 1U : length, 1U);
+  if (short_image == NULL) {
+    return 0;
+  }
+  okay = write_bytes(path, short_image, length);
+  (void)free(short_image);
+  return okay;
+}
+
+int main(int argc, char **argv) {
+  if (argc == 3 && strcmp(argv[1], "--write-fixture") == 0) {
+    return export_fixture(argv[2], BOOT_IMAGE_SIZE) ? EXIT_SUCCESS
+                                                    : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-short") == 0) {
+    return export_fixture(argv[2], (size_t)4) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (argc != 1) {
+    (void)fprintf(stderr, "usage: boot_witness [--write-fixture PATH|--write-short PATH]\n");
+    return EXIT_FAILURE;
+  }
+
+  test_positive_and_reset();
+  test_admission_and_owned_firmware();
+  test_first_stops_and_budgets();
+  test_mapping_sensitive_negative();
+  test_upper_low_window_write();
+  test_instances_and_edges();
+  if (failures != 0U) {
+    (void)fprintf(stderr, "boot witness: %u assertion(s) failed\n", failures);
+    return EXIT_FAILURE;
+  }
+  (void)puts("boot witness: pass");
+  return EXIT_SUCCESS;
+}

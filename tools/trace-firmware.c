@@ -1,0 +1,124 @@
+#include "../src/machine.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define TRACE_BUDGET UINT64_C(4096)
+
+typedef struct trace_state {
+  int first_fetch_seen;
+  int permanent_fetch_seen;
+  int remap_seen;
+} trace_state;
+
+static const char *bus_name(machine_bus_status status) {
+  switch (status) {
+  case MACHINE_BUS_OK:
+    return "ok";
+  case MACHINE_BUS_UNMAPPED:
+    return "unmapped";
+  case MACHINE_BUS_UNALIGNED:
+    return "unaligned";
+  case MACHINE_BUS_READ_ONLY:
+    return "read-only";
+  default:
+    return "unknown";
+  }
+}
+
+static void trace_event(void *context, const machine_event *event) {
+  trace_state *state = (trace_state *)context;
+  if (event->kind == MACHINE_EVENT_FETCH && !state->first_fetch_seen) {
+    state->first_fetch_seen = 1;
+    (void)printf("first-fetch tick=%" PRIu64 " address=%08" PRIx32
+                 " bus=%s\n",
+                 event->tick, event->address, bus_name(event->bus_status));
+  }
+  if (event->kind == MACHINE_EVENT_FETCH &&
+      event->bus_status == MACHINE_BUS_OK &&
+      event->address >= MACHINE_ROM_BASE &&
+      event->address - MACHINE_ROM_BASE < UINT32_C(524288) &&
+      !state->permanent_fetch_seen) {
+    state->permanent_fetch_seen = 1;
+    (void)printf("permanent-rom-fetch tick=%" PRIu64 " address=%08" PRIx32
+                 "\n",
+                 event->tick, event->address);
+  }
+  if (event->kind == MACHINE_EVENT_MAPPING &&
+      event->mapping_before == MACHINE_MAPPING_LOW_ROM &&
+      event->mapping_after == MACHINE_MAPPING_LOW_DRAM && !state->remap_seen) {
+    state->remap_seen = 1;
+    (void)printf("low-remap tick=%" PRIu64 " instruction=%08" PRIx32
+                 " address=%08" PRIx32 "\n",
+                 event->tick, event->instruction_address, event->address);
+  }
+}
+
+static int read_image(const char *path, uint8_t *bytes, size_t capacity,
+                      size_t *out_length) {
+  FILE *file;
+  size_t length;
+  if (path == NULL || bytes == NULL || out_length == NULL) {
+    (void)puts("admission absent");
+    return 1;
+  }
+  file = fopen(path, "rb");
+  if (file == NULL) {
+    (void)puts("host-open-failed");
+    return 0;
+  }
+  length = fread(bytes, 1U, capacity, file);
+  {
+    int read_failed = ferror(file) != 0;
+    int close_failed = fclose(file) != 0;
+    if (read_failed || close_failed) {
+      (void)puts("host-read-failed");
+      return 0;
+    }
+  }
+  *out_length = length;
+  return 1;
+}
+
+int main(int argc, char **argv) {
+  uint8_t bytes[MACHINE_ROM_SIZE + (size_t)1];
+  size_t length = (size_t)0;
+  const uint8_t *input = NULL;
+  machine *instance = NULL;
+  machine_status status;
+  machine_stop stop;
+  trace_state trace = {0, 0, 0};
+
+  if (argc > 2) {
+    (void)puts("usage-error");
+    return EXIT_FAILURE;
+  }
+  status = machine_create(&instance);
+  if (status != MACHINE_STATUS_OK) {
+    (void)printf("machine-create-failed status=%s\n",
+                 machine_status_name(status));
+    return EXIT_FAILURE;
+  }
+  if (argc == 2) {
+    if (!read_image(argv[1], bytes, sizeof(bytes), &length)) {
+      machine_destroy(instance);
+      return EXIT_FAILURE;
+    }
+    input = bytes;
+  }
+  status = machine_load_firmware(instance, input, length);
+  if (status != MACHINE_STATUS_OK) {
+    (void)printf("admission %s\n", machine_status_name(status));
+    machine_destroy(instance);
+    return status == MACHINE_STATUS_ABSENT ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  (void)puts("admission ok");
+  status = machine_advance(instance, TRACE_BUDGET, trace_event, &trace, &stop);
+  (void)printf("first-stop reason=%s stage=%s tick=%" PRIu64
+               " address=%08" PRIx32 "\n",
+               machine_status_name(status), machine_stage_name(stop.stage),
+               stop.tick, stop.cpu_address);
+  machine_destroy(instance);
+  return EXIT_SUCCESS;
+}
