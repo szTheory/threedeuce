@@ -102,7 +102,8 @@ static int trace_equal(const event_log *left, const event_log *right) {
         a->address != b->address || a->value != b->value ||
         a->bus_status != b->bus_status ||
         a->mapping_before != b->mapping_before ||
-        a->mapping_after != b->mapping_after) {
+        a->mapping_after != b->mapping_after ||
+        a->fetch_from_dram != b->fetch_from_dram) {
       return 0;
     }
   }
@@ -2273,6 +2274,14 @@ static void test_dram_entry_guest(void) {
   REQUIRE(fault != NULL && fault->address == UINT32_C(0x03300008) &&
               fault->bus_status == MACHINE_BUS_UNMAPPED,
           "the final store reports the device address");
+  fault = find_event(&log, MACHINE_EVENT_FETCH, 0U);
+  REQUIRE(fault != NULL && !fault->fetch_from_dram,
+          "a ROM fetch of address zero is not from DRAM");
+  fault = find_event(&log, MACHINE_EVENT_FETCH,
+                     count_kind(&log, MACHINE_EVENT_FETCH) - 1U);
+  REQUIRE(fault != NULL && fault->address == UINT32_C(0x00000008) &&
+              fault->fetch_from_dram,
+          "a fetch of the copied program is from DRAM");
 
   build_dram_image(image, DRAM_STAY);
   load_fixture(instance, image);

@@ -70,6 +70,9 @@ typedef struct machine_event {
   machine_bus_status bus_status;
   machine_mapping mapping_before;
   machine_mapping mapping_after;
+  /* Nonzero on a successful fetch whose word came from DRAM. Zero on every
+     other fetch and on all other events. */
+  int fetch_from_dram;
 } machine_event;
 
 typedef void (*machine_observer_fn)(void *context,

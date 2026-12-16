@@ -324,6 +324,30 @@ static void emit_event(machine_observer_fn observer, void *context,
   event.bus_status = bus_status;
   event.mapping_before = before;
   event.mapping_after = after;
+  event.fetch_from_dram = 0;
+  observer(context, &event);
+}
+
+/* A fetch leaves the mapping alone. Its backing region uses the same decode
+   as the read that supplied the word. */
+static void emit_fetch(const machine *instance, machine_observer_fn observer,
+                       void *context, uint64_t tick, uint32_t address,
+                       uint32_t value, machine_bus_status bus_status) {
+  machine_event event;
+  if (observer == NULL) {
+    return;
+  }
+  event.kind = MACHINE_EVENT_FETCH;
+  event.tick = tick;
+  event.instruction_address = address;
+  event.address = address;
+  event.value = value;
+  event.bus_status = bus_status;
+  event.mapping_before = instance->mapping;
+  event.mapping_after = instance->mapping;
+  event.fetch_from_dram =
+      bus_status == MACHINE_BUS_OK &&
+      cpu_ram(instance, instance->mapping, address).region == RAM_DRAM;
   observer(context, &event);
 }
 
@@ -1719,18 +1743,15 @@ machine_status machine_advance_observed(machine *instance, uint64_t budget,
     machine_stage stage = MACHINE_STAGE_FETCH;
     if (!aligned_word(instruction_address)) {
       status = MACHINE_STATUS_FETCH_UNALIGNED;
-      emit_event(observer, observer_context, MACHINE_EVENT_FETCH, tick,
-                 instruction_address, instruction_address, UINT32_C(0),
-                 MACHINE_BUS_UNALIGNED, instance->mapping, instance->mapping);
+      emit_fetch(instance, observer, observer_context, tick,
+                 instruction_address, UINT32_C(0), MACHINE_BUS_UNALIGNED);
     } else {
       status = read_word_at(instance, instruction_address, &instruction);
-      emit_event(observer, observer_context, MACHINE_EVENT_FETCH, tick,
-                 instruction_address, instruction_address,
+      emit_fetch(instance, observer, observer_context, tick,
+                 instruction_address,
                  status == MACHINE_STATUS_OK ? instruction : UINT32_C(0),
-                 status == MACHINE_STATUS_OK
-                     ? MACHINE_BUS_OK
-                     : MACHINE_BUS_UNMAPPED,
-                 instance->mapping, instance->mapping);
+                 status == MACHINE_STATUS_OK ? MACHINE_BUS_OK
+                                             : MACHINE_BUS_UNMAPPED);
       if (status != MACHINE_STATUS_OK) {
         status = MACHINE_STATUS_FETCH_UNMAPPED;
       } else {

@@ -307,8 +307,9 @@ the refusal and host failure paths. The remap line reports the transition itself
 status is successful while the low DRAM map is selected; permanent-ROM fetches
 remain possible under that map.
 
-A `dram-entry` line reports the first successful fetch of address zero with the
-low mapping already on RAM. It reports a fetch: by itself it does not prove
+A `dram-entry` line reports the first successful fetch of address zero whose
+word came from DRAM. A fetch from the ROM overlay, or from VRAM when both DRAM
+sets are empty, prints no line. It reports a fetch: by itself it does not prove
 that the guest copied anything there or sized memory correctly. The authored
 sizing guest therefore also asserts its final MSYSBits value. A `data-fault`
 line gives the address of the last refused data access, just before a

@@ -69,9 +69,7 @@ static void trace_event(void *context, const machine_event *event) {
   }
   /* A fetch report only: it says nothing about how DRAM got its words. */
   if (event->kind == MACHINE_EVENT_FETCH && !state->dram_entry_seen &&
-      event->address == UINT32_C(0) && event->bus_status == MACHINE_BUS_OK &&
-      event->mapping_before == MACHINE_MAPPING_LOW_DRAM &&
-      event->mapping_after == MACHINE_MAPPING_LOW_DRAM) {
+      event->address == UINT32_C(0) && event->fetch_from_dram) {
     state->dram_entry_seen = 1;
     (void)printf("dram-entry tick=%" PRIu64 " address=%08" PRIx32 "\n",
                  event->tick, event->address);
