@@ -1,0 +1,719 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "../third_party/libretro/libretro.h"
+
+#include <dlfcn.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define FIXTURE_SIZE ((size_t)524288)
+#define MAX_FRAMES ((size_t)16)
+#define MAX_AUDIO_FRAMES ((size_t)8192)
+#define EXPECTED_FRAME_WIDTH ((unsigned)320)
+#define EXPECTED_FRAME_HEIGHT ((unsigned)240)
+
+typedef unsigned (*api_version_fn)(void);
+typedef void (*set_environment_fn)(retro_environment_t);
+typedef void (*set_video_fn)(retro_video_refresh_t);
+typedef void (*set_audio_fn)(retro_audio_sample_t);
+typedef void (*set_audio_batch_fn)(retro_audio_sample_batch_t);
+typedef void (*set_input_poll_fn)(retro_input_poll_t);
+typedef void (*set_input_state_fn)(retro_input_state_t);
+typedef void (*init_fn)(void);
+typedef void (*deinit_fn)(void);
+typedef void (*get_system_info_fn)(struct retro_system_info *);
+typedef void (*get_av_info_fn)(struct retro_system_av_info *);
+typedef bool (*load_game_fn)(const struct retro_game_info *);
+typedef void (*unload_game_fn)(void);
+typedef void (*reset_fn)(void);
+typedef void (*run_fn)(void);
+typedef void (*set_controller_fn)(unsigned, unsigned);
+typedef size_t (*serialize_size_fn)(void);
+typedef bool (*serialize_fn)(void *, size_t);
+typedef bool (*unserialize_fn)(const void *, size_t);
+typedef void (*cheat_reset_fn)(void);
+typedef void (*cheat_set_fn)(unsigned, bool, const char *);
+typedef void *(*memory_data_fn)(unsigned);
+typedef size_t (*memory_size_fn)(unsigned);
+typedef unsigned (*region_fn)(void);
+typedef bool (*load_special_fn)(unsigned, const struct retro_game_info *,
+                                size_t);
+
+typedef struct preview_api {
+  api_version_fn api_version;
+  set_environment_fn set_environment;
+  set_video_fn set_video;
+  set_audio_fn set_audio;
+  set_audio_batch_fn set_audio_batch;
+  set_input_poll_fn set_input_poll;
+  set_input_state_fn set_input_state;
+  init_fn init;
+  deinit_fn deinit;
+  get_system_info_fn get_system_info;
+  get_av_info_fn get_av_info;
+  load_game_fn load_game;
+  unload_game_fn unload_game;
+  reset_fn reset;
+  run_fn run;
+  set_controller_fn set_controller;
+  serialize_size_fn serialize_size;
+  serialize_fn serialize;
+  unserialize_fn unserialize;
+  cheat_reset_fn cheat_reset;
+  cheat_set_fn cheat_set;
+  memory_data_fn memory_data;
+  memory_size_fn memory_size;
+  region_fn region;
+  load_special_fn load_special;
+} preview_api;
+
+typedef struct observations {
+  size_t frames;
+  uint32_t leading_pixels[MAX_FRAMES][(size_t)32];
+  uint32_t black_right[MAX_FRAMES];
+  uint32_t black_below[MAX_FRAMES];
+  size_t frame_audio_totals[MAX_FRAMES];
+  size_t audio_frames;
+  int16_t left[MAX_AUDIO_FRAMES];
+  int16_t right[MAX_AUDIO_FRAMES];
+  size_t batch_calls;
+  size_t scalar_calls;
+  unsigned bad_video;
+  unsigned bad_audio;
+  unsigned input_polls;
+  unsigned input_reads;
+  unsigned read_before_poll;
+  unsigned wrong_input_query;
+} observations;
+
+static preview_api api;
+static observations seen;
+static unsigned failures;
+static int reject_pixel_format;
+static int controller_pressed;
+static int input_polled;
+static int return_short_audio_batch;
+static char captured_logs[8192];
+static size_t captured_logs_length;
+
+#define REQUIRE(condition, label)                                             \
+  do {                                                                         \
+    if (!(condition)) {                                                        \
+      (void)fprintf(stderr, "FAIL: %s\n", (label));                          \
+      failures += 1U;                                                         \
+    }                                                                          \
+  } while (0)
+
+static void capture_log(enum retro_log_level level, const char *format, ...) {
+  va_list arguments;
+  int written;
+  (void)level;
+  if (captured_logs_length >= sizeof(captured_logs)) {
+    return;
+  }
+  va_start(arguments, format);
+  written = vsnprintf(captured_logs + captured_logs_length,
+                      sizeof(captured_logs) - captured_logs_length, format,
+                      arguments);
+  va_end(arguments);
+  if (written > 0) {
+    size_t amount = (size_t)written;
+    if (amount >= sizeof(captured_logs) - captured_logs_length) {
+      captured_logs_length = sizeof(captured_logs);
+    } else {
+      captured_logs_length += amount;
+    }
+  }
+}
+
+static bool RETRO_CALLCONV environment(unsigned command, void *data) {
+  if (command == RETRO_ENVIRONMENT_SET_PIXEL_FORMAT) {
+    enum retro_pixel_format *format = (enum retro_pixel_format *)data;
+    return !reject_pixel_format && format != NULL &&
+           *format == RETRO_PIXEL_FORMAT_XRGB8888;
+  }
+  if (command == RETRO_ENVIRONMENT_GET_LOG_INTERFACE) {
+    struct retro_log_callback *logging =
+        (struct retro_log_callback *)data;
+    if (logging == NULL) {
+      return false;
+    }
+    logging->log = capture_log;
+    return true;
+  }
+  if (command == RETRO_ENVIRONMENT_GET_CAN_DUPE) {
+    bool *can_dupe = (bool *)data;
+    if (can_dupe == NULL) {
+      return false;
+    }
+    *can_dupe = false;
+    return true;
+  }
+  if (command == RETRO_ENVIRONMENT_GET_INPUT_BITMASKS) {
+    bool *supported = (bool *)data;
+    if (supported == NULL) {
+      return false;
+    }
+    *supported = true;
+    return true;
+  }
+  return false;
+}
+
+static void RETRO_CALLCONV video_refresh(const void *data, unsigned width,
+                                         unsigned height, size_t pitch) {
+  size_t frame_index = seen.frames;
+  size_t x;
+  uint32_t row0[EXPECTED_FRAME_WIDTH];
+  uint32_t row1[EXPECTED_FRAME_WIDTH];
+  if (data == NULL || width != EXPECTED_FRAME_WIDTH ||
+      height != EXPECTED_FRAME_HEIGHT || pitch != (size_t)width * 4U ||
+      frame_index >= MAX_FRAMES) {
+    seen.bad_video += 1U;
+    return;
+  }
+  {
+    const uint8_t *bytes = (const uint8_t *)data;
+    (void)memcpy(row0, bytes, (size_t)width * sizeof(uint32_t));
+    (void)memcpy(row1, bytes + pitch, (size_t)width * sizeof(uint32_t));
+    for (x = (size_t)0; x < (size_t)32; x += (size_t)1) {
+      seen.leading_pixels[frame_index][x] = row0[x] & UINT32_C(0x00ffffff);
+    }
+    seen.black_right[frame_index] = row0[(size_t)32] & UINT32_C(0x00ffffff);
+    seen.black_below[frame_index] = row1[0] & UINT32_C(0x00ffffff);
+  }
+  seen.frame_audio_totals[frame_index] = seen.audio_frames;
+  seen.frames += (size_t)1;
+}
+
+static void store_audio(int16_t left, int16_t right) {
+  if (seen.audio_frames >= MAX_AUDIO_FRAMES) {
+    seen.bad_audio += 1U;
+    return;
+  }
+  seen.left[seen.audio_frames] = left;
+  seen.right[seen.audio_frames] = right;
+  seen.audio_frames += (size_t)1;
+}
+
+static void RETRO_CALLCONV audio_sample(int16_t left, int16_t right) {
+  seen.scalar_calls += (size_t)1;
+  store_audio(left, right);
+}
+
+static size_t RETRO_CALLCONV audio_batch(const int16_t *data, size_t frames) {
+  size_t index;
+  size_t consumed = frames;
+  seen.batch_calls += (size_t)1;
+  if (data == NULL || frames > MAX_AUDIO_FRAMES - seen.audio_frames) {
+    seen.bad_audio += 1U;
+    return (size_t)0;
+  }
+  if (return_short_audio_batch && consumed != (size_t)0) {
+    consumed -= (size_t)1;
+  }
+  for (index = (size_t)0; index < consumed; index += (size_t)1) {
+    store_audio(data[index * (size_t)2], data[index * (size_t)2 + (size_t)1]);
+  }
+  return consumed;
+}
+
+static void RETRO_CALLCONV input_poll(void) {
+  seen.input_polls += 1U;
+  input_polled = 1;
+}
+
+static int16_t RETRO_CALLCONV input_state(unsigned port, unsigned device,
+                                          unsigned index, unsigned id) {
+  if (!input_polled) {
+    seen.read_before_poll += 1U;
+  }
+  input_polled = 0;
+  seen.input_reads += 1U;
+  if (port != 0U || device != RETRO_DEVICE_JOYPAD || index != 0U ||
+      id != RETRO_DEVICE_ID_JOYPAD_A) {
+    seen.wrong_input_query += 1U;
+    return 0;
+  }
+  return controller_pressed ? (int16_t)1 : (int16_t)0;
+}
+
+static int load_symbol(void *module, const char *name, void *destination,
+                       size_t destination_size) {
+  void *symbol = dlsym(module, name);
+  if (symbol == NULL || destination_size != sizeof(symbol)) {
+    (void)fprintf(stderr, "missing or incompatible ABI symbol: %s\n", name);
+    return 0;
+  }
+  (void)memcpy(destination, &symbol, destination_size);
+  return 1;
+}
+
+#define LOAD(field, symbol)                                                    \
+  do {                                                                         \
+    if (!load_symbol(module, symbol, &api.field, sizeof(api.field))) {         \
+      return 0;                                                                \
+    }                                                                          \
+  } while (0)
+
+static int load_api(void *module) {
+  LOAD(api_version, "retro_api_version");
+  LOAD(set_environment, "retro_set_environment");
+  LOAD(set_video, "retro_set_video_refresh");
+  LOAD(set_audio, "retro_set_audio_sample");
+  LOAD(set_audio_batch, "retro_set_audio_sample_batch");
+  LOAD(set_input_poll, "retro_set_input_poll");
+  LOAD(set_input_state, "retro_set_input_state");
+  LOAD(init, "retro_init");
+  LOAD(deinit, "retro_deinit");
+  LOAD(get_system_info, "retro_get_system_info");
+  LOAD(get_av_info, "retro_get_system_av_info");
+  LOAD(load_game, "retro_load_game");
+  LOAD(unload_game, "retro_unload_game");
+  LOAD(reset, "retro_reset");
+  LOAD(run, "retro_run");
+  LOAD(set_controller, "retro_set_controller_port_device");
+  LOAD(serialize_size, "retro_serialize_size");
+  LOAD(serialize, "retro_serialize");
+  LOAD(unserialize, "retro_unserialize");
+  LOAD(cheat_reset, "retro_cheat_reset");
+  LOAD(cheat_set, "retro_cheat_set");
+  LOAD(memory_data, "retro_get_memory_data");
+  LOAD(memory_size, "retro_get_memory_size");
+  LOAD(region, "retro_get_region");
+  LOAD(load_special, "retro_load_game_special");
+  return 1;
+}
+
+#undef LOAD
+
+static uint8_t *read_fixture(const char *path) {
+  FILE *input = fopen(path, "rb");
+  uint8_t *bytes;
+  size_t count;
+  int extra;
+  if (input == NULL) {
+    (void)fprintf(stderr, "fixture open failed\n");
+    return NULL;
+  }
+  bytes = (uint8_t *)malloc(FIXTURE_SIZE);
+  if (bytes == NULL) {
+    (void)fclose(input);
+    (void)fprintf(stderr, "fixture allocation failed\n");
+    return NULL;
+  }
+  count = fread(bytes, (size_t)1, FIXTURE_SIZE, input);
+  if (count != FIXTURE_SIZE || ferror(input) != 0) {
+    (void)fclose(input);
+    (void)free(bytes);
+    (void)fprintf(stderr, "fixture size or read failed\n");
+    return NULL;
+  }
+  extra = fgetc(input);
+  {
+    int read_failed = ferror(input) != 0;
+    int close_failed = fclose(input) != 0;
+    if (extra != EOF || read_failed || close_failed) {
+      (void)free(bytes);
+      (void)fprintf(stderr, "fixture size or read failed\n");
+      return NULL;
+    }
+  }
+  return bytes;
+}
+
+static bool load_fixture_path(const char *path, int retain_buffer) {
+  uint8_t *bytes = read_fixture(path);
+  struct retro_game_info game;
+  bool result;
+  if (bytes == NULL) {
+    return false;
+  }
+  game.path = NULL;
+  game.data = bytes;
+  game.size = FIXTURE_SIZE;
+  game.meta = NULL;
+  result = api.load_game(&game);
+  if (retain_buffer) {
+    (void)memset(bytes, 0, FIXTURE_SIZE);
+  }
+  (void)free(bytes);
+  return result;
+}
+
+static void clear_observations(void) {
+  (void)memset(&seen, 0, sizeof(seen));
+  input_polled = 0;
+}
+
+static int marker_is(size_t frame_index, uint32_t expected_color) {
+  size_t x;
+  if (frame_index >= seen.frames || seen.black_right[frame_index] != 0U ||
+      seen.black_below[frame_index] != 0U) {
+    return 0;
+  }
+  for (x = (size_t)0; x < (size_t)32; x += (size_t)1) {
+    if (seen.leading_pixels[frame_index][x] != expected_color) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int pcm_matches_guest_cue(size_t start_index) {
+  size_t index;
+  size_t nonzero = (size_t)0;
+  if (seen.audio_frames < start_index) {
+    return 0;
+  }
+  for (index = (size_t)1; index <= seen.audio_frames; index += (size_t)1) {
+    int16_t expected_left = 0;
+    int16_t expected_right = 0;
+    if (index == (size_t)1472) {
+      expected_left = (int16_t)4096;
+      expected_right = (int16_t)-2048;
+    } else if (index >= (size_t)1473 && index <= (size_t)4043) {
+      size_t segment = (index - (size_t)1473) / (size_t)32;
+      int positive = (segment & (size_t)1) != (size_t)0;
+      expected_left = positive ? (int16_t)4096 : (int16_t)-4096;
+      expected_right = positive ? (int16_t)-2048 : (int16_t)2048;
+      if (index == (size_t)1505 || index == (size_t)1569) {
+        expected_left = (int16_t)4096;
+        expected_right = (int16_t)-2048;
+      }
+      if (index == (size_t)1537) {
+        expected_left = (int16_t)-4096;
+        expected_right = (int16_t)2048;
+      }
+    }
+    if (seen.left[index - (size_t)1] != expected_left ||
+        seen.right[index - (size_t)1] != expected_right) {
+      return 0;
+    }
+    if (expected_left != 0 || expected_right != 0) {
+      nonzero += (size_t)1;
+    }
+  }
+  return nonzero == (size_t)2572 && seen.audio_frames >= start_index;
+}
+
+static int load_mutated_fixture(const char *path) {
+  uint8_t *bytes = read_fixture(path);
+  struct retro_game_info game;
+  bool loaded;
+  if (bytes == NULL) {
+    return 0;
+  }
+  bytes[FIXTURE_SIZE - (size_t)1] ^= UINT8_C(1);
+  game.path = NULL;
+  game.data = bytes;
+  game.size = FIXTURE_SIZE;
+  game.meta = NULL;
+  loaded = api.load_game(&game);
+  (void)free(bytes);
+  return loaded ? 0 : 1;
+}
+
+static void run_seven_fields(int press_after_first, int scalar_audio) {
+  static const size_t expected_audio_totals[] = {
+      (size_t)735, (size_t)1471, (size_t)2207,
+      (size_t)2942, (size_t)3678, (size_t)4414};
+  size_t index;
+  api.reset();
+  clear_observations();
+  controller_pressed = 0;
+  api.set_audio_batch(scalar_audio ? NULL : audio_batch);
+  api.set_audio(scalar_audio ? audio_sample : NULL);
+  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
+  for (index = (size_t)0; index < (size_t)7; index += (size_t)1) {
+    controller_pressed = press_after_first && index >= (size_t)1;
+    api.run();
+    if (index < sizeof(expected_audio_totals) / sizeof(expected_audio_totals[0])) {
+      REQUIRE(seen.audio_frames == expected_audio_totals[index],
+              "cumulative stereo frame count");
+    }
+  }
+  REQUIRE(seen.frames == (size_t)7, "one video callback per field");
+  REQUIRE(seen.bad_video == 0U, "video geometry and byte pitch");
+  REQUIRE(seen.bad_audio == 0U, "bounded audio callback input");
+  REQUIRE(seen.input_polls == 7U, "input polled once on every run");
+  REQUIRE(seen.input_reads == 7U, "port-zero A sampled once per run");
+  REQUIRE(seen.read_before_poll == 0U, "input poll precedes input read");
+  REQUIRE(seen.wrong_input_query == 0U, "only port-zero RetroPad A queried");
+  if (press_after_first) {
+    REQUIRE(marker_is((size_t)0, UINT32_C(0x000000ff)),
+            "pressed replay first frame blue");
+    REQUIRE(marker_is((size_t)1, UINT32_C(0x000000ff)),
+            "pressed replay second frame blue");
+    REQUIRE(marker_is((size_t)2, UINT32_C(0x00ff0000)),
+            "pressed replay third frame red");
+    REQUIRE(marker_is((size_t)6, UINT32_C(0x00ff0000)),
+            "held A keeps guest marker red");
+    REQUIRE(pcm_matches_guest_cue((size_t)4000),
+            "exact signed stereo cue and post-cue silence");
+  } else {
+    for (index = (size_t)0; index < seen.frames; index += (size_t)1) {
+      REQUIRE(marker_is(index, UINT32_C(0x000000ff)),
+              "neutral control preserves blue marker");
+    }
+    for (index = (size_t)0; index < seen.audio_frames; index += (size_t)1) {
+      REQUIRE(seen.left[index] == 0 && seen.right[index] == 0,
+              "neutral control remains silent");
+    }
+  }
+  if (scalar_audio) {
+    REQUIRE(seen.batch_calls == (size_t)0, "scalar audio fallback selected");
+    REQUIRE(seen.scalar_calls == seen.audio_frames,
+            "scalar fallback receives each stereo frame once");
+  } else {
+    REQUIRE(seen.scalar_calls == (size_t)0, "batch audio callback selected");
+    REQUIRE(seen.batch_calls == (size_t)7, "one bounded batch per run");
+  }
+}
+
+static void check_metadata(void) {
+  struct retro_system_info system;
+  struct retro_system_av_info av;
+  (void)memset(&system, 0, sizeof(system));
+  (void)memset(&av, 0, sizeof(av));
+  REQUIRE(api.api_version() == RETRO_API_VERSION, "libretro API version 1");
+  api.get_system_info(&system);
+  REQUIRE(system.library_name != NULL &&
+              strcmp(system.library_name, "Threedeuce") == 0,
+          "distinct core identity");
+  REQUIRE(system.valid_extensions != NULL &&
+              strcmp(system.valid_extensions, "td3diag") == 0,
+          "single diagnostic extension");
+  REQUIRE(!system.need_fullpath, "frontend-owned content bytes");
+  REQUIRE(!system.block_extract, "archive extraction permitted");
+  api.get_av_info(&av);
+  REQUIRE(av.geometry.base_width == EXPECTED_FRAME_WIDTH &&
+              av.geometry.base_height == EXPECTED_FRAME_HEIGHT &&
+              av.geometry.max_width == EXPECTED_FRAME_WIDTH &&
+              av.geometry.max_height == EXPECTED_FRAME_HEIGHT,
+          "fixed 320 by 240 geometry");
+  REQUIRE(av.geometry.aspect_ratio == (4.0F / 3.0F), "4:3 aspect ratio");
+  REQUIRE(av.timing.fps == (60000.0 / 1001.0), "field rate");
+  REQUIRE(av.timing.sample_rate == 44100.0, "stereo audio sample rate");
+  REQUIRE(api.region() == RETRO_REGION_NTSC, "NTSC region");
+}
+
+static void check_unsupported_abi(void) {
+  uint8_t state[8] = {0U};
+  REQUIRE(api.serialize_size() == (size_t)0, "save-state size is zero");
+  REQUIRE(!api.serialize(state, sizeof(state)), "save serialization refused");
+  REQUIRE(!api.unserialize(state, sizeof(state)), "save restore refused");
+  REQUIRE(api.memory_data(RETRO_MEMORY_SYSTEM_RAM) == NULL,
+          "system memory is not exposed");
+  REQUIRE(api.memory_size(RETRO_MEMORY_SYSTEM_RAM) == (size_t)0,
+          "system memory size is zero");
+  REQUIRE(api.memory_data(RETRO_MEMORY_SAVE_RAM) == NULL,
+          "save memory is not exposed");
+  REQUIRE(api.memory_size(RETRO_MEMORY_SAVE_RAM) == (size_t)0,
+          "save memory size is zero");
+  REQUIRE(!api.load_special(0U, NULL, (size_t)0),
+          "special-content operation refused");
+  api.cheat_reset();
+  api.cheat_set(0U, true, "unsupported");
+}
+
+static void check_initial_rejections(const char *fixture_path) {
+  struct retro_game_info game;
+  uint8_t *bytes = read_fixture(fixture_path);
+  REQUIRE(!api.load_game(NULL), "no-game load refused");
+  (void)memset(&game, 0, sizeof(game));
+  game.data = NULL;
+  game.size = FIXTURE_SIZE;
+  REQUIRE(!api.load_game(&game), "null content refused");
+  REQUIRE(bytes != NULL, "fixture read for negative controls");
+  if (bytes == NULL) {
+    return;
+  }
+  game.data = bytes;
+  game.size = FIXTURE_SIZE - (size_t)1;
+  REQUIRE(!api.load_game(&game), "short content refused before span read");
+  game.size = FIXTURE_SIZE;
+  bytes[FIXTURE_SIZE - (size_t)1] ^= UINT8_C(1);
+  REQUIRE(!api.load_game(&game), "same-size modified content refused");
+  bytes[FIXTURE_SIZE - (size_t)1] ^= UINT8_C(1);
+  (void)free(bytes);
+  REQUIRE(strstr(captured_logs, fixture_path) == NULL,
+          "admission diagnostics do not disclose fixture path");
+  clear_observations();
+  api.run();
+  REQUIRE(seen.frames == (size_t)1 && seen.bad_video == 0U,
+          "rejected initial loads produce safe blank video");
+}
+
+static int run_positive_and_replacement(const char *fixture_path) {
+  size_t index;
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "authored fixture admission");
+    return 0;
+  }
+  check_unsupported_abi();
+  run_seven_fields(1, 0);
+  REQUIRE(strstr(captured_logs,
+                 "THREEDEUCE_STARTUP frame=blue tick=208542") != NULL,
+          "guest-derived startup marker logged after pixel verification");
+  run_seven_fields(1, 1);
+  REQUIRE(strstr(captured_logs, fixture_path) == NULL,
+          "core startup and refusal logs omit host paths");
+  api.unload_game();
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for replacement preservation");
+    return 0;
+  }
+  clear_observations();
+  controller_pressed = 0;
+  api.set_audio_batch(audio_batch);
+  api.set_audio(audio_sample);
+  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
+  api.run();
+  controller_pressed = 1;
+  api.run();
+  api.run();
+  REQUIRE(seen.frames == (size_t)3 &&
+              marker_is((size_t)2, UINT32_C(0x00ff0000)),
+          "active guest reaches red state before replacement refusal");
+  REQUIRE(load_mutated_fixture(fixture_path),
+          "mutated active-session replacement refused");
+  for (index = (size_t)3; index < (size_t)7; index += (size_t)1) {
+    api.run();
+  }
+  REQUIRE(seen.frames == (size_t)7 &&
+              marker_is((size_t)6, UINT32_C(0x00ff0000)),
+          "failed replacement preserves active session");
+  REQUIRE(pcm_matches_guest_cue((size_t)4000),
+          "active session continues PCM after rejected replacement");
+  REQUIRE(strstr(captured_logs, fixture_path) == NULL,
+          "content rejection logs remain path-free");
+  api.reset();
+  api.set_controller(0U, RETRO_DEVICE_NONE);
+  clear_observations();
+  for (index = (size_t)0; index < (size_t)3; index += (size_t)1) {
+    api.run();
+  }
+  REQUIRE(seen.frames == (size_t)3 && marker_is((size_t)2, UINT32_C(0x000000ff)),
+          "reset starts a neutral blue guest replay");
+  for (index = (size_t)0; index < seen.audio_frames; index += (size_t)1) {
+    REQUIRE(seen.left[index] == 0 && seen.right[index] == 0,
+            "reset neutral replay is silent");
+  }
+  return 1;
+}
+
+static void check_format_refusal(const char *fixture_path) {
+  uint8_t *bytes = read_fixture(fixture_path);
+  struct retro_game_info game;
+  if (bytes == NULL) {
+    REQUIRE(0, "fixture read for format refusal");
+    return;
+  }
+  api.unload_game();
+  game.path = NULL;
+  game.data = bytes;
+  game.size = FIXTURE_SIZE;
+  game.meta = NULL;
+  reject_pixel_format = 1;
+  REQUIRE(!api.load_game(&game), "XRGB8888 negotiation failure refused");
+  reject_pixel_format = 0;
+  REQUIRE(load_fixture_path(fixture_path, 1),
+          "format refusal leaves adapter ready for a later load");
+}
+
+static void check_withheld_input_negative_control(const char *fixture_path) {
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for withheld-input negative control");
+    return;
+  }
+  run_seven_fields(0, 0);
+  REQUIRE(!marker_is((size_t)2, UINT32_C(0x00ff0000)) &&
+              !pcm_matches_guest_cue((size_t)4000),
+          "withheld A fails the pressed pixel and PCM oracle");
+}
+
+static void check_replay_lifecycle(const char *fixture_path) {
+  api.unload_game();
+  api.deinit();
+  api.init();
+  REQUIRE(load_fixture_path(fixture_path, 1),
+          "load after unload starts a fresh machine");
+  clear_observations();
+  controller_pressed = 0;
+  api.set_audio_batch(audio_batch);
+  api.set_audio(audio_sample);
+  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
+  api.run();
+  REQUIRE(seen.frames == (size_t)1 &&
+              marker_is((size_t)0, UINT32_C(0x000000ff)) &&
+              seen.audio_frames == (size_t)735,
+          "new load resets guest clock and adapter flags");
+  api.unload_game();
+}
+
+static void check_short_batch_consumption(const char *fixture_path) {
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for short batch control");
+    return;
+  }
+  clear_observations();
+  controller_pressed = 0;
+  api.set_audio_batch(audio_batch);
+  api.set_audio(audio_sample);
+  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
+  return_short_audio_batch = 1;
+  api.run();
+  api.run();
+  return_short_audio_batch = 0;
+  REQUIRE(seen.batch_calls == (size_t)2,
+          "short batch consumption is not replayed");
+  REQUIRE(seen.audio_frames == (size_t)1469,
+          "short batch consumption drops only unconsumed callback frames");
+  REQUIRE(seen.frames == (size_t)2, "short audio does not delay guest fields");
+  api.unload_game();
+}
+
+int main(int argc, char **argv) {
+  void *module;
+  int active_session_ready;
+  if (argc != 3) {
+    (void)fprintf(stderr, "usage: libretro_preview_abi CORE FIXTURE\n");
+    return 2;
+  }
+  module = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+  if (module == NULL) {
+    (void)fprintf(stderr, "installed core could not be opened\n");
+    return 1;
+  }
+  if (!load_api(module)) {
+    (void)dlclose(module);
+    return 1;
+  }
+  api.set_environment(environment);
+  api.set_video(video_refresh);
+  api.set_audio(audio_sample);
+  api.set_audio_batch(audio_batch);
+  api.set_input_poll(input_poll);
+  api.set_input_state(input_state);
+  api.init();
+  check_metadata();
+  check_initial_rejections(argv[2]);
+  active_session_ready = run_positive_and_replacement(argv[2]);
+  check_format_refusal(argv[2]);
+  check_withheld_input_negative_control(argv[2]);
+  check_replay_lifecycle(argv[2]);
+  check_short_batch_consumption(argv[2]);
+  api.deinit();
+  REQUIRE(dlclose(module) == 0, "module unloads cleanly");
+  (void)active_session_ready;
+  if (failures != 0U) {
+    (void)fprintf(stderr, "libretro ABI checks: %u failure(s)\n", failures);
+    return 1;
+  }
+  (void)printf("libretro ABI checks: pass\n");
+  return 0;
+}

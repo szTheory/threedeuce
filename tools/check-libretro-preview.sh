@@ -1,0 +1,515 @@
+#!/bin/sh
+set -eu
+
+image_ref=tacoshell-retroarch-check:f446c14a995f
+expected_image_id=sha256:626901615055841145ce50542f9351f3afe47f8029f603db058415cff10b1082
+archive_name=threedeuce-libretro-linux-x86_64.tar.gz
+receipt_name=receipt.json
+core_name=threedeuce_libretro.so
+info_name=threedeuce_libretro.info
+fixture_name=threedeuce-diagnostic.td3diag
+script_path=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)/check-libretro-preview.sh
+
+fail() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+worker_build() {
+  source_root=$1
+  work_root=$2
+  build_dir=$work_root/build
+  stage_dir=$work_root/package
+  mkdir -p "$build_dir" "$stage_dir"
+  actual_header_sha=$(sha256sum "$source_root/third_party/libretro/libretro.h" | awk '{print $1}')
+  [ "$actual_header_sha" = bd3398d29c3763d18617087020ff56b5450a48a63123403a4b674f8e79947acb ] ||
+    fail "Pinned libretro.h digest mismatch"
+
+  strict_flags='-std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wstrict-prototypes -Werror'
+  # Intentional word splitting supplies the fixed compiler flag list.
+  # shellcheck disable=SC2086
+  gcc $strict_flags -O2 -fPIC -fvisibility=hidden -shared \
+    "$source_root/src/machine.c" "$source_root/src/libretro_preview.c" \
+    -o "$build_dir/$core_name"
+  # Intentional word splitting supplies the fixed compiler flag list.
+  # shellcheck disable=SC2086
+  gcc $strict_flags -O2 "$source_root/src/machine.c" \
+    "$source_root/tests/play_witness.c" -o "$build_dir/play_witness"
+  "$build_dir/play_witness" --write-fixture "$build_dir/$fixture_name"
+  actual_fixture_sha=$(sha256sum "$build_dir/$fixture_name" | awk '{print $1}')
+  [ "$actual_fixture_sha" = 7ac6ca92a891154dbe3ce46ce2ae801e0431b7a1fdbb71abd940b74ad8b3b837 ] ||
+    fail "Authored fixture digest mismatch"
+
+  cp "$build_dir/$core_name" "$stage_dir/$core_name"
+  cp "$source_root/packaging/$info_name" "$stage_dir/$info_name"
+  cp "$build_dir/$fixture_name" "$stage_dir/$fixture_name"
+  cp "$source_root/docs/libretro-preview.md" "$stage_dir/INSTALL.md"
+  (cd "$stage_dir" && sha256sum "$core_name" "$info_name" "$fixture_name" INSTALL.md > SHA256SUMS)
+  tar -czf "$work_root/$archive_name" -C "$stage_dir" \
+    "$core_name" "$info_name" "$fixture_name" INSTALL.md SHA256SUMS
+}
+
+worker_validate_archive() {
+  archive_path=$1
+  extract_dir=$2
+  expected_archive_sha=${3:-}
+  archive_sha_before=$(sha256sum "$archive_path" | awk '{print $1}')
+  if [ -n "$expected_archive_sha" ] &&
+      [ "$archive_sha_before" != "$expected_archive_sha" ]; then
+    printf '%s\n' "package digest mismatch before extraction" >&2
+    return 1
+  fi
+  if ! python3 - "$archive_path" <<'PY'
+import sys
+import tarfile
+
+expected = {
+    "threedeuce_libretro.so",
+    "threedeuce_libretro.info",
+    "threedeuce-diagnostic.td3diag",
+    "INSTALL.md",
+    "SHA256SUMS",
+}
+try:
+    with tarfile.open(sys.argv[1], "r:gz") as archive:
+        members = archive.getmembers()
+        names = [member.name for member in members]
+        if len(names) != len(expected) or set(names) != expected:
+            raise ValueError("archive member list differs from the five-file allowlist")
+        if not all(member.isfile() for member in members):
+            raise ValueError("archive contains a non-regular member")
+except (OSError, tarfile.TarError, ValueError) as error:
+    print("invalid package archive: " + str(error), file=sys.stderr)
+    sys.exit(1)
+PY
+  then
+    return 1
+  fi
+  mkdir -p "$extract_dir"
+  tar -xzf "$archive_path" -C "$extract_dir"
+  (cd "$extract_dir" && \
+    sha256sum "$core_name" "$info_name" "$fixture_name" INSTALL.md | \
+    cmp -s SHA256SUMS -) || fail "Package manifest does not exactly match the four payload files"
+  [ -f "$extract_dir/$core_name" ] && [ -f "$extract_dir/$info_name" ] &&
+    [ -f "$extract_dir/$fixture_name" ] && [ -f "$extract_dir/INSTALL.md" ] ||
+    fail "Package member is missing after extraction"
+  [ "$(basename "$extract_dir/$core_name" .so)" = \
+    "$(basename "$extract_dir/$info_name" .info)" ] ||
+    fail "Core and info basenames differ"
+  grep -Fqx 'supported_extensions = "td3diag"' "$extract_dir/$info_name" ||
+    fail "Core info does not declare the diagnostic extension"
+  grep -Fq '69a4f0ea1e8aaf442ae4858f2e7f2b31a1776576' \
+    "$extract_dir/INSTALL.md" || fail "Header source provenance is missing"
+  grep -Fq 'bd3398d29c3763d18617087020ff56b5450a48a63123403a4b674f8e79947acb' \
+    "$extract_dir/INSTALL.md" || fail "Header digest provenance is missing"
+  grep -Fq '7ac6ca92a891154dbe3ce46ce2ae801e0431b7a1fdbb71abd940b74ad8b3b837' \
+    "$extract_dir/INSTALL.md" || fail "Fixture provenance is missing"
+  readelf -h "$extract_dir/$core_name" | grep -Eq 'Class:[[:space:]]+ELF64' ||
+    fail "Core is not ELF64"
+  readelf -h "$extract_dir/$core_name" | grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64' ||
+    fail "Core is not Linux x86-64"
+  if nm -D --defined-only "$extract_dir/$core_name" | grep -Eq '[[:space:]]machine_'; then
+    fail "Machine implementation symbols are visible in the ABI"
+  fi
+  actual_archive_sha_after=$(sha256sum "$archive_path" | awk '{print $1}')
+  [ "$actual_archive_sha_after" = "$archive_sha_before" ] ||
+    fail "Package digest changed while validating"
+  printf '%s\n' "$archive_sha_before"
+}
+
+worker_build_abi_test() {
+  source_root=$1
+  work_root=$2
+  mkdir -p "$work_root/build"
+  strict_flags='-std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wstrict-prototypes -Werror'
+  # Intentional word splitting supplies the fixed compiler flag list.
+  # shellcheck disable=SC2086
+  gcc $strict_flags -O2 "$source_root/tests/libretro_preview_abi.c" -ldl \
+    -o "$work_root/build/libretro_preview_abi"
+}
+
+worker_run_abi() {
+  source_root=$1
+  work_root=$2
+  extract_dir=$3
+  worker_build_abi_test "$source_root" "$work_root"
+  timeout --signal=TERM --kill-after=3s 20s \
+    "$work_root/build/libretro_preview_abi" \
+    "$extract_dir/$core_name" "$extract_dir/$fixture_name"
+}
+
+worker_run_startup() {
+  extract_dir=$1
+  work_root=$2
+  runtime_dir=$work_root/runtime
+  mkdir -p "$runtime_dir/xdg/config" "$runtime_dir/xdg/data" \
+    "$runtime_dir/xdg/cache" "$runtime_dir/xdg/state" \
+    "$runtime_dir/system" "$runtime_dir/save" "$runtime_dir/state" \
+    "$runtime_dir/log" "$runtime_dir/xdg/runtime"
+  chmod 700 "$runtime_dir/xdg/runtime"
+  config_path=$runtime_dir/retroarch.cfg
+  log_path=$runtime_dir/retroarch.log
+  cat > "$config_path" <<EOF
+libretro_directory = "$extract_dir"
+libretro_info_path = "$extract_dir"
+system_directory = "$runtime_dir/system"
+savefile_directory = "$runtime_dir/save"
+savestate_directory = "$runtime_dir/state"
+playlist_directory = "$runtime_dir/state"
+content_history_path = "$runtime_dir/state/content_history.lpl"
+log_dir = "$runtime_dir/log"
+log_to_file = false
+log_verbosity = true
+libretro_log_level = 0
+frontend_log_level = 0
+core_updater_auto_backup = false
+core_updater_show_experimental = false
+video_driver = "gl"
+video_threaded = false
+video_vsync = false
+video_fullscreen = false
+video_scale = 3
+video_windowed_fullscreen = false
+audio_enable = true
+audio_driver = "null"
+network_cmd_enable = false
+network_remote_enable = false
+netplay_enable = false
+config_save_on_exit = false
+EOF
+  if env XDG_CONFIG_HOME="$runtime_dir/xdg/config" \
+      XDG_DATA_HOME="$runtime_dir/xdg/data" \
+      XDG_CACHE_HOME="$runtime_dir/xdg/cache" \
+      XDG_STATE_HOME="$runtime_dir/xdg/state" \
+      XDG_RUNTIME_DIR="$runtime_dir/xdg/runtime" \
+      LIBGL_ALWAYS_SOFTWARE=1 \
+      timeout --signal=TERM --kill-after=3s 45s \
+      xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' \
+      retroarch --verbose --config "$config_path" \
+      --libretro "$extract_dir/$core_name" --max-frames 12 \
+      "$extract_dir/$fixture_name" > "$log_path" 2>&1; then
+    :
+  else
+    printf '%s\n' "RetroArch bounded startup failed; log follows:" >&2
+    tail -n 100 "$log_path" >&2 || true
+    fail "RetroArch did not reach the bounded frame limit"
+  fi
+  if grep -Fq 'THREEDEUCE_STARTUP frame=blue tick=208542' "$log_path"; then
+    printf '%s\n' "RetroArch guest startup marker: pass"
+  else
+    tail -n 100 "$log_path" >&2 || true
+    fail "RetroArch did not expose the pixel-verified guest startup marker"
+  fi
+}
+
+worker_installed_checks() {
+  source_root=$1
+  work_root=$2
+  extract_dir=$3
+  checks=$4
+  case "$checks" in
+    abi) worker_run_abi "$source_root" "$work_root" "$extract_dir" ;;
+    startup) worker_run_startup "$extract_dir" "$work_root" ;;
+    both)
+      worker_run_abi "$source_root" "$work_root" "$extract_dir"
+      worker_run_startup "$extract_dir" "$work_root"
+      ;;
+    *) fail "Internal error: unknown installed check set" ;;
+  esac
+}
+
+worker_corruption_control() {
+  work_root=$1
+  expected_sha=$2
+  source_archive=$3
+  bad_copy=$work_root/corrupted-package.tar.gz
+  cp "$source_archive" "$bad_copy"
+  printf 'x' >> "$bad_copy"
+  if worker_validate_archive "$bad_copy" "$work_root/corrupt-extract" "$expected_sha"; then
+    fail "Corrupted package unexpectedly passed digest validation"
+  fi
+  [ ! -d "$work_root/corrupt-extract" ] ||
+    fail "Corrupted package was extracted before digest refusal"
+  rm -f "$bad_copy"
+  printf '%s\n' "Corrupted package control: refused before extraction"
+}
+
+worker_write_receipt() {
+  receipt_path=$1
+  revision=$2
+  digest_before=$3
+  digest_after=$4
+  host_arch=$5
+  image_id=$6
+  runtime_arch=$(uname -m)
+  gcc_version=$(gcc --version | sed -n '1p')
+  retroarch_version=$(retroarch --version 2>&1 | awk 'NR == 2 { version = $0 } NR == 3 { print version " / " $0 }')
+  python3 - "$receipt_path" "$revision" "$digest_before" "$digest_after" \
+    "$host_arch" "$runtime_arch" "$image_id" "$gcc_version" \
+    "$retroarch_version" <<'PY'
+import json
+import os
+import sys
+
+(path, revision, before, after, host_arch, runtime_arch, image_id,
+ gcc_version, retroarch_version) = sys.argv[1:]
+receipt = {
+    "format_version": 1,
+    "source_revision": revision,
+    "artifact": "threedeuce-libretro-linux-x86_64.tar.gz",
+    "artifact_sha256": before,
+    "artifact_sha256_after_checks": after,
+    "host_architecture": host_arch,
+    "runtime_architecture": runtime_arch,
+    "translated_runtime": host_arch != runtime_arch,
+    "container_image": "tacoshell-retroarch-check:f446c14a995f",
+    "container_image_id": image_id,
+    "compiler": gcc_version,
+    "retroarch": retroarch_version,
+    "guest_milestone": "actual RetroArch startup; adapter verified the authored 32x1 blue marker and black neighbors at machine tick 208542 before its completed video refresh",
+    "checks": {
+        "installed_abi": "pass",
+        "guest_startup_pixels": "pass",
+        "fixture_refusal_and_neutral_controls": "pass",
+        "withheld_A_negative_control": "pass",
+        "corrupted_archive_refusal": "pass",
+    },
+    "commands": [
+        "tools/check.sh",
+        "tools/check-libretro-preview.sh --qualify " + revision + " OUTPUT_DIR",
+        "tools/check-libretro-preview.sh --verify-package OUTPUT_DIR",
+    ],
+    "scope": "isolated Linux x86-64 ABI and RetroArch startup under Xvfb; no network",
+    "unverified": [
+        "Steam Deck", "ES-DE", "physical controls", "speakers and display",
+        "return to launcher", "public distribution",
+    ],
+}
+temporary = path + ".tmp"
+with open(temporary, "w", encoding="utf-8") as output:
+    json.dump(receipt, output, indent=2, sort_keys=True)
+    output.write("\n")
+os.replace(temporary, path)
+PY
+}
+
+worker_dispatch() {
+  worker_mode=$1
+  shift
+  case "$worker_mode" in
+    --worker-startup|--worker-abi-only)
+      [ "$#" -eq 2 ] || fail "Internal worker usage error"
+      source_root=$1
+      work_root=$2
+      worker_build "$source_root" "$work_root"
+      extract_dir=$work_root/relocated
+      worker_validate_archive "$work_root/$archive_name" "$extract_dir" >/dev/null
+      if [ "$worker_mode" = --worker-startup ]; then
+        worker_installed_checks "$source_root" "$work_root" "$extract_dir" startup
+      else
+        worker_installed_checks "$source_root" "$work_root" "$extract_dir" abi
+      fi
+      ;;
+    --worker-qualify)
+      [ "$#" -eq 4 ] || fail "Internal worker usage error"
+      source_root=$1
+      work_root=$2
+      revision=$3
+      host_arch=$4
+      worker_build "$source_root" "$work_root"
+      extract_dir=$work_root/relocated
+      digest_before=$(worker_validate_archive "$work_root/$archive_name" "$extract_dir")
+      worker_installed_checks "$source_root" "$work_root" "$extract_dir" both
+      digest_after=$(sha256sum "$work_root/$archive_name" | awk '{print $1}')
+      [ "$digest_before" = "$digest_after" ] || fail "Artifact digest changed during qualification"
+      worker_corruption_control "$work_root" "$digest_before" \
+        "$work_root/$archive_name"
+      mkdir -p "$work_root/final"
+      worker_write_receipt "$work_root/final/$receipt_name" "$revision" \
+        "$digest_before" "$digest_after" "$host_arch" \
+        "${PREVIEW_IMAGE_ID:-native-linux-no-container}"
+      cp "$work_root/$archive_name" "$work_root/final/$archive_name"
+      ;;
+    --worker-verify-package)
+      [ "$#" -eq 5 ] || fail "Internal worker usage error"
+      source_root=$1
+      work_root=$2
+      package_root=$3
+      revision=$4
+      host_arch=$5
+      python3 - "$package_root/$receipt_name" <<'PY'
+import json
+import sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    receipt = json.load(source)
+if receipt.get("source_revision") != sys.argv[2]:
+    print("receipt source revision differs from source archive", file=sys.stderr)
+    sys.exit(1)
+PY
+      expected_sha=$(python3 - "$package_root/$receipt_name" <<'PY'
+import json
+import sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    print(json.load(source)["artifact_sha256"])
+PY
+)
+      extract_dir=$work_root/relocated
+      digest_before=$(worker_validate_archive "$package_root/$archive_name" \
+        "$extract_dir" "$expected_sha")
+      worker_installed_checks "$source_root" "$work_root" "$extract_dir" both
+      digest_after=$(sha256sum "$package_root/$archive_name" | awk '{print $1}')
+      [ "$digest_before" = "$digest_after" ] || fail "Retained artifact digest changed during replay"
+      worker_corruption_control "$work_root" "$expected_sha" \
+        "$package_root/$archive_name"
+      printf '%s\n' "Retained package replay: pass (source $revision; host $host_arch; runtime $(uname -m))"
+      ;;
+    *) fail "Unknown internal worker mode" ;;
+  esac
+}
+
+if [ "${1:-}" = --worker-startup ] || [ "${1:-}" = --worker-abi-only ] ||
+   [ "${1:-}" = --worker-qualify ] ||
+   [ "${1:-}" = --worker-verify-package ]; then
+  worker_dispatch "$@"
+  exit 0
+fi
+
+host_main() {
+  repo_root=$(git rev-parse --show-toplevel)
+  host_arch=$(uname -m)
+  mode=${1:-}
+  shift || true
+  case "$mode" in
+    --startup|--abi-only)
+      [ "$#" -eq 0 ] || fail "usage: tools/check-libretro-preview.sh $mode"
+      ;;
+    --qualify)
+      [ "$#" -eq 2 ] || fail "usage: tools/check-libretro-preview.sh --qualify REV OUTPUT_DIR"
+      requested_revision=$1
+      output_dir=$2
+      resolved_revision=$(git rev-parse --verify "$requested_revision^{commit}") ||
+        fail "Could not resolve requested source revision"
+      case "$output_dir" in /*) ;; *) output_dir=$repo_root/$output_dir ;; esac
+      [ ! -e "$output_dir" ] || fail "Qualification output path already exists; preserving existing files"
+      ;;
+    --verify-package)
+      [ "$#" -eq 1 ] || fail "usage: tools/check-libretro-preview.sh --verify-package OUTPUT_DIR"
+      package_dir=$1
+      case "$package_dir" in /*) ;; *) package_dir=$repo_root/$package_dir ;; esac
+      [ -d "$package_dir" ] && [ -f "$package_dir/$archive_name" ] &&
+        [ -f "$package_dir/$receipt_name" ] || fail "Retained package or receipt is missing"
+      package_dir=$(CDPATH='' cd -- "$package_dir" && pwd -P)
+      package_entries=$(find "$package_dir" -mindepth 1 -maxdepth 1 -print | wc -l | tr -d ' ')
+      [ "$package_entries" = 2 ] ||
+        fail "Retained output must contain only the archive and receipt"
+      resolved_revision=$(python3 - "$package_dir/$receipt_name" <<'PY'
+import json
+import sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    print(json.load(source)["source_revision"])
+PY
+)
+      resolved_revision=$(git rev-parse --verify "$resolved_revision^{commit}") ||
+        fail "Receipt source revision is not available in this checkout"
+      ;;
+    *)
+      fail "usage: tools/check-libretro-preview.sh --startup | --abi-only | --qualify REV OUTPUT_DIR | --verify-package OUTPUT_DIR"
+      ;;
+  esac
+
+  task_tmp=$(mktemp -d "${TMPDIR:-/tmp}/threedeuce-preview-check.XXXXXX")
+  source_dir=$task_tmp/source
+  work_dir=$task_tmp/work
+  mkdir -p "$source_dir" "$work_dir"
+  container_name=threedeuce-preview-$PPID-$$
+  cleanup() {
+    if command -v docker >/dev/null 2>&1; then
+      docker rm -f "$container_name" >/dev/null 2>&1 || true
+    fi
+    if [ -n "${staging_dir:-}" ]; then
+      rm -rf "$staging_dir"
+    fi
+    rm -rf "$task_tmp"
+  }
+  trap cleanup EXIT HUP INT TERM
+
+  if [ "$mode" = --qualify ] || [ "$mode" = --verify-package ]; then
+    git archive "$resolved_revision" | tar -x -C "$source_dir"
+  else
+    git archive HEAD | tar -x -C "$source_dir"
+    for relative_path in src/libretro_preview.c third_party/libretro/libretro.h \
+      packaging/threedeuce_libretro.info docs/libretro-preview.md \
+      tools/check-libretro-preview.sh tests/libretro_preview_abi.c tools/check.sh; do
+      [ -f "$repo_root/$relative_path" ] || fail "Required source input is missing: $relative_path"
+      mkdir -p "$source_dir/$(dirname "$relative_path")"
+      cp "$repo_root/$relative_path" "$source_dir/$relative_path"
+    done
+  fi
+
+  if [ "$mode" = --startup ]; then
+    worker_mode=--worker-startup
+  elif [ "$mode" = --abi-only ]; then
+    worker_mode=--worker-abi-only
+  elif [ "$mode" = --qualify ]; then
+    worker_mode=--worker-qualify
+  else
+    worker_mode=--worker-verify-package
+  fi
+
+  if [ "$(uname -s)" = Linux ] && [ "$host_arch" = x86_64 ]; then
+    if [ "$worker_mode" = --worker-qualify ]; then
+      PREVIEW_HOST_ARCH=$host_arch "$script_path" "$worker_mode" \
+        "$source_dir" "$work_dir" "$resolved_revision" "$host_arch"
+    elif [ "$worker_mode" = --worker-verify-package ]; then
+      PREVIEW_HOST_ARCH=$host_arch "$script_path" "$worker_mode" \
+        "$source_dir" "$work_dir" "$package_dir" "$resolved_revision" "$host_arch"
+    else
+      PREVIEW_HOST_ARCH=$host_arch "$script_path" "$worker_mode" "$source_dir" "$work_dir"
+    fi
+  else
+    docker_available=$(docker image inspect "$image_ref" --format '{{.Id}}' 2>/dev/null || true)
+    [ "$docker_available" = "$expected_image_id" ] ||
+      fail "Required existing Docker image missing or changed; no image was pulled"
+    if [ "$worker_mode" = --worker-qualify ]; then
+      docker run --pull=never --platform linux/amd64 --network=none \
+        --name "$container_name" --rm --read-only \
+        --tmpfs /tmp:rw,nosuid,nodev,size=128m \
+        --security-opt no-new-privileges --cap-drop ALL \
+        -e "PREVIEW_HOST_ARCH=$host_arch" -e "PREVIEW_IMAGE_ID=$expected_image_id" \
+        -v "$source_dir:/source:ro" -v "$work_dir:/work:rw" \
+        --workdir /source "$image_ref" /bin/sh /source/tools/check-libretro-preview.sh \
+        "$worker_mode" /source /work "$resolved_revision" "$host_arch"
+    elif [ "$worker_mode" = --worker-verify-package ]; then
+      docker run --pull=never --platform linux/amd64 --network=none \
+        --name "$container_name" --rm --read-only \
+        --tmpfs /tmp:rw,nosuid,nodev,size=128m \
+        --security-opt no-new-privileges --cap-drop ALL \
+        -e "PREVIEW_HOST_ARCH=$host_arch" -e "PREVIEW_IMAGE_ID=$expected_image_id" \
+        -v "$source_dir:/source:ro" -v "$work_dir:/work:rw" \
+        -v "$package_dir:/package:ro" --workdir /source "$image_ref" \
+        /bin/sh /source/tools/check-libretro-preview.sh "$worker_mode" \
+        /source /work /package "$resolved_revision" "$host_arch"
+    else
+      docker run --pull=never --platform linux/amd64 --network=none \
+        --name "$container_name" --rm --read-only \
+        --tmpfs /tmp:rw,nosuid,nodev,size=128m \
+        --security-opt no-new-privileges --cap-drop ALL \
+        -e "PREVIEW_HOST_ARCH=$host_arch" -v "$source_dir:/source:ro" \
+        -v "$work_dir:/work:rw" --workdir /source "$image_ref" \
+        /bin/sh /source/tools/check-libretro-preview.sh \
+        "$worker_mode" /source /work
+    fi
+  fi
+
+  if [ "$mode" = --qualify ]; then
+    [ ! -e "$output_dir" ] || fail "Qualification output changed during check; preserving existing files"
+    mkdir -p "$(dirname "$output_dir")"
+    staging_dir=$(mktemp -d "$(dirname "$output_dir")/.threedeuce-preview-stage.XXXXXX")
+    cp "$work_dir/final/$archive_name" "$staging_dir/$archive_name"
+    cp "$work_dir/final/$receipt_name" "$staging_dir/$receipt_name"
+    mv "$staging_dir" "$output_dir"
+    printf '%s\n' "Qualified package retained at $output_dir"
+  fi
+}
+
+host_main "$@"

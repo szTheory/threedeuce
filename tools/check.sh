@@ -55,6 +55,26 @@ compile_sector() {
     -o "$task_dir/sector_witness"
 }
 
+compile_libretro_sources() {
+  "$cc" $strict_flags -fsyntax-only src/libretro_preview.c
+  "$cc" $strict_flags -fsyntax-only tests/libretro_preview_abi.c
+}
+
+analyze_libretro_source() {
+  source=$1
+  report="$task_dir/$(basename "$source").libretro.plist"
+  diagnostics="$task_dir/$(basename "$source").libretro.diagnostics"
+  # Intentional word splitting supplies the fixed compiler flag list.
+  # shellcheck disable=SC2086
+  "$analyzer" --analyze $strict_flags -Xanalyzer -analyzer-output=text \
+    -o "$report" "$source" 2>"$diagnostics"
+  if grep -Eq '(^|[[:space:]])(warning|error):' "$diagnostics"; then
+    cat "$diagnostics" >&2
+    echo "static analysis reported diagnostics for $source" >&2
+    exit 1
+  fi
+}
+
 trace_smoke() {
   compile_witness
   compile_trace
@@ -134,6 +154,7 @@ case "$mode" in
     compile_trace
     compile_play
     compile_sector
+    compile_libretro_sources
     "$task_dir/boot_witness"
     "$task_dir/play_witness"
     "$task_dir/sector_witness"
@@ -167,7 +188,7 @@ case "$mode" in
       UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
       "$task_dir/sector_witness-sanitized"
 
-    # Static analysis runs on the core and both host-side consumers. Analyzer
+    # Static analysis runs on the core and all host-side consumers. Analyzer
     # reports are confined to the task-owned temporary directory.
     for source in src/machine.c tests/boot_witness.c tests/play_witness.c \
       tests/sector_witness.c tools/trace-firmware.c; do
@@ -177,7 +198,12 @@ case "$mode" in
       "$analyzer" --analyze $strict_flags -Xanalyzer -analyzer-output=text \
         -o "$report" "$source"
     done
+    analyze_libretro_source src/libretro_preview.c
+    analyze_libretro_source tests/libretro_preview_abi.c
     trace_smoke
+    if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
+      tools/check-libretro-preview.sh --abi-only
+    fi
     end_time=$(date +%s)
     echo "canonical gate: pass"
     echo "gate-time-seconds=$((end_time - start_time))"
