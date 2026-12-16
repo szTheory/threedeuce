@@ -6,6 +6,8 @@
 #define MACHINE_VRAM_BASE_U32 UINT32_C(0x00200000)
 #define MACHINE_VRAM_SIZE_U32 UINT32_C(0x00100000)
 #define MACHINE_LOW_DRAM_SIZE UINT32_C(2097152)
+#define MACHINE_CPSR_FLAGS UINT32_C(0xf0000000)
+#define MACHINE_CPSR_RESET_CONTROL UINT32_C(0x000000d3)
 #define MACHINE_MADAM_XBUS_ADDR UINT32_C(0x03300540)
 #define MACHINE_MADAM_XBUS_LENGTH UINT32_C(0x03300544)
 #define MACHINE_MADAM_PBUS_DEST UINT32_C(0x03300570)
@@ -858,6 +860,22 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
       return MACHINE_STATUS_UNSUPPORTED;
     }
     instance->registers[destination] = instance->registers[source];
+    instance->pc = next_pc;
+    return MACHINE_STATUS_OK;
+  }
+
+  /* AL MSR CPSR, Rm. Keep the modeled ARM60 supervisor mode with IRQ and
+     FIQ masked and reserved bits clear. */
+  if ((word & UINT32_C(0xfffffff0)) == UINT32_C(0xe129f000)) {
+    unsigned source = (unsigned)(word & UINT32_C(0xf));
+    if (source == 15U) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    result = instance->registers[source];
+    if ((result & ~MACHINE_CPSR_FLAGS) != MACHINE_CPSR_RESET_CONTROL) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    instance->cpsr_flags = result & MACHINE_CPSR_FLAGS;
     instance->pc = next_pc;
     return MACHINE_STATUS_OK;
   }

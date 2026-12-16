@@ -35,8 +35,8 @@ The first profile follows the US NTSC Panasonic FZ-1 reset and memory
 description in CPD9310013GO section 3-1-4, with the documented ARM60 semantics
 for only the instructions listed below. The reset model starts at PC zero,
 selects a low-ROM overlay, and clears instance-owned DRAM so replays are
-deterministic. The implemented execution assumes supervisor mode with IRQ and
-FIQ masked; it does not model or expose CPSR or exception handling. The guest
+deterministic. The implemented execution tracks the condition flags and
+keeps supervisor mode with IRQ and FIQ masked. The guest
 transition and instructions are based on
 the [Panasonic FZ-1 technical guide](https://3dodev.com/_media/documentation/manuals/panasonic_fz-1_-_technical_guide_us.pdf),
 the [ARM60 data sheet](https://3dodev.com/_media/documentation/hardware/arm60_datasheet_-_zarlink_semiconductor.pdf),
@@ -62,6 +62,8 @@ The implemented ARM60 subset is:
   transfer.
 - AL register `MOV` with an unshifted source and the S bit clear. Both
   operands are general-purpose registers R0–R14, and the flags are preserved.
+- AL register `MSR CPSR, Rm` updates N, Z, C and V when the supplied control
+  bits match the modeled reset state and the reserved bits are clear.
 - AL immediate word `LDR` and `STR`, pre-indexed, incrementing, and without
   writeback. PC-relative literal loads use the ARM PC operand of instruction
   address plus eight, with a 12-bit offset. `LDR pc` and PC-based literal

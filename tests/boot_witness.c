@@ -376,6 +376,51 @@ static void test_register_mov(void) {
   machine_destroy(instance);
 }
 
+static void test_cpsr_write_preserves_reset_control(void) {
+  static const uint32_t refused[] = {
+      UINT32_C(0x400000d2), /* IRQ mode instead of supervisor mode. */
+      UINT32_C(0x40000053), /* IRQ unmasked. */
+      UINT32_C(0x40000093), /* FIQ unmasked. */
+      UINT32_C(0x400001d3), /* A reserved bit is set. */
+  };
+  machine *instance = NULL;
+  uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, 1U);
+  machine_stop stop;
+  size_t i;
+
+  REQUIRE(image != NULL, "CPSR fixture allocation");
+  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK, "CPSR machine");
+  if (image == NULL || instance == NULL) {
+    free(image);
+    machine_destroy(instance);
+    return;
+  }
+  put_be32(image, 0U, UINT32_C(0xe59f4008)); /* LDR r4, [pc, #8]. */
+  put_be32(image, 4U, UINT32_C(0xe129f004)); /* MSR CPSR, r4. */
+  put_be32(image, 8U, UINT32_C(0x0a000001)); /* BEQ to 0x14. */
+  put_be32(image, 12U, UINT32_C(0xef000000)); /* Failure stop. */
+  put_be32(image, 16U, UINT32_C(0x400000d3)); /* Z and reset control. */
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "CPSR fixture admission");
+  REQUIRE(machine_advance(instance, 3U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET && stop.cpu_address == UINT32_C(0x14),
+          "CPSR write updates flags without changing reset control");
+  for (i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i) {
+    put_be32(image, 16U, refused[i]);
+    REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+                MACHINE_STATUS_OK,
+            "unsupported CPSR fixture admission");
+    REQUIRE(machine_advance(instance, 3U, NULL, NULL, &stop) ==
+                MACHINE_STATUS_UNSUPPORTED &&
+                stop.stage == MACHINE_STAGE_DECODE && stop.tick == 1U &&
+                stop.cpu_address == 4U,
+            "unsupported CPSR change stops before continuing execution");
+  }
+  free(image);
+  machine_destroy(instance);
+}
+
 static void test_first_stops_and_budgets(void) {
   machine *instance = NULL;
   uint8_t *generated;
@@ -802,6 +847,7 @@ int main(int argc, char **argv) {
   test_admission_and_owned_firmware();
   test_full_rom_mapping();
   test_register_mov();
+  test_cpsr_write_preserves_reset_control();
   test_first_stops_and_budgets();
   test_mapping_sensitive_negative();
   test_upper_low_window_write();
