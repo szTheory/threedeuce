@@ -15,8 +15,8 @@
 #define MACHINE_MADAM_PBUS_DEST UINT32_C(0x03300570)
 #define MACHINE_MADAM_PBUS_LENGTH UINT32_C(0x03300574)
 #define MACHINE_MADAM_VDL_START UINT32_C(0x03300580)
-/* Byte offset 8 in SlowBus range 0, wired to the Brooktree video encoder. */
-#define MACHINE_BROOKTREE_REGISTER_2 UINT32_C(0x03100008)
+/* SlowBus range 0 is wired to the Brooktree video encoder. */
+#define MACHINE_BROOKTREE_BASE UINT32_C(0x03100000)
 #define MACHINE_CLIO_AUDOUT UINT32_C(0x03400024)
 /* Enable, word-select polarity, bit-clock edge, and three timing fields. */
 #define MACHINE_CLIO_AUDOUT_FIELDS UINT32_C(0xe00fffff)
@@ -419,9 +419,12 @@ static machine_status write_word_at(machine *instance, uint32_t address,
                instance->mapping, instance->mapping);
     return MACHINE_STATUS_OK;
   }
-  /* The register's function is undocumented: accept the write with no video
-   * effect and keep reads refused. */
-  if (address == MACHINE_BROOKTREE_REGISTER_2) {
+  /* Encoder register functions are undocumented: accept the offsets the
+   * stock setup uses with no video effect and keep reads refused. */
+  if (address == MACHINE_BROOKTREE_BASE ||
+      address == MACHINE_BROOKTREE_BASE + UINT32_C(0x04) ||
+      address == MACHINE_BROOKTREE_BASE + UINT32_C(0x08) ||
+      address == MACHINE_BROOKTREE_BASE + UINT32_C(0x18)) {
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);

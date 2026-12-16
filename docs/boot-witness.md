@@ -102,11 +102,12 @@ reads return the power-on latch. Writing zero clears it. Writing one can
 preserve it, and a cold reset can reassert it. Other command bits remain
 unsupported. See the [Opera hardware address specification](https://3dodev.com/_media/documentation/hardware/opera/opera_-_hardware_addresses_1993-10-20_.pdf#page=23).
 
-A word write to `0x03100008`, in the SlowBus range wired to the Brooktree
-video encoder, completes and is reported to the bus observer. The register's
-function and reset value are undocumented in the sources reviewed, so the
-write has no modeled video effect, and reads and other offsets stop at the bus
-boundary. See the [SlowBus map](https://3dodev.com/_media/documentation/hardware/opera/opera_-_hardware_addresses_1993-10-20_.pdf#page=21).
+Word writes to offsets `0x00`, `0x04`, `0x08` and `0x18` from `0x03100000`,
+in the SlowBus range wired to the Brooktree video encoder, complete and are
+reported to the bus observer. The register functions and reset values are
+undocumented in the sources reviewed, so these writes have no modeled video
+effect, and reads and other offsets stop at the bus boundary. See the [SlowBus
+map](https://3dodev.com/_media/documentation/hardware/opera/opera_-_hardware_addresses_1993-10-20_.pdf#page=21).
 
 Supervisor word writes to MADAMREV at `0x03300000` are diagnostic strobes.
 The bus observer reports the write and the device state is preserved. The

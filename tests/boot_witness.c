@@ -614,12 +614,13 @@ static void test_madam_revision_diagnostic_write(void) {
   machine_destroy(instance);
 }
 
-static void test_brooktree_register_two_write(void) {
+static void test_brooktree_register_writes(void) {
+  static const uint32_t offsets[] = {0x00U, 0x04U, 0x08U, 0x18U};
   machine *instance = NULL;
   uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, 1U);
   machine_stop stop;
   event_log log = {0};
-  const machine_event *write;
+  size_t index;
 
   REQUIRE(image != NULL, "Brooktree write fixture allocation");
   REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK, "Brooktree machine");
@@ -628,30 +629,36 @@ static void test_brooktree_register_two_write(void) {
     machine_destroy(instance);
     return;
   }
-  put_be32(image, 0U, UINT32_C(0xe59f1008));  /* LDR r1, [pc, #8]. */
+  put_be32(image, 0U, UINT32_C(0xe59f1018));  /* LDR r1, [pc, #24]. */
   put_be32(image, 4U, UINT32_C(0xe3a020a5));  /* MOV r2, #0xa5. */
   put_be32(image, 8U, UINT32_C(0xe5812000));  /* STR r2, [r1]. */
   put_be32(image, 12U, UINT32_C(0xe5812004)); /* STR r2, [r1, #4]. */
-  put_be32(image, 16U, UINT32_C(0x03100008));
+  put_be32(image, 16U, UINT32_C(0xe5812008)); /* STR r2, [r1, #8]. */
+  put_be32(image, 20U, UINT32_C(0xe5812018)); /* STR r2, [r1, #24]. */
+  put_be32(image, 24U, UINT32_C(0xe581200c)); /* STR r2, [r1, #12]. */
+  put_be32(image, 32U, UINT32_C(0x03100000));
   REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
               MACHINE_STATUS_OK,
           "Brooktree write fixture admission");
-  REQUIRE(machine_advance(instance, 4U, observe, &log, &stop) ==
+  REQUIRE(machine_advance(instance, 7U, observe, &log, &stop) ==
               MACHINE_STATUS_DATA_UNMAPPED &&
-              stop.stage == MACHINE_STAGE_DATA_WRITE && stop.cpu_address == 12U,
-          "only the observed encoder register write succeeds");
-  write = find_event(&log, MACHINE_EVENT_WRITE, 0U);
-  REQUIRE(write != NULL && write->address == UINT32_C(0x03100008) &&
-              write->value == UINT32_C(0xa5) && write->bus_status == MACHINE_BUS_OK,
-          "the encoder write is observable as a successful bus transfer");
-  REQUIRE(machine_current_mapping(instance) == MACHINE_MAPPING_LOW_ROM,
-          "Brooktree write write does not change the low mapping");
-  {
+              stop.stage == MACHINE_STAGE_DATA_WRITE && stop.cpu_address == 24U,
+          "the four observed encoder offsets succeed and offset 12 stops");
+  for (index = 0U; index < sizeof(offsets) / sizeof(offsets[0]); index++) {
+    const machine_event *write = find_event(&log, MACHINE_EVENT_WRITE, index);
     uint32_t value = 0U;
-    REQUIRE(machine_inspect_word(instance, UINT32_C(0x03100008), &value) ==
-                MACHINE_STATUS_DATA_UNMAPPED,
-            "the encoder register stays unreadable");
+    REQUIRE(write != NULL &&
+                write->address == UINT32_C(0x03100000) + offsets[index] &&
+                write->value == UINT32_C(0xa5) &&
+                write->bus_status == MACHINE_BUS_OK,
+            "each encoder write is observable as a successful bus transfer");
+    REQUIRE(machine_inspect_word(instance,
+                                 UINT32_C(0x03100000) + offsets[index],
+                                 &value) == MACHINE_STATUS_DATA_UNMAPPED,
+            "the encoder registers stay unreadable");
   }
+  REQUIRE(machine_current_mapping(instance) == MACHINE_MAPPING_LOW_ROM,
+          "encoder writes do not change the low mapping");
   free(image);
   machine_destroy(instance);
 }
@@ -1213,7 +1220,7 @@ int main(int argc, char **argv) {
                         UINT32_C(0), UINT32_C(0x40)); /* Input pulldown. */
   test_clio_power_on_latch();
   test_madam_revision_diagnostic_write();
-  test_brooktree_register_two_write();
+  test_brooktree_register_writes();
   test_immediate_and();
   test_branch_with_link();
   test_supervisor_return();
