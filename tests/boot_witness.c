@@ -472,7 +472,7 @@ static void test_supervisor_saved_status(void) {
 }
 
 static void test_clio_config_word(uint32_t address, uint32_t config,
-                                  uint32_t refused) {
+                                  uint32_t readback, uint32_t refused) {
   machine *instance = NULL;
   uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, 1U);
   uint32_t value;
@@ -506,10 +506,10 @@ static void test_clio_config_word(uint32_t address, uint32_t config,
               stop.stage == MACHINE_STAGE_DATA_WRITE && stop.cpu_address == 20U,
           "reserved CLIO configuration bits cause a data-write stop");
   REQUIRE(machine_read_register(instance, 3U, &value) == MACHINE_STATUS_OK &&
-              value == config,
+              value == readback,
           "guest reads back the CLIO configuration fields");
   REQUIRE(machine_inspect_word(instance, address, &value) == MACHINE_STATUS_OK &&
-              value == config,
+              value == readback,
           "refused CLIO writes preserve all accepted fields");
   REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK &&
               machine_inspect_word(instance, address, &value) == MACHINE_STATUS_OK &&
@@ -1161,9 +1161,14 @@ int main(int argc, char **argv) {
   test_cpsr_write_preserves_reset_control();
   test_supervisor_saved_status();
   test_clio_config_word(UINT32_C(0x03400024), UINT32_C(0xa00512ab),
+                        UINT32_C(0xa00512ab),
                         UINT32_C(0x01000000)); /* AUDOUT reserved bit. */
   test_clio_config_word(UINT32_C(0x03400088), UINT32_C(1),
-                        UINT32_C(2)); /* ADBCTL unused interface mode. */
+                        UINT32_C(1), UINT32_C(2)); /* ADBCTL unused mode. */
+  test_clio_config_word(UINT32_C(0x03400084), UINT32_C(0x11),
+                        UINT32_C(0x11), UINT32_C(0x40)); /* Driven pad. */
+  test_clio_config_word(UINT32_C(0x03400084), UINT32_C(1),
+                        UINT32_C(0), UINT32_C(0x40)); /* Input pulldown. */
   test_clio_power_on_latch();
   test_madam_revision_diagnostic_write();
   test_immediate_and();

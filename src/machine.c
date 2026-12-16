@@ -22,6 +22,9 @@
 #define MACHINE_CLIO_POWER_ON UINT32_C(0x00000001)
 #define MACHINE_CLIO_IRQ UINT32_C(0x03400040)
 #define MACHINE_CLIO_IRQ_CLEAR UINT32_C(0x03400044)
+#define MACHINE_CLIO_ADBIO UINT32_C(0x03400084)
+#define MACHINE_CLIO_ADBIO_PAD0 UINT32_C(0x00000001)
+#define MACHINE_CLIO_ADBIO_DIR0 UINT32_C(0x00000010)
 #define MACHINE_CLIO_ADBCTL UINT32_C(0x03400088)
 #define MACHINE_XBUS_SELECT UINT32_C(0x03400500)
 #define MACHINE_XBUS_POLL UINT32_C(0x03400540)
@@ -75,6 +78,7 @@ struct machine {
   uint32_t clio_audout;
   uint32_t clio_cstatbits;
   uint32_t clio_irq_pending;
+  uint32_t clio_adbio;
   uint32_t clio_adbctl;
   uint32_t xbus_dma_address;
   uint32_t xbus_dma_length;
@@ -194,6 +198,7 @@ static void reset_device_state(machine *instance) {
   instance->clio_audout = UINT32_C(0);
   instance->clio_cstatbits = MACHINE_CLIO_POWER_ON;
   instance->clio_irq_pending = UINT32_C(0);
+  instance->clio_adbio = UINT32_C(0);
   instance->clio_adbctl = UINT32_C(0);
   instance->xbus_dma_address = UINT32_C(0);
   instance->xbus_dma_length = UINT32_C(0);
@@ -297,6 +302,13 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
   }
   if (address == MACHINE_CLIO_IRQ) {
     *out_value = instance->clio_irq_pending;
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_CLIO_ADBIO) {
+    /* Unconnected inputs are pulled low. Readback reports the pad level. */
+    *out_value = (instance->clio_adbio & MACHINE_CLIO_ADBIO_DIR0) != 0U
+                     ? instance->clio_adbio
+                     : UINT32_C(0);
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_CLIO_ADBCTL) {
@@ -424,6 +436,14 @@ static machine_status write_word_at(machine *instance, uint32_t address,
   }
   if (address == MACHINE_CLIO_IRQ_CLEAR) {
     instance->clio_irq_pending &= ~value;
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_CLIO_ADBIO &&
+      (value & ~(MACHINE_CLIO_ADBIO_PAD0 | MACHINE_CLIO_ADBIO_DIR0)) == 0U) {
+    instance->clio_adbio = value;
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);

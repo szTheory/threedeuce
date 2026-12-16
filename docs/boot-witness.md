@@ -93,6 +93,10 @@ value, and cold reset restores zero. The selector records configuration
 without changing the authored scanout timing. See the [CLIO ADBCTL
 specification](https://3dodev.com/_media/documentation/hardware/opera/opera_-_hardware_addresses_1993-10-20_.pdf#page=26).
 
+CLIO ADBIO at `0x03400084` models pad 0 and its direction bit. Word reads
+return the driven level when configured as an output and pulled-low input
+otherwise. Writes driving other pads remain unsupported.
+
 The modeled cold reset sets CLIO CSTATBITS bit 0 at `0x03400028`. Word
 reads return the power-on latch. Writing zero clears it. Writing one can
 preserve it, and a cold reset can reassert it. Other command bits remain
