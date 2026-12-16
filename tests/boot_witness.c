@@ -1188,7 +1188,7 @@ static void build_config_image(uint8_t *image, uint32_t compared) {
       UINT32_C(0x13a04004), /* 0x28 MOVNE r4, #4. */
       UINT32_C(0xe3a05052), /* 0x2c MOV r5, #0x52. */
       UINT32_C(0xe7815004), /* 0x30 STR r5, [r1, r4]. */
-      UINT32_C(0xe59f6028), /* 0x34 LDR r6, =SLTime value. */
+      UINT32_C(0xe59f602c), /* 0x34 LDR r6, =SLTime value. */
       UINT32_C(0xe581600c), /* 0x38 STR r6, [r1, #12]. */
       UINT32_C(0xe3a00000), /* 0x3c MOV r0, #0. */
       UINT32_C(0xe5800000), /* 0x40 STR r0, [r0]. */

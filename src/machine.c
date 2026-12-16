@@ -10,6 +10,15 @@
 #define MACHINE_CPSR_RESET_CONTROL UINT32_C(0x000000d3)
 #define MACHINE_PSR_DEFINED_BITS UINT32_C(0xf00000df)
 #define MACHINE_MADAM_REVISION UINT32_C(0x03300000)
+/* Green MADAM, so configuration lives in MSYSBits rather than MCTL. */
+#define MACHINE_MADAM_REVISION_VALUE UINT32_C(0x01020000)
+#define MACHINE_MADAM_MSYSBITS UINT32_C(0x03300004)
+/* VRAM size in bits 2:0, the two DRAM set sizes in bits 6:5 and 4:3. */
+#define MACHINE_MADAM_MSYSBITS_FIELDS UINT32_C(0x0000007f)
+/* The fitted FZ-1 map: 1 MiB + 1 MiB DRAM and 1 MiB VRAM. */
+#define MACHINE_MADAM_MSYSBITS_RESET UINT32_C(0x00000029)
+#define MACHINE_MADAM_SLTIME UINT32_C(0x0330000c)
+#define MACHINE_MADAM_SLTIME_FIELDS UINT32_C(0x007fffff)
 #define MACHINE_MADAM_XBUS_ADDR UINT32_C(0x03300540)
 #define MACHINE_MADAM_XBUS_LENGTH UINT32_C(0x03300544)
 #define MACHINE_MADAM_PBUS_DEST UINT32_C(0x03300570)
@@ -73,6 +82,10 @@ struct machine {
   int latched_a;
   uint32_t vdl_start;
   uint32_t vdl_status;
+  /* Stored for readback only. Neither word changes address decode or timing;
+     MSYSBits-driven decode is the open prerequisite for memory sizing. */
+  uint32_t madam_msysbits;
+  uint32_t madam_sltime;
   uint16_t dsp_nmem[512];
   uint16_t dsp_ei[128];
   uint64_t dsp_samples;
@@ -193,6 +206,8 @@ static void reset_device_state(machine *instance) {
   instance->latched_a = 0;
   instance->vdl_start = UINT32_C(0);
   instance->vdl_status = UINT32_C(0);
+  instance->madam_msysbits = MACHINE_MADAM_MSYSBITS_RESET;
+  instance->madam_sltime = MACHINE_MADAM_SLTIME_FIELDS;
   (void)memset(instance->dsp_nmem, 0, sizeof(instance->dsp_nmem));
   (void)memset(instance->dsp_ei, 0, sizeof(instance->dsp_ei));
   instance->dsp_samples = UINT64_C(0);
@@ -294,6 +309,18 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
     *out_value = (uint32_t)instance->dsp_ei[index];
     return MACHINE_STATUS_OK;
   }
+  if (address == MACHINE_MADAM_REVISION) {
+    *out_value = MACHINE_MADAM_REVISION_VALUE;
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_MADAM_MSYSBITS) {
+    *out_value = instance->madam_msysbits;
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_MADAM_SLTIME) {
+    *out_value = instance->madam_sltime;
+    return MACHINE_STATUS_OK;
+  }
   if (address == MACHINE_CLIO_AUDOUT) {
     *out_value = instance->clio_audout;
     return MACHINE_STATUS_OK;
@@ -322,6 +349,14 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   return MACHINE_STATUS_DATA_UNMAPPED;
+}
+
+static int valid_msysbits(uint32_t value) {
+  uint32_t vram = value & UINT32_C(7);
+  return (value & ~MACHINE_MADAM_MSYSBITS_FIELDS) == UINT32_C(0) &&
+         (vram == UINT32_C(1) || vram == UINT32_C(2)) &&
+         ((value >> 5U) & UINT32_C(3)) != UINT32_C(3) &&
+         ((value >> 3U) & UINT32_C(3)) != UINT32_C(3);
 }
 
 static machine_status write_word_at(machine *instance, uint32_t address,
@@ -375,6 +410,21 @@ static machine_status write_word_at(machine *instance, uint32_t address,
   }
   /* Supervisor word writes to the revision register are diagnostic strobes. */
   if (address == MACHINE_MADAM_REVISION) {
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_MADAM_MSYSBITS && valid_msysbits(value)) {
+    instance->madam_msysbits = value;
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_MADAM_SLTIME &&
+      (value & ~MACHINE_MADAM_SLTIME_FIELDS) == 0U) {
+    instance->madam_sltime = value;
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);
@@ -924,6 +974,175 @@ static uint32_t nz_flags(uint32_t value) {
          (value & UINT32_C(0x80000000));
 }
 
+static machine_status execute_data_processing(machine *instance, uint32_t word,
+                                              uint32_t instruction_address) {
+  uint32_t next_pc = instruction_address + UINT32_C(4);
+  uint32_t opcode = (word >> 21U) & UINT32_C(15);
+  unsigned register_n = (unsigned)((word >> 16U) & UINT32_C(15));
+  unsigned destination = (unsigned)((word >> 12U) & UINT32_C(15));
+  int immediate = (word & UINT32_C(0x02000000)) != UINT32_C(0);
+  int writes_flags = (word & UINT32_C(0x00100000)) != UINT32_C(0);
+  int is_subtract = opcode == UINT32_C(2) || opcode == UINT32_C(10);
+  uint32_t operand2;
+  uint32_t left;
+  uint32_t result;
+  if (immediate) {
+    operand2 = rotate_right(word & UINT32_C(0xff),
+                            (unsigned)((word >> 8U) & UINT32_C(15)) * 2U);
+  } else {
+    unsigned source = (unsigned)(word & UINT32_C(15));
+    if ((word & UINT32_C(0xff0)) != UINT32_C(0) || source == 15U ||
+        register_n == 15U || destination == 15U) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    operand2 = instance->registers[source];
+  }
+  left = register_value(instance, register_n, instruction_address);
+  if (opcode == UINT32_C(13) && writes_flags != 0) {
+    return MACHINE_STATUS_UNSUPPORTED;
+  }
+  switch (opcode) {
+  case UINT32_C(0):
+    if (writes_flags != 0 || register_n == 15U || destination == 15U) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    result = left & operand2;
+    break;
+  case UINT32_C(2):
+    result = left - operand2;
+    break;
+  case UINT32_C(4):
+    result = left + operand2;
+    break;
+  case UINT32_C(8):
+    result = left & operand2;
+    writes_flags = 1;
+    break;
+  case UINT32_C(10):
+    if (writes_flags == 0 || destination != 0U) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    result = left - operand2;
+    break;
+  case UINT32_C(13):
+    if (register_n != 0U) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    result = operand2;
+    break;
+  case UINT32_C(14):
+    if (writes_flags != 0) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    result = left & ~operand2;
+    break;
+  default:
+    return MACHINE_STATUS_UNSUPPORTED;
+  }
+  if (writes_flags != 0) {
+    instance->cpsr_flags = nz_flags(result);
+    if (is_subtract != 0 && left >= operand2) {
+      instance->cpsr_flags |= UINT32_C(0x20000000);
+    }
+  }
+  if (opcode != UINT32_C(10) && opcode != UINT32_C(8)) {
+    if (destination == 15U) {
+      next_pc = result;
+    } else {
+      instance->registers[destination] = result;
+    }
+  }
+  instance->pc = next_pc;
+  return MACHINE_STATUS_OK;
+}
+
+/* Pre-indexed, incrementing LDR/STR and LDRB/STRB without writeback, with an
+   immediate or unshifted register offset. */
+static machine_status execute_single_transfer(
+    machine *instance, uint32_t word, uint32_t instruction_address,
+    uint64_t tick, machine_observer_fn observer, void *observer_context,
+    machine_stage *out_stage) {
+  uint32_t next_pc = instruction_address + UINT32_C(4);
+  unsigned register_offset = (unsigned)((word >> 25U) & UINT32_C(1));
+  unsigned load = (unsigned)((word >> 20U) & UINT32_C(1));
+  unsigned byte = (unsigned)((word >> 22U) & UINT32_C(1));
+  unsigned pre = (unsigned)((word >> 24U) & UINT32_C(1));
+  unsigned up = (unsigned)((word >> 23U) & UINT32_C(1));
+  unsigned writeback = (unsigned)((word >> 21U) & UINT32_C(1));
+  unsigned register_n = (unsigned)((word >> 16U) & UINT32_C(15));
+  unsigned destination = (unsigned)((word >> 12U) & UINT32_C(15));
+  uint32_t offset = word & UINT32_C(0xfff);
+  uint32_t address;
+  uint32_t value = UINT32_C(0);
+  machine_status access_status;
+  if (pre == 0U || up == 0U || writeback != 0U ||
+      (byte != 0U && destination == 15U) ||
+      (!load && (register_n == 15U || destination == 15U))) {
+    return MACHINE_STATUS_UNSUPPORTED;
+  }
+  if (register_offset != 0U) {
+    unsigned source = (unsigned)(word & UINT32_C(15));
+    if ((word & UINT32_C(0xff0)) != UINT32_C(0) || source == 15U) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    offset = instance->registers[source];
+  }
+  address = register_value(instance, register_n, instruction_address) + offset;
+  *out_stage = load != 0U ? MACHINE_STAGE_DATA_READ : MACHINE_STAGE_DATA_WRITE;
+  if (load != 0U) {
+    if (byte != 0U) {
+      uint8_t byte_value = UINT8_C(0);
+      access_status = read_byte_at(instance, address, &byte_value);
+      value = (uint32_t)byte_value;
+    } else {
+      access_status = read_word_at(instance, address, &value);
+    }
+    emit_event(observer, observer_context, MACHINE_EVENT_READ, tick,
+               instruction_address, address,
+               access_status == MACHINE_STATUS_OK ? value : UINT32_C(0),
+               access_status == MACHINE_STATUS_OK
+                   ? MACHINE_BUS_OK
+                   : (access_status == MACHINE_STATUS_DATA_UNALIGNED
+                          ? MACHINE_BUS_UNALIGNED
+                          : MACHINE_BUS_UNMAPPED),
+               instance->mapping, instance->mapping);
+    if (access_status != MACHINE_STATUS_OK) {
+      return access_status;
+    }
+    if (destination == 15U) {
+      next_pc = value;
+    } else {
+      instance->registers[destination] = value;
+    }
+  } else {
+    value = instance->registers[destination];
+    if (byte != 0U) {
+      machine_mapping previous = instance->mapping;
+      access_status = write_byte_at(instance, address, (uint8_t)value);
+      emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+                 instruction_address, address, value & UINT32_C(0xff),
+                 access_status == MACHINE_STATUS_OK
+                     ? MACHINE_BUS_OK
+                     : MACHINE_BUS_UNMAPPED,
+                 previous, previous);
+      if (instance->mapping != previous) {
+        emit_event(observer, observer_context, MACHINE_EVENT_MAPPING,
+                   tick, instruction_address, address, value & UINT32_C(0xff),
+                   MACHINE_BUS_OK, previous, instance->mapping);
+      }
+    } else {
+      access_status = write_word_at(instance, address, value, observer,
+                                    observer_context, tick,
+                                    instruction_address);
+    }
+    if (access_status != MACHINE_STATUS_OK) {
+      return access_status;
+    }
+  }
+  instance->pc = next_pc;
+  return MACHINE_STATUS_OK;
+}
+
 static machine_status execute_instruction(machine *instance, uint32_t word,
                                           uint32_t instruction_address,
                                           uint64_t tick,
@@ -932,33 +1151,21 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
                                           machine_stage *out_stage) {
   uint32_t next_pc = instruction_address + UINT32_C(4);
   uint32_t condition = word >> 28U;
-  uint32_t opcode;
-  unsigned register_n;
   unsigned destination;
-  uint32_t operand2;
-  uint32_t left;
   uint32_t result;
-  int writes_flags;
-  int is_subtract;
   *out_stage = MACHINE_STAGE_DECODE;
   if (condition == UINT32_C(0xf)) {
     return MACHINE_STATUS_UNSUPPORTED;
   }
-
-  /* AL MOV Rd, Rm with LSL #0 and S clear. PC operands need separate rules. */
-  if ((word & UINT32_C(0xffff0ff0)) == UINT32_C(0xe1a00000)) {
-    unsigned source = (unsigned)(word & UINT32_C(0xf));
-    destination = (unsigned)((word >> 12U) & UINT32_C(0xf));
-    if (source == 15U || destination == 15U) {
-      return MACHINE_STATUS_UNSUPPORTED;
-    }
-    instance->registers[destination] = instance->registers[source];
+  /* A failed condition has no effect beyond advancing. */
+  if (!condition_passes(condition, instance->cpsr_flags)) {
     instance->pc = next_pc;
     return MACHINE_STATUS_OK;
   }
 
-  /* AL MOVS pc, lr restores the supervisor status and link address. */
-  if (word == UINT32_C(0xe1b0f00e)) {
+  /* The PSR transfer forms overlap data processing and are matched first. */
+  /* MOVS pc, lr restores the supervisor status and link address. */
+  if ((word & UINT32_C(0x0fffffff)) == UINT32_C(0x01b0f00e)) {
     if (!instance->spsr_svc_written ||
         (instance->spsr_svc & ~MACHINE_CPSR_FLAGS) != MACHINE_CPSR_RESET_CONTROL ||
         !aligned_word(instance->registers[14])) {
@@ -969,9 +1176,9 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     return MACHINE_STATUS_OK;
   }
 
-  /* AL MSR PSR, Rm. Only the live CPSR must retain the modeled reset
+  /* MSR PSR, Rm. Only the live CPSR must retain the modeled reset
      mode and interrupt masks. SPSR stores a separate value. */
-  if ((word & UINT32_C(0xffbffff0)) == UINT32_C(0xe129f000)) {
+  if ((word & UINT32_C(0x0fbffff0)) == UINT32_C(0x0129f000)) {
     unsigned source = (unsigned)(word & UINT32_C(0xf));
     if (source == 15U) {
       return MACHINE_STATUS_UNSUPPORTED;
@@ -993,8 +1200,8 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     return MACHINE_STATUS_OK;
   }
 
-  /* AL MRS Rd, SPSR. ARM60 leaves the saved status undefined at reset. */
-  if ((word & UINT32_C(0xffff0fff)) == UINT32_C(0xe14f0000)) {
+  /* MRS Rd, SPSR. ARM60 leaves the saved status undefined at reset. */
+  if ((word & UINT32_C(0x0fff0fff)) == UINT32_C(0x014f0000)) {
     destination = (unsigned)((word >> 12U) & UINT32_C(0xf));
     if (destination == 15U || !instance->spsr_svc_written) {
       return MACHINE_STATUS_UNSUPPORTED;
@@ -1004,143 +1211,12 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     return MACHINE_STATUS_OK;
   }
 
-  /* Data-processing immediate operations used by the authored device tests. */
-  if ((word & UINT32_C(0x0e000000)) == UINT32_C(0x02000000)) {
-    if (condition != UINT32_C(0xe)) {
-      return MACHINE_STATUS_UNSUPPORTED;
-    }
-    opcode = (word >> 21U) & UINT32_C(15);
-    register_n = (unsigned)((word >> 16U) & UINT32_C(15));
-    destination = (unsigned)((word >> 12U) & UINT32_C(15));
-    operand2 = rotate_right(word & UINT32_C(0xff),
-                             (unsigned)((word >> 8U) & UINT32_C(15)) * 2U);
-    left = register_value(instance, register_n, instruction_address);
-    writes_flags = (word & UINT32_C(0x00100000)) != UINT32_C(0);
-    if (opcode == UINT32_C(13) && writes_flags != 0) {
-      return MACHINE_STATUS_UNSUPPORTED;
-    }
-    is_subtract = opcode == UINT32_C(2) || opcode == UINT32_C(10);
-    switch (opcode) {
-    case UINT32_C(0):
-      if (writes_flags != 0 || register_n == 15U || destination == 15U) {
-        return MACHINE_STATUS_UNSUPPORTED;
-      }
-      result = left & operand2;
-      break;
-    case UINT32_C(2):
-    case UINT32_C(10):
-      result = left - operand2;
-      break;
-    case UINT32_C(4):
-      result = left + operand2;
-      break;
-    case UINT32_C(8):
-      result = left & operand2;
-      writes_flags = 1;
-      break;
-    case UINT32_C(13):
-      if (register_n != 0U) {
-        return MACHINE_STATUS_UNSUPPORTED;
-      }
-      result = operand2;
-      break;
-    default:
-      return MACHINE_STATUS_UNSUPPORTED;
-    }
-    if (writes_flags != 0) {
-      instance->cpsr_flags = nz_flags(result);
-      if (is_subtract != 0 && left >= operand2) {
-        instance->cpsr_flags |= UINT32_C(0x20000000);
-      }
-    }
-    if (opcode != UINT32_C(10) && opcode != UINT32_C(8)) {
-      if (destination == 15U) {
-        next_pc = result;
-      } else {
-        instance->registers[destination] = result;
-      }
-    }
-    instance->pc = next_pc;
-    return MACHINE_STATUS_OK;
+  if ((word & UINT32_C(0x0c000000)) == UINT32_C(0x00000000)) {
+    return execute_data_processing(instance, word, instruction_address);
   }
-
-  /* Immediate, incrementing pre-indexed LDR/STR and LDRB/STRB.
-     This subset leaves the base register unchanged. */
-  if ((word & UINT32_C(0x0c000000)) == UINT32_C(0x04000000) &&
-      (word & UINT32_C(0x02000000)) == UINT32_C(0)) {
-    unsigned load = (unsigned)((word >> 20U) & UINT32_C(1));
-    unsigned byte = (unsigned)((word >> 22U) & UINT32_C(1));
-    unsigned pre = (unsigned)((word >> 24U) & UINT32_C(1));
-    unsigned up = (unsigned)((word >> 23U) & UINT32_C(1));
-    unsigned writeback = (unsigned)((word >> 21U) & UINT32_C(1));
-    register_n = (unsigned)((word >> 16U) & UINT32_C(15));
-    destination = (unsigned)((word >> 12U) & UINT32_C(15));
-    left = register_value(instance, register_n, instruction_address);
-    operand2 = word & UINT32_C(0xfff);
-    if (condition != UINT32_C(0xe) || pre == 0U || up == 0U ||
-        writeback != 0U || (byte != 0U && destination == 15U) ||
-        (!load && (register_n == 15U || destination == 15U))) {
-      return MACHINE_STATUS_UNSUPPORTED;
-    }
-    {
-      uint32_t address = left + operand2;
-      uint32_t value = UINT32_C(0);
-      machine_status access_status;
-      *out_stage = load != 0U ? MACHINE_STAGE_DATA_READ
-                              : MACHINE_STAGE_DATA_WRITE;
-      if (load != 0U) {
-        if (byte != 0U) {
-          uint8_t byte_value = UINT8_C(0);
-          access_status = read_byte_at(instance, address, &byte_value);
-          value = (uint32_t)byte_value;
-        } else {
-          access_status = read_word_at(instance, address, &value);
-        }
-        emit_event(observer, observer_context, MACHINE_EVENT_READ, tick,
-                   instruction_address, address,
-                   access_status == MACHINE_STATUS_OK ? value : UINT32_C(0),
-                   access_status == MACHINE_STATUS_OK
-                       ? MACHINE_BUS_OK
-                       : (access_status == MACHINE_STATUS_DATA_UNALIGNED
-                              ? MACHINE_BUS_UNALIGNED
-                              : MACHINE_BUS_UNMAPPED),
-                   instance->mapping, instance->mapping);
-        if (access_status != MACHINE_STATUS_OK) {
-          return access_status;
-        }
-        if (destination == 15U) {
-          next_pc = value;
-        } else {
-          instance->registers[destination] = value;
-        }
-      } else {
-        value = instance->registers[destination];
-        if (byte != 0U) {
-          machine_mapping previous = instance->mapping;
-          access_status = write_byte_at(instance, address, (uint8_t)value);
-          emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
-                     instruction_address, address, value & UINT32_C(0xff),
-                     access_status == MACHINE_STATUS_OK
-                         ? MACHINE_BUS_OK
-                         : MACHINE_BUS_UNMAPPED,
-                     previous, previous);
-          if (instance->mapping != previous) {
-            emit_event(observer, observer_context, MACHINE_EVENT_MAPPING,
-                       tick, instruction_address, address, value & UINT32_C(0xff),
-                       MACHINE_BUS_OK, previous, instance->mapping);
-          }
-        } else {
-          access_status = write_word_at(instance, address, value, observer,
-                                        observer_context, tick,
-                                        instruction_address);
-        }
-        if (access_status != MACHINE_STATUS_OK) {
-          return access_status;
-        }
-      }
-    }
-    instance->pc = next_pc;
-    return MACHINE_STATUS_OK;
+  if ((word & UINT32_C(0x0c000000)) == UINT32_C(0x04000000)) {
+    return execute_single_transfer(instance, word, instruction_address, tick,
+                                   observer, observer_context, out_stage);
   }
 
   /* ARM branch with optional link. */
@@ -1149,10 +1225,6 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     int64_t signed_immediate;
     int64_t displacement;
     uint32_t branch_base;
-    if (!condition_passes(condition, instance->cpsr_flags)) {
-      instance->pc = next_pc;
-      return MACHINE_STATUS_OK;
-    }
     if ((word & UINT32_C(0x01000000)) != UINT32_C(0)) {
       instance->registers[14] = next_pc;
     }
@@ -1170,12 +1242,6 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     }
     instance->pc = next_pc;
     return MACHINE_STATUS_OK;
-  }
-
-  /* Data-processing register/immediate MOV and immediate load/store forms
-     above cover the only accepted guest subset. */
-  if (condition != UINT32_C(0xe)) {
-    return MACHINE_STATUS_UNSUPPORTED;
   }
 
   return MACHINE_STATUS_UNSUPPORTED;
