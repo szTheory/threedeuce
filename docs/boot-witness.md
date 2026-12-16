@@ -79,6 +79,11 @@ reads return the power-on latch. Writing zero clears it. Writing one can
 preserve it, and a cold reset can reassert it. Other command bits remain
 unsupported. See the [Opera hardware address specification](https://3dodev.com/_media/documentation/hardware/opera/opera_-_hardware_addresses_1993-10-20_.pdf#page=23).
 
+Supervisor word writes to MADAMREV at `0x03300000` are diagnostic strobes.
+The bus observer reports the write and the device state is preserved. The
+revision read and adjacent system-control behavior remain outside this slice.
+See the [MADAM register specification](https://3dodev.com/_media/documentation/hardware/opera/opera_-_hardware_addresses_1993-10-20_.pdf#page=8).
+
 Other conditions, instruction encodings, register/writeback forms, unaligned
 accesses, unsupported or unbacked addresses, exceptions, and device behavior
 stop at the first attempted instruction. Every attempted instruction counts

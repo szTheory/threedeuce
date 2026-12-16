@@ -530,6 +530,42 @@ static void test_clio_power_on_latch(void) {
   machine_destroy(instance);
 }
 
+static void test_madam_revision_diagnostic_write(void) {
+  machine *instance = NULL;
+  uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, 1U);
+  machine_stop stop;
+  event_log log = {0};
+  const machine_event *write;
+
+  REQUIRE(image != NULL, "MADAM diagnostic fixture allocation");
+  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK, "MADAM machine");
+  if (image == NULL || instance == NULL) {
+    free(image);
+    machine_destroy(instance);
+    return;
+  }
+  put_be32(image, 0U, UINT32_C(0xe59f1008));  /* LDR r1, [pc, #8]. */
+  put_be32(image, 4U, UINT32_C(0xe3a020a5));  /* MOV r2, #0xa5. */
+  put_be32(image, 8U, UINT32_C(0xe5812000));  /* STR r2, [r1]. */
+  put_be32(image, 12U, UINT32_C(0xe5812004)); /* STR r2, [r1, #4]. */
+  put_be32(image, 16U, UINT32_C(0x03300000));
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "MADAM diagnostic fixture admission");
+  REQUIRE(machine_advance(instance, 4U, observe, &log, &stop) ==
+              MACHINE_STATUS_DATA_UNMAPPED &&
+              stop.stage == MACHINE_STAGE_DATA_WRITE && stop.cpu_address == 12U,
+          "only the revision diagnostic write succeeds");
+  write = find_event(&log, MACHINE_EVENT_WRITE, 0U);
+  REQUIRE(write != NULL && write->address == UINT32_C(0x03300000) &&
+              write->value == UINT32_C(0xa5) && write->bus_status == MACHINE_BUS_OK,
+          "the diagnostic write is observable as a successful bus transfer");
+  REQUIRE(machine_current_mapping(instance) == MACHINE_MAPPING_LOW_ROM,
+          "MADAM diagnostic write does not change the low mapping");
+  free(image);
+  machine_destroy(instance);
+}
+
 static void test_first_stops_and_budgets(void) {
   machine *instance = NULL;
   uint8_t *generated;
@@ -959,6 +995,7 @@ int main(int argc, char **argv) {
   test_cpsr_write_preserves_reset_control();
   test_supervisor_saved_status();
   test_clio_power_on_latch();
+  test_madam_revision_diagnostic_write();
   test_first_stops_and_budgets();
   test_mapping_sensitive_negative();
   test_upper_low_window_write();

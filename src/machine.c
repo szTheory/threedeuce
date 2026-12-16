@@ -9,6 +9,7 @@
 #define MACHINE_CPSR_FLAGS UINT32_C(0xf0000000)
 #define MACHINE_CPSR_RESET_CONTROL UINT32_C(0x000000d3)
 #define MACHINE_PSR_DEFINED_BITS UINT32_C(0xf00000df)
+#define MACHINE_MADAM_REVISION UINT32_C(0x03300000)
 #define MACHINE_MADAM_XBUS_ADDR UINT32_C(0x03300540)
 #define MACHINE_MADAM_XBUS_LENGTH UINT32_C(0x03300544)
 #define MACHINE_MADAM_PBUS_DEST UINT32_C(0x03300570)
@@ -337,6 +338,13 @@ static machine_status write_word_at(machine *instance, uint32_t address,
     instance->pbus_destination = value;
     instance->pbus_destination_written = 1;
     instance->pbus_armed = 0;
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  /* Supervisor word writes to the revision register are diagnostic strobes. */
+  if (address == MACHINE_MADAM_REVISION) {
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);
