@@ -3835,6 +3835,220 @@ static void test_block_forms(machine *instance, uint8_t *image) {
   }
 }
 
+/* Where the user bank loads read their words. */
+#define BANK_DATA UINT32_C(0x00000a00)
+
+/* A value of its own for every register and every loading mode. */
+static uint32_t bank_word(size_t slot, unsigned number) {
+  return UINT32_C(0xa5000000) | ((uint32_t)(slot + 1U) << 8U) | number;
+}
+
+/* Every privileged mode still holds what emit_seed gave it. r8 to r12 are the
+   loaded words wherever the loading mode shares them with user mode. */
+static int privileged_kept(const machine *instance, size_t mode, size_t slot,
+                           uint32_t link) {
+  int okay =
+      reg(instance, 13U) == 0x10U + (uint32_t)mode &&
+      reg(instance, 14U) == (mode == slot ? link : 0x20U + (uint32_t)mode);
+  unsigned number;
+  for (number = 8U; number <= 12U; number += 1U) {
+    okay &= reg(instance, number) ==
+            (mode == FIQ_SLOT ? 0x40U + number : bank_word(slot, number));
+  }
+  return okay;
+}
+
+/* From each privileged mode: load r0 to r14 of the user bank, return into user
+   mode and read them there. */
+static void test_user_bank_load_modes(machine *instance, uint8_t *image) {
+  size_t slot;
+  for (slot = 0U; slot < PRIVILEGED_MODES; slot += 1U) {
+    program code;
+    uint32_t visits[PRIVILEGED_MODES];
+    uint32_t link;
+    uint32_t target;
+    size_t mode;
+    unsigned number;
+    int okay;
+
+    start_program(&code, image);
+    emit_seed(&code);
+    emit_mode(&code, privileged[slot]);
+    emit_load(&code, 1U, 0xa0000010U);
+    (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+    link = code.pool; /* The return target, filled in below. */
+    emit_load(&code, 14U, 0U);
+    emit_load(&code, 2U, BANK_DATA);
+    (void)emit(&code, UINT32_C(0xe8d27fff)); /* LDMIA r2, {r0-r14}^. */
+    (void)emit(&code, UINT32_C(0xe1a00000)); /* MOV r0, r0. */
+    for (mode = 0U; mode < PRIVILEGED_MODES; mode += 1U) {
+      emit_mode(&code, privileged[mode]);
+      visits[mode] = code.at;
+    }
+    emit_mode(&code, privileged[slot]);
+    (void)emit(&code, UINT32_C(0xe1b0f00e)); /* MOVS pc, lr. */
+    target = code.at;
+    (void)emit(&code, UINT32_C(0xe10f0000)); /* MRS r0, CPSR. */
+    put_be32(image, link, target);
+    for (number = 0U; number < 15U; number += 1U) {
+      put_be32(image, BANK_DATA + number * 4U, bank_word(slot, number));
+    }
+    load_fixture(instance, image);
+
+    for (mode = 0U; mode < PRIVILEGED_MODES; mode += 1U) {
+      run_to(instance, visits[mode]);
+      REQUIRE(privileged_kept(instance, mode, slot, target),
+              "a user bank load leaves every privileged register");
+    }
+    run_to(instance, visits[PRIVILEGED_MODES - 1U] + 4U);
+    {
+      machine_stop stop;
+      REQUIRE(machine_advance(instance, 1U, NULL, NULL, &stop) ==
+                      MACHINE_STATUS_BUDGET &&
+                  stop.cpu_address == target,
+              "the return reaches its target");
+    }
+    okay = 1;
+    for (number = 0U; number < 15U; number += 1U) {
+      okay &= reg(instance, number) == bank_word(slot, number);
+    }
+    REQUIRE(okay, "user mode reads the loaded user registers");
+    run_to(instance, target + 4U);
+    REQUIRE(reg(instance, 0U) == 0xa0000010U,
+            "user mode reads the returned status");
+  }
+}
+
+/* The four addressing forms, with the base outside and inside the list. */
+static void test_user_bank_load_forms(machine *instance, uint8_t *image) {
+  static const struct {
+    uint32_t word; /* With an empty list. */
+    int32_t first; /* The lowest word of a two register and of a three */
+    int32_t wide;  /* register transfer, from the base. */
+  } forms[] = {
+      {0xe8d20000U, 0, 0},    /* IA. */
+      {0xe9d20000U, 4, 4},    /* IB. */
+      {0xe8520000U, -4, -8},  /* DA. */
+      {0xe9520000U, -8, -12}, /* DB. */
+  };
+  const uint32_t base = BANK_DATA + 0x20U;
+  size_t index;
+  unsigned listed;
+  for (index = 0U; index < COUNT_OF(forms); index += 1U) {
+    for (listed = 0U; listed < 2U; listed += 1U) {
+      program code;
+      uint32_t link;
+      uint32_t target;
+      uint32_t lowest =
+          base + (uint32_t)(listed != 0U ? forms[index].wide
+                                         : forms[index].first);
+      uint32_t word;
+      int okay;
+
+      start_program(&code, image);
+      emit_mov(&code, 13U, 0x55U);
+      emit_load(&code, 1U, 0x10U);
+      (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+      link = code.pool;
+      emit_load(&code, 14U, 0U);
+      emit_load(&code, 2U, base);
+      /* {r3, r13} or {r2, r3, r13}. */
+      (void)emit(&code, forms[index].word | (listed != 0U ? 0x200cU : 0x2008U));
+      (void)emit(&code, UINT32_C(0xe1a00000)); /* MOV r0, r0. */
+      (void)emit(&code, UINT32_C(0xe1b0f00e)); /* MOVS pc, lr. */
+      target = code.at;
+      put_be32(image, link, target);
+      for (word = 0U; word < 16U; word += 1U) {
+        put_be32(image, BANK_DATA + word * 4U, 0xb0000000U + word * 4U);
+      }
+      load_fixture(instance, image);
+      run_to(instance, target - 4U);
+      okay = reg(instance, 13U) == 0x55U;
+      {
+        machine_stop stop;
+        okay &= machine_advance(instance, 1U, NULL, NULL, &stop) ==
+                    MACHINE_STATUS_BUDGET &&
+                stop.cpu_address == target;
+      }
+      word = 0xb0000000U + (lowest - BANK_DATA);
+      if (listed != 0U) {
+        okay &= reg(instance, 2U) == word;
+        word += 4U;
+      } else {
+        okay &= reg(instance, 2U) == base;
+      }
+      okay &= reg(instance, 3U) == word && reg(instance, 13U) == word + 4U;
+      if (!okay) {
+        (void)fprintf(stderr, "form %u listed %u\n", (unsigned)index, listed);
+        REQUIRE(0, "each addressing form loads the user bank");
+      }
+    }
+  }
+}
+
+/* User mode has no S-bit load, and a failed read commits nothing. */
+static void test_user_bank_load_stops(machine *instance, uint8_t *image) {
+  program code;
+  uint32_t address;
+  event_log log;
+  machine_stop stop;
+  uint32_t before[16];
+  unsigned index;
+  int okay;
+
+  start_program(&code, image);
+  emit_load(&code, 2U, BANK_DATA);
+  emit_mode(&code, 0xd0U);
+  address = emit(&code, UINT32_C(0xe8d20018)); /* LDMIA r2, {r3, r4}^. */
+  put_be32(image, BANK_DATA, 1U);
+  put_be32(image, BANK_DATA + 4U, 2U);
+  load_fixture(instance, image);
+  require_refused(instance, address, 0xe8d20018U);
+  load_fixture(instance, image);
+  run_to(instance, address);
+  (void)memset(&log, 0, sizeof(log));
+  REQUIRE(machine_advance(instance, 1U, observe, &log, &stop) ==
+                  MACHINE_STATUS_UNSUPPORTED &&
+              count_kind(&log, MACHINE_EVENT_READ) == 0U &&
+              count_kind(&log, MACHINE_EVENT_WRITE) == 0U,
+          "a refused user mode load reads nothing");
+
+  /* The second word is the first unmapped one past VRAM. */
+  start_program(&code, image);
+  emit_mov(&code, 3U, 0x33U);
+  emit_mov(&code, 4U, 0x44U);
+  emit_load(&code, 2U, 0x002ffffcU);
+  address = emit(&code, UINT32_C(0xe8d20018));
+  load_fixture(instance, image);
+  run_to(instance, address);
+  for (index = 0U; index < 16U; index += 1U) {
+    before[index] = reg(instance, index);
+  }
+  (void)memset(&log, 0, sizeof(log));
+  okay = machine_advance(instance, 1U, observe, &log, &stop) ==
+             MACHINE_STATUS_DATA_UNMAPPED &&
+         stop.stage == MACHINE_STAGE_DATA_READ &&
+         count_kind(&log, MACHINE_EVENT_READ) == 2U;
+  for (index = 0U; index < 15U; index += 1U) {
+    okay &= reg(instance, index) == before[index];
+  }
+  REQUIRE(okay, "a failed user bank load changes no register");
+}
+
+static void test_user_bank_load(void) {
+  machine *instance;
+  uint8_t *image;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  test_user_bank_load_modes(instance, image);
+  test_user_bank_load_forms(instance, image);
+  test_user_bank_load_stops(instance, image);
+  free(image);
+  machine_destroy(instance);
+}
+
 static void test_refused_block_transfers(machine *instance, uint8_t *image) {
   static const uint32_t refused[] = {
       0xe8c00006U, /* STM with the S bit. */
@@ -3844,6 +4058,8 @@ static void test_refused_block_transfers(machine *instance, uint8_t *image) {
       0xe89f0006U, /* LDM with R15 as base. */
       0xe8800000U, /* STM of an empty list. */
       0xe8900000U, /* LDM of an empty list. */
+      0xe8df0006U, /* LDM with the S bit and R15 as base. */
+      0xe8d00000U, /* LDM with the S bit of an empty list. */
       0xe8a00003U, /* STM writeback with the base in the list. */
       0xe8b00003U, /* LDM writeback with the base in the list. */
   };
@@ -5581,6 +5797,90 @@ static void test_stored_registers(void) {
   machine_destroy(instance);
 }
 
+/* The fence words are stored and read back only. */
+enum { FENCE_WORDS = 4 };
+
+static const uint32_t fences[FENCE_WORDS] = {0x03300218U, 0x0330021cU,
+                                             0x03300238U, 0x0330023cU};
+
+static int fences_read(const machine *instance, const uint32_t *expected) {
+  unsigned index;
+  int okay = 1;
+  for (index = 0U; index < (unsigned)FENCE_WORDS; index += 1U) {
+    okay &= word_at(instance, fences[index]) == expected[index];
+  }
+  return okay;
+}
+
+static void test_fence_words(void) {
+  static const uint32_t zero[FENCE_WORDS] = {0U, 0U, 0U, 0U};
+  static const uint32_t ones[FENCE_WORDS] = {0xffffffffU, 0xffffffffU,
+                                             0xffffffffU, 0xffffffffU};
+  static const uint32_t pattern[FENCE_WORDS] = {0x00200100U, 0x00200ffcU,
+                                                0x5aa5c33cU, 0x80000001U};
+  static const uint32_t neighbours[] = {0x03300214U, 0x03300220U,
+                                        0x03300234U, 0x03300240U};
+  machine *instance;
+  machine *other = NULL;
+  uint8_t *image;
+  guest_op ops[2 * FENCE_WORDS + 1];
+  size_t index;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  for (index = 0U; index < (size_t)FENCE_WORDS; index += 1U) {
+    ops[index] = (guest_op){OP_STR, fences[index], 0xffffffffU};
+    ops[index + FENCE_WORDS] =
+        (guest_op){OP_STR, fences[index], pattern[index]};
+  }
+  /* Inside the range the first pair of values names. */
+  ops[2 * FENCE_WORDS] = (guest_op){OP_STR, 0x00200104U, 0xfeedfaceU};
+  REQUIRE(machine_create(&other) == MACHINE_STATUS_OK,
+          "second fence machine");
+  if (other != NULL) {
+    build_access_image(image, ops, COUNT_OF(ops));
+    load_fixture(instance, image);
+    load_fixture(other, image);
+    REQUIRE(fences_read(instance, zero), "every fence word resets to zero");
+    run_ops(instance, image, ops, FENCE_WORDS);
+    REQUIRE(fences_read(instance, ones), "a fence word holds a full word");
+    run_ops(instance, image, ops, COUNT_OF(ops));
+    REQUIRE(fences_read(instance, pattern), "the fence words do not alias");
+    REQUIRE(word_at(instance, 0x00200104U) == 0xfeedfaceU,
+            "a fence word protects nothing");
+    REQUIRE(fences_read(other, zero),
+            "fence words are private to one instance");
+    REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK &&
+                fences_read(instance, zero),
+            "a reset clears every fence word");
+    run_ops(instance, image, ops, COUNT_OF(ops));
+    load_fixture(instance, image);
+    REQUIRE(fences_read(instance, zero), "a reload clears every fence word");
+    machine_destroy(other);
+  }
+  for (index = 0U; index < (size_t)FENCE_WORDS; index += 1U) {
+    require_word_stops(instance, image,
+                       (guest_op){OP_LDRB(4), fences[index], 0U},
+                       MACHINE_STAGE_DATA_READ);
+    require_byte_store_keeps(instance, image, fences[index], fences[index],
+                             BYTE_SEED);
+    require_word_stops(instance, image,
+                       (guest_op){OP_STM3, fences[index], 0U},
+                       MACHINE_STAGE_DATA_WRITE);
+  }
+  for (index = 0U; index < COUNT_OF(neighbours); index += 1U) {
+    require_word_stops(instance, image,
+                       (guest_op){OP_LDR(4), neighbours[index], 0U},
+                       MACHINE_STAGE_DATA_READ);
+    require_word_stops(instance, image,
+                       (guest_op){OP_STR, neighbours[index], 0U},
+                       MACHINE_STAGE_DATA_WRITE);
+  }
+  free(image);
+  machine_destroy(instance);
+}
+
 static void test_stub_devices(void) {
   machine *instance;
   uint8_t *image;
@@ -5998,6 +6298,7 @@ int main(int argc, char **argv) {
   test_mode_switch_path();
   test_kernel_create_path();
   test_operator_path();
+  test_user_bank_load();
   test_processor_modes();
   test_saved_status_banks();
   test_aligned_pc_writes();
@@ -6011,6 +6312,7 @@ int main(int argc, char **argv) {
   test_memory_configuration();
   test_stub_devices();
   test_stored_registers();
+  test_fence_words();
   test_clio_set_clear();
   test_refused_access_widths();
   test_decoder_sweep();
