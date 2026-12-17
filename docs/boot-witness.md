@@ -114,14 +114,23 @@ Block data transfer covers `LDM` and `STM`:
   twelve.
 - Without writeback the base may be in the list: a load takes the memory value
   and a store writes the original base.
-- One S-bit form is accepted: a load from a privileged mode with R15 not in
-  the list and no writeback. It loads the listed registers of the user bank
-  instead of the current mode's. The base comes from the current mode. The
-  data sheet warns against reading a banked register in the following cycle;
-  that hazard is neither modelled nor refused.
-- Refused at decode: `STM` with the S bit; `LDM` with the S bit that has
-  writeback, lists R15 or runs in user mode; R15 as base; an empty list; and
-  writeback with the base in the list.
+- Two S-bit forms are accepted, both loads from a privileged mode. With R15 not
+  in the list and no writeback, the user-bank load writes the listed registers
+  of the user bank instead of the current mode's. The base comes from the
+  current mode. The data sheet warns against reading a banked register in the
+  following cycle; that hazard is neither modelled nor refused.
+- With R15 in the list, the load is an exception return, with or without
+  writeback. It loads the current mode's registers. All words are read first,
+  then the base is written back in the current mode, then the flags, control
+  byte and mode are restored from the current saved status, and execution
+  continues at the loaded R15. The data sheet does not settle whether
+  writeback comes before the mode change, so that order is an assumption.
+- Refused at decode: `STM` with the S bit; `LDM` with the S bit in user mode;
+  a user-bank load with writeback; a return whose current mode has no written
+  saved status, or whose saved status names an unmodelled mode; R15 as base;
+  an empty list; and writeback with the base in the list. No guest can create
+  a saved status with an unmodelled mode, so that one refusal is untested; the
+  owner waived a direct control.
 - Partial transfers fail closed, which is a modeling choice. A load commits
   registers only after every word was read. A store classifies every word
   before the first write, so a failing word leaves memory, registers and the
@@ -167,9 +176,14 @@ Other supported forms:
 - These edge rules are unmeasured choices: a control-only write ignoring bits
   31:8, user mode ignoring an invalid control field, and the refusal of a
   partial first SPSR write.
-- `MOVS pc, lr` can enter user mode, where the user bank registers and the
-  restored status are read. Nothing returns from user mode until exception
-  entry exists, so no round trip is claimed.
+- `SWI` is taken when its condition passes, and its comment field is ignored.
+  The address of the following instruction goes to the supervisor R14 and the
+  whole status to the supervisor saved status. The mode becomes supervisor and
+  IRQ is disabled; the F bit and the flags are unchanged. Execution continues
+  at vector `0x00000008`. It takes one tick and makes no data access. From
+  supervisor mode it overwrites that mode's R14 and saved status.
+- `MOVS pc, lr` can enter user mode, and `SWI` with an `LDM` return makes the
+  round trip from user mode to supervisor mode and back.
 - Every PC write is word-aligned by dropping bits 1:0. This is inferred from
   data sheet section 3.3 and the memory interface description, which do not
   state it. It settles the v0.2 review item on unaligned branch targets.
@@ -339,8 +353,10 @@ The model has these open limits:
   software interrupt. That shows the addresses were reached, not that the
   operator task works or that any device matches a board.
 - The store that triggers the remap is discarded.
-- Swap, software interrupt, `STM` with the S bit and the other refused S-bit
-  forms of `LDM` stop at decode. No exception or interrupt is entered.
+- Swap, `STM` with the S bit (the user-bank store) and the refused S-bit forms
+  of `LDM` stop at decode. Software interrupt is the only exception modelled:
+  data abort and FIQ are not entered, a failed access stops the machine, and no
+  hardware interrupt is delivered.
 
 Other instruction encodings, unaligned
 data accesses, unsupported or unbacked addresses, and unsupported device
@@ -472,7 +488,8 @@ use this bounded procedure:
    budget is distinct from either host result. Line-buffered milestone output
    remains available if the host alarm fires. The trace includes only fetch,
    remap, successful post-remap fetch, DRAM entry, kernel image, entry and C
-   entry, operator creation, operator entry and operator code in user mode, the
+   entry, operator creation, operator entry and operator code in user mode,
+   software interrupt vector and return, the
    processor mode on the checkpoint lines, faulting data address with its
    direction and width,
    the memory configuration value after a DRAM entry, guest-work and first-stop fields; it
@@ -548,7 +565,8 @@ from static reading of where the kernel creates the operator task. The line is
 an address report: it does not show that a task was built.
 
 The `kernel-image`, `kernel-entry`, `kernel-c-entry`, `operator-create`,
-`operator-entry` and `operator-code` lines end with `mode=`, the processor mode
+`operator-entry`, `operator-code`, `swi-vector` and `swi-return` lines end with
+`mode=`, the processor mode
 of the fetch in hexadecimal (`13` is supervisor, `10` is user). An
 `operator-entry` line reports the first successful user-mode DRAM fetch of
 `0x00020000` after `kernel-c-entry`. An `operator-code` line reports the first
@@ -558,6 +576,15 @@ Both addresses come from static reading. The `operator-entry` and
 `operator-code` lines report fetches at those addresses in user mode and print
 even over zeroed memory, so they do not show what code is there. Nor do they
 show that the operator task works.
+
+A `swi-vector` line reports the first successful supervisor-mode DRAM fetch of
+`0x00000008` after `operator-code`. It relies on software interrupt being the
+only exception the model enters: after a user-mode fetch, nothing else leads to
+supervisor mode. A `swi-return` line reports the first successful user-mode DRAM
+fetch of `0x00020a30` after `swi-vector`. That address comes from static
+reading. Each line prints at most once, and a fetch that misses a condition
+does not use up the line. They report fetches only: they do not show that the
+kernel handler works or did the right thing.
 
 The first-stop tick is the zero-based attempted instruction where a guest
 fault occurs. `guest-work attempted` is the total attempt count, including a
