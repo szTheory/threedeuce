@@ -286,8 +286,8 @@ The model has these open limits:
   No board was measured. SLTime has no timing effect.
 - Reads of the high part of the low overlay are refused. In the SVF range only
   the SPORT accesses above and the two refresh reads are accepted.
-- No supplied firmware has been run with the devices or trace lines in this
-  section and the one above.
+- Supplied-firmware traces exercise the devices above up to the unpacked
+  kernel entry. That shows the guest accepts them, not that they match a board.
 - The store that triggers the remap is discarded.
 - Multiply, swap, exceptions and `LDM`/`STM` with the S bit stop at decode.
 
