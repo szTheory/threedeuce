@@ -348,10 +348,11 @@ The model has these open limits:
   No board was measured. SLTime has no timing effect.
 - Reads of the high part of the low overlay are refused. In the SVF range only
   the SPORT accesses above and the two refresh reads are accepted.
-- Supplied-firmware traces continue past operator task creation to user-mode
-  fetches at the operator entry and then at its unpacked code, and stop on a
-  software interrupt. That shows the addresses were reached, not that the
-  operator task works or that any device matches a board.
+- Supplied-firmware traces continue past operator task creation to the operator
+  task's first software interrupt and its return to user mode, and stop on a
+  word read of a device address the machine does not map. That shows the
+  addresses were reached, not that the kernel handler or the operator task
+  works or that any device matches a board.
 - The store that triggers the remap is discarded.
 - Swap, `STM` with the S bit (the user-bank store) and the refused S-bit forms
   of `LDM` stop at decode. Software interrupt is the only exception modelled:
