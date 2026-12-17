@@ -8,7 +8,8 @@
    and the estimated total to the kernel entry is about 2.8 to 3.7 million.
    The cap still bounds a stuck line poll to under 50 guest fields. */
 #define TRACE_BUDGET UINT64_C(10000000)
-/* Where the unpacked image starts, and the last word of its header. */
+/* Where the unpacked image starts, and the last word of its four-word
+   header. */
 #define TRACE_KERNEL_IMAGE UINT32_C(0x00010000)
 #define TRACE_KERNEL_HEADER_EXIT UINT32_C(0x0001000c)
 
@@ -19,7 +20,9 @@ typedef struct trace_state {
   int post_remap_fetch_seen;
   int dram_entry_seen;
   int kernel_image_seen;
-  int kernel_header_exit_seen;
+  /* The header word expected next, or 0 before the image start. */
+  uint32_t kernel_header_next;
+  int kernel_header_done;
   int kernel_entry_pending;
   int data_fault_seen;
   uint32_t data_fault_address;
@@ -41,7 +44,9 @@ static const char *bus_name(machine_bus_status status) {
 }
 
 /* The entry is whatever DRAM fetch follows the header's last word, the first
-   time that word is fetched. Only addresses and ticks are printed. */
+   time the four header words are fetched in order. Other fetches between them
+   are calls out of the header and do not count. Each fetch of the image start
+   begins the order again. Only addresses and ticks are printed. */
 static void trace_kernel(trace_state *state, const machine_event *event) {
   int from_dram;
   if (event->kind != MACHINE_EVENT_FETCH) {
@@ -58,15 +63,21 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
   if (!from_dram) {
     return;
   }
-  if (!state->kernel_image_seen && event->address == TRACE_KERNEL_IMAGE) {
-    state->kernel_image_seen = 1;
-    (void)printf("kernel-image tick=%" PRIu64 " address=%08" PRIx32 "\n",
-                 event->tick, event->address);
-  }
-  if (state->kernel_image_seen && !state->kernel_header_exit_seen &&
-      event->address == TRACE_KERNEL_HEADER_EXIT) {
-    state->kernel_header_exit_seen = 1;
-    state->kernel_entry_pending = 1;
+  if (event->address == TRACE_KERNEL_IMAGE) {
+    if (!state->kernel_image_seen) {
+      state->kernel_image_seen = 1;
+      (void)printf("kernel-image tick=%" PRIu64 " address=%08" PRIx32 "\n",
+                   event->tick, event->address);
+    }
+    state->kernel_header_next = TRACE_KERNEL_IMAGE + 4U;
+  } else if (!state->kernel_header_done && state->kernel_header_next != 0U &&
+             event->address == state->kernel_header_next) {
+    if (event->address == TRACE_KERNEL_HEADER_EXIT) {
+      state->kernel_header_done = 1;
+      state->kernel_entry_pending = 1;
+    } else {
+      state->kernel_header_next += 4U;
+    }
   }
 }
 

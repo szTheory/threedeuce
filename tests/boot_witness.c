@@ -1526,8 +1526,39 @@ typedef enum kernel_variant {
   KERNEL_BYPASS,
   KERNEL_VRAM,
   KERNEL_ROM,
-  KERNEL_TWICE
+  KERNEL_TWICE,
+  KERNEL_CALLS,
+  KERNEL_SKIP,
+  KERNEL_SKIP_FIRST,
+  KERNEL_SKIP_SECOND,
+  KERNEL_STALE
 } kernel_variant;
+
+typedef struct kernel_patch {
+  uint32_t address;
+  uint32_t word;
+} kernel_patch;
+
+/* Replace the final jump with a ROM routine at offset 0x200 that stores each
+   word and then enters the header. It adds one tick and three per word. */
+static void patch_kernel(uint8_t *image, const kernel_patch *patches,
+                         size_t count) {
+  uint32_t offset = 0x200U;
+  size_t index;
+  put_be32(image, 0x90U, UINT32_C(0xea00005a)); /* B 0x03000200. */
+  for (index = 0U; index < count; index += 1U) {
+    uint32_t pool = 0x300U + (uint32_t)index * 8U;
+    put_be32(image, pool, patches[index].word);
+    put_be32(image, pool + 4U, patches[index].address);
+    /* LDR r1, =word; LDR r11, =address; STR r1, [r11]. */
+    put_be32(image, offset, UINT32_C(0xe59f1000) | (pool - offset - 8U));
+    put_be32(image, offset + 4U,
+             UINT32_C(0xe59fb000) | (pool + 4U - offset - 12U));
+    put_be32(image, offset + 8U, UINT32_C(0xe58b1000));
+    offset += 12U;
+  }
+  put_be32(image, offset, UINT32_C(0xe3a0f801)); /* MOV pc, #0x00010000. */
+}
 
 static void build_kernel_image(uint8_t *image, kernel_variant variant) {
   static const uint32_t program[] = {
@@ -1598,6 +1629,48 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
   if (variant == KERNEL_TWICE) {
     /* The target branches back to the header for ever. */
     put_be32(image, 0x34U, UINT32_C(0xe59f2090)); /* LDR r2, =B header. */
+  }
+  if (variant == KERNEL_CALLS) {
+    /* Each of the first three header words calls a routine that returns. */
+    static const kernel_patch patches[] = {
+        {0x00010000U, 0xeb00007eU}, /* BL 0x00010200. */
+        {0x00010004U, 0xeb00007dU}, /* BL 0x00010200. */
+        {0x00010008U, 0xeb00007cU}, /* BL 0x00010200. */
+        {0x00010200U, 0xe1a0f00eU}, /* MOV pc, lr. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
+  if (variant == KERNEL_SKIP) {
+    /* The image start leaves the header and returns to its last word. */
+    static const kernel_patch patches[] = {
+        {0x00010000U, 0xea000046U}, /* B 0x00010120. */
+        {0x00010120U, 0xeaffffb9U}, /* B 0x0001000c. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
+  if (variant == KERNEL_SKIP_FIRST) {
+    static const kernel_patch patches[] = {
+        {0x00010000U, 0xea000000U}, /* B 0x00010008. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
+  if (variant == KERNEL_SKIP_SECOND) {
+    static const kernel_patch patches[] = {
+        {0x00010004U, 0xea000000U}, /* B 0x0001000c. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
+  if (variant == KERNEL_STALE) {
+    /* A first pass reaches 0x00010008; the second goes straight from the
+       image start to the last header word. */
+    static const kernel_patch patches[] = {
+        {0x00010008U, 0xea00007cU}, /* B 0x00010200. */
+        {0x00010200U, 0xe59f1004U}, /* LDR r1, [pc, #4]. */
+        {0x00010204U, 0xe58a1000U}, /* STR r1, [r10]. */
+        {0x00010208U, 0xe1a0f00aU}, /* MOV pc, r10. */
+        {0x0001020cU, 0xea000001U}, /* B 0x0001000c, as stored at 0x10000. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
   }
   put_be32(image, 0xc0U, UINT32_C(0xe1a00000)); /* MOV r0, r0. */
   put_be32(image, 0xc4U, header_exit);
@@ -4241,6 +4314,26 @@ int main(int argc, char **argv) {
     return export_kernel_fixture(argv[2], KERNEL_TWICE) ? EXIT_SUCCESS
                                                       : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-calls") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_CALLS) ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-skip") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_SKIP) ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-skip-first") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_SKIP_FIRST) ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-skip-second") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_SKIP_SECOND) ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-stale") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_STALE) ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE;
+  }
   if (argc != 1) {
     (void)fprintf(stderr,
                   "usage: boot_witness [--write-fixture PATH|--write-short PATH|"
@@ -4251,7 +4344,10 @@ int main(int argc, char **argv) {
                   "--write-vram-entry PATH|--write-kernel-entry PATH|"
                   "--write-kernel-other PATH|--write-kernel-bypass PATH|"
                   "--write-kernel-vram PATH|--write-kernel-rom PATH|"
-                  "--write-kernel-twice PATH]\n");
+                  "--write-kernel-twice PATH|--write-kernel-calls PATH|"
+                  "--write-kernel-skip PATH|--write-kernel-skip-first PATH|"
+                  "--write-kernel-skip-second PATH|"
+                  "--write-kernel-stale PATH]\n");
     return EXIT_FAILURE;
   }
 

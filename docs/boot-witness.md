@@ -398,12 +398,17 @@ line gives the address of the last refused data access, just before a
 `first-stop` in a data stage. Neither line carries instruction or data words.
 
 A `kernel-image` line reports the first successful DRAM fetch of
-`0x00010000`, where the unpacked image starts. After it, the first successful
-DRAM fetch of `0x0001000c`, the last word of the image header, arms one check:
-if the very next fetch is a successful DRAM fetch, a `kernel-entry` line
-reports its tick and address. The address is the one observed, never a fixed
-value, and each line prints at most once. A path that enters past
-`0x00010000`, or fetches outside DRAM, gets no line. These lines report
+`0x00010000`, where the unpacked image starts. A `kernel-entry` line needs the
+four header words fetched from DRAM in order: `0x00010000`, `0x00010004`,
+`0x00010008` and `0x0001000c`. Other fetches may come between them, so the
+header may call routines that return to it. Each fetch of `0x00010000` begins
+the order again, so words fetched in an earlier pass do not count. The fetch of
+`0x0001000c` that completes the order arms one check: if the very next fetch is
+a successful DRAM fetch, a `kernel-entry` line reports its tick and address.
+The address is the one observed, never a fixed value, and each line prints at
+most once. `kernel-image` may therefore belong to an earlier pass than
+`kernel-entry`. A path that leaves out a header word, or fetches outside DRAM
+right after the last one, gets no `kernel-entry` line. These lines report
 fetches. They do not prove that anything was unpacked, that the header or the
 target holds a kernel, or that any of it runs correctly: a guest that runs on
 through zeroed DRAM passes the same addresses and reports the entry
