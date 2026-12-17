@@ -10,6 +10,7 @@ operator-entry tick=8077 address=00020000 mode=10
 operator-code tick=8085 address=00020100 mode=10
 swi-vector tick=8096 address=00000008 mode=13
 swi-return tick=8103 address=00020a30 mode=10
+authored private-return tick=8115 address=00020a30
 authored private-instruction value=ee000000
 first-stop reason=unsupported stage=decode tick=8119 address=00020a4c
 guest-work attempted=8120

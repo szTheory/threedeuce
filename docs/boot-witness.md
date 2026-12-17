@@ -391,6 +391,7 @@ stores are refused for all of them. Cold reset and a load zero the stored ones.
 | `0x03400200` / `0x03400204` | Timer control 0 to 7, set / clear | any | the control bits, at both addresses | 0 |
 | `0x03400208` / `0x0340020c` | Timer control 8 to 15, set / clear | any | the control bits, at both addresses | 0 |
 | `0x03400220` | Timer slack | bits 9:0 | stored | 0 |
+| `0x0340c000` | FMV card ID word | none | 0 | fixed |
 | `0x0340c004` | FMV card Uncle word | 0 | 0 | 0 |
 
 A write to a set address turns on the bits that are one in the value. A write
@@ -405,6 +406,8 @@ These are assumptions that no board measurement supports:
 
 - Every stored word above resets to zero.
 - The CLIO revision is `0x02020000` on an FZ-1.
+- `0x0340c000` reads zero: no expansion card fitted; no board measured; whether
+  real hardware aborts or returns another value is not known.
 - `0x0340c004` reads zero. Whether real hardware aborts there is not known.
 - `0x03300020` needs zero writes only. Its write behavior is not known.
 - The field widths of CSysBits, the vertical interrupt line, the timer words
@@ -492,13 +495,15 @@ use this bounded procedure:
    and LF on every host, so it remains if the host alarm fires. The trace includes only fetch,
    remap, successful post-remap fetch, DRAM entry, kernel image, entry and C
    entry, operator creation, operator entry and operator code in user mode,
-   software interrupt vector and return, the
+   software interrupt vector and return, the RAM
+   device return, the
    processor mode on the checkpoint lines, faulting data address with its
    direction and width,
    the memory configuration value after a DRAM entry, guest-work and first-stop fields; it
    omits the local path and other registers. Lines that start with `private-`
    carry what comes from the image or describes it: a refused write value,
-   branch edges and one refused instruction word. They stay in the private
+   branch edges, returns from supervisor to user mode and one refused
+   instruction word. They stay in the private
    output and are never recorded.
    Keep the trace, timing, and digest output files private.
 
@@ -555,7 +560,7 @@ line gives the address of the last refused data access, its direction
 (`read` or `write`) and its width (`word`, `byte` or `block`), just before a
 `first-stop` in a data stage. Neither line carries instruction or data words.
 
-Three lines are private. After a `data-fault` line for a write,
+Four lines are private. After a `data-fault` line for a write,
 `private-value` gives the refused word or byte; for a block store it is the
 first refused word. After `kernel-c-entry`, `private-branch` gives the tick,
 source and target of the first non-sequential DRAM fetch made from each source
@@ -566,7 +571,9 @@ instruction word. A fetch from outside DRAM makes no line, and neither does the
 next DRAM fetch after it. `private-instruction` comes just before a
 `first-stop` in the decode stage when the last fetch was in user mode, or in any
 mode after `operator-create`. It carries that one instruction word, which is
-never recorded.
+never recorded. After `swi-return`, `private-return` gives the tick and address
+of each user-mode DRAM fetch whose previous fetch was in supervisor mode, at
+most 256 of them. It follows any `ram-device-return` line for the same fetch.
 
 A `kernel-image` line reports the first successful DRAM fetch of
 `0x00010000`, where the unpacked image starts. A `kernel-entry` line needs the
@@ -596,7 +603,8 @@ from static reading of where the kernel creates the operator task. The line is
 an address report: it does not show that a task was built.
 
 The `kernel-image`, `kernel-entry`, `kernel-c-entry`, `operator-create`,
-`operator-entry`, `operator-code`, `swi-vector` and `swi-return` lines end with
+`operator-entry`, `operator-code`, `swi-vector`, `swi-return` and
+`ram-device-return` lines end with
 `mode=`, the processor mode
 of the fetch in hexadecimal (`13` is supervisor, `10` is user). An
 `operator-entry` line reports the first successful user-mode DRAM fetch of
@@ -616,6 +624,14 @@ fetch of `0x00020a30` after `swi-vector`. That address comes from static
 reading. Each line prints at most once, and a fetch that misses a condition
 does not use up the line. They report fetches only: they do not show that the
 kernel handler works or did the right thing.
+
+A `ram-device-return` line reports the first fetch of `0x000210f0` that meets
+all four conditions: a successful DRAM fetch, in user mode, after `swi-return`,
+whose previous fetch was in supervisor mode. The last condition makes the line
+mean a return and not a branch or fall-through that reaches the address. The
+address comes from static reading of where the RAM device's `CreateItem`
+software interrupt returns. The line shows that the call returned. It does not
+show that it returned a valid item or that a driver works.
 
 The first-stop tick is the zero-based attempted instruction where a guest
 fault occurs. `guest-work attempted` is the total attempt count, including a

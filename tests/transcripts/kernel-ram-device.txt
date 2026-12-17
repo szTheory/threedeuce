@@ -11,6 +11,8 @@ operator-code tick=8112 address=00020100 mode=10
 swi-vector tick=8123 address=00000008 mode=13
 swi-return tick=8130 address=00020a30 mode=10
 ram-device-return tick=8141 address=000210f0 mode=10
+authored private-return tick=8141 address=000210f0
+authored private-return tick=8147 address=000210f0
 authored private-instruction value=ee000000
 first-stop reason=unsupported stage=decode tick=8150 address=000210fc
 guest-work attempted=8151

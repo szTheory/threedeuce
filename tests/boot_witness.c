@@ -1586,7 +1586,8 @@ typedef enum kernel_variant {
   KERNEL_OPERATOR_EARLY,
   KERNEL_OPERATOR_TWICE,
   KERNEL_SWI,
-  KERNEL_RAM_DEVICE
+  KERNEL_RAM_DEVICE,
+  KERNEL_RAM_DEVICE_NONE
 } kernel_variant;
 
 typedef struct kernel_patch {
@@ -2038,6 +2039,65 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
+  if (variant == KERNEL_RAM_DEVICE_NONE) {
+    /* Three visits of 0x000210f0 that each miss one condition of the return
+       line. The word there jumps to r5.
+       a. before swi-return: user mode returns to it from a software interrupt;
+       b. after swi-return: the handler at 0x400 branches to it in supervisor
+          mode, then returns elsewhere;
+       c. after swi-return: a user-mode branch. */
+    static const kernel_patch patches[] = {
+        {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
+        {0x00010108U, 0x00011928U},
+        {0x00000008U, 0xe1a0f007U}, /* MOV pc, r7. */
+        {0x00000100U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x108. */
+        {0x00000104U, 0xea007ffdU}, /* B 0x00020100. */
+        {0x00000108U, 0xe1b0f00eU}, /* MOVS pc, lr. */
+        {0x00000200U, 0xe92d4f00U}, /* STMDB sp!, {r8-fp, lr}. */
+        {0x00000204U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x20c. */
+        {0x00000208U, 0xea008208U}, /* B 0x00020a30. */
+        {0x0000020cU, 0xe28e5010U}, /* ADD r5, lr, #0x10: the stop. */
+        {0x00000210U, 0xe8fd8f00U}, /* LDMIA sp!, {r8-fp, pc}^. */
+        {0x00011928U, 0xe3a0da13U}, /* MOV sp, #0x13000. */
+        {0x0001192cU, 0xe28f7000U}, /* ADD r7, pc, #0: 0x11934. */
+        {0x00011930U, 0xe3a0f008U}, /* MOV pc, #8. */
+        {0x00011934U, 0xe3a07c01U}, /* MOV r7, #0x100. */
+        {0x00011938U, 0xe3a01010U}, /* MOV r1, #0x10. */
+        {0x0001193cU, 0xe169f001U}, /* MSR SPSR, r1. */
+        {0x00011940U, 0xe3a0e802U}, /* MOV lr, #0x20000. */
+        {0x00011944U, 0xe1b0f00eU}, /* MOVS pc, lr. */
+        {0x00020000U, 0xef000000U}, /* SWI, handled at 0x100. */
+        {0x00020004U, 0xea0001fdU}, /* B 0x00020800. */
+        {0x00020800U, 0xe3a07c03U}, /* MOV r7, #0x300. */
+        {0x00020804U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x2080c. */
+        {0x00020808U, 0xea000237U}, /* B 0x000210ec: visit a. */
+        {0x0002080cU, 0xe3a05802U}, /* MOV r5, #0x20000. */
+        {0x00020810U, 0xe285500cU}, /* ADD r5, r5, #0xc. */
+        {0x00020814U, 0xeafffe39U}, /* B 0x00020100. */
+        {0x0002000cU, 0xe28f7000U}, /* ADD r7, pc, #0: 0x20014. */
+        {0x00020010U, 0xe3a0f008U}, /* MOV pc, #8. */
+        {0x00020014U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x2001c. */
+        {0x00020018U, 0xea000284U}, /* B 0x00020a30. */
+        {0x0002001cU, 0xe3a07c02U}, /* MOV r7, #0x200. */
+        {0x00020020U, 0xea000280U}, /* B 0x00020a28. */
+        {0x00020100U, 0xe1a0f005U}, /* MOV pc, r5. */
+        {0x00020a28U, 0xe3a06000U}, /* MOV r6, #0. */
+        {0x00020a2cU, 0xef000000U}, /* SWI, handled at 0x200. */
+        {0x00020a30U, 0xe1a0f005U}, /* MOV pc, r5. */
+        {0x00000300U, 0xe1b0f00eU}, /* MOVS pc, lr. */
+        {0x000210ecU, 0xef000000U}, /* SWI, handled at 0x300. */
+        {0x000210f0U, 0xe1a0f005U}, /* MOV pc, r5. */
+        {0x00020a40U, 0xe3a07b01U}, /* MOV r7, #0x400. */
+        {0x00020a44U, 0xef000000U}, /* SWI, handled at 0x400. */
+        {0x00020a48U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x20a50. */
+        {0x00020a4cU, 0xea0001a7U}, /* B 0x000210f0: visit c. */
+        {0x00020a50U, 0xee000000U}, /* Stop. */
+        {0x00000400U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x408. */
+        {0x00000404U, 0xea008339U}, /* B 0x000210f0: visit b. */
+        {0x00000408U, 0xe1b0f00eU}, /* MOVS pc, lr. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
   put_be32(image, 0xc0U, UINT32_C(0xe1a00000)); /* MOV r0, r0. */
   put_be32(image, 0xc4U, header_exit);
   put_be32(image, 0xc8U, UINT32_C(0x0001000c));
@@ -2133,36 +2193,6 @@ static void test_operator_path(void) {
   machine_destroy(instance);
 }
 
-static void test_software_interrupt_path(void) {
-  machine *instance;
-  uint8_t *image;
-  machine_stop stop;
-
-  if (!open_fixture(&instance, &image)) {
-    return;
-  }
-  build_kernel_image(image, KERNEL_SWI);
-  load_fixture(instance, image);
-  REQUIRE(machine_advance(instance, 10000U, NULL, NULL, &stop) ==
-                  MACHINE_STATUS_UNSUPPORTED &&
-              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 8119U &&
-              stop.cpu_address == UINT32_C(0x00020a4c),
-          "the interrupt guest returns past its software interrupt");
-  REQUIRE(reg(instance, 6U) == 2U, "the interrupt guest interrupts twice more");
-  REQUIRE(reg(instance, 5U) == UINT32_C(0x00020a40) &&
-              reg(instance, 7U) == UINT32_C(0x00000200),
-          "the interrupt guest takes the second handler and its last visit");
-  REQUIRE(reg(instance, 13U) == 0U && reg(instance, 14U) == 0U,
-          "the interrupt guest stops on the user stack and link registers");
-  REQUIRE(reg(instance, 8U) == UINT32_C(0x03400000) &&
-              word_at(instance, UINT32_C(0x00012fec)) ==
-                  UINT32_C(0x03400000) &&
-              word_at(instance, UINT32_C(0x00012ffc)) == UINT32_C(0x00020a30),
-          "the handler pushed the shared register and its link");
-  free(image);
-  machine_destroy(instance);
-}
-
 /* The guest's own view of its mode changes, independent of the tracer: every
    DRAM fetch in user mode that follows a supervisor fetch, and every DRAM
    fetch of 0x000210f0 in user mode. */
@@ -2197,6 +2227,42 @@ static void observe_returns(void *context, const machine_event *event) {
   log->last_mode = event->mode;
 }
 
+static void test_software_interrupt_path(void) {
+  machine *instance;
+  uint8_t *image;
+  machine_stop stop;
+  return_log log = {0};
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  build_kernel_image(image, KERNEL_SWI);
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 10000U, observe_returns, &log, &stop) ==
+                  MACHINE_STATUS_UNSUPPORTED &&
+              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 8119U &&
+              stop.cpu_address == UINT32_C(0x00020a4c),
+          "the interrupt guest returns past its software interrupt");
+  REQUIRE(reg(instance, 6U) == 2U, "the interrupt guest interrupts twice more");
+  REQUIRE(reg(instance, 5U) == UINT32_C(0x00020a40) &&
+              reg(instance, 7U) == UINT32_C(0x00000200),
+          "the interrupt guest takes the second handler and its last visit");
+  REQUIRE(reg(instance, 13U) == 0U && reg(instance, 14U) == 0U,
+          "the interrupt guest stops on the user stack and link registers");
+  REQUIRE(reg(instance, 8U) == UINT32_C(0x03400000) &&
+              word_at(instance, UINT32_C(0x00012fec)) ==
+                  UINT32_C(0x03400000) &&
+              word_at(instance, UINT32_C(0x00012ffc)) == UINT32_C(0x00020a30),
+          "the handler pushed the shared register and its link");
+  /* Three returns up to swi-return, then the second one to 0x00020a30. */
+  REQUIRE(log.count == 4U && log.tick[0] == 8077U && log.tick[1] == 8083U &&
+              log.tick[2] == 8103U && log.tick[3] == 8115U &&
+              log.address[3] == UINT32_C(0x00020a30),
+          "the interrupt guest returns once more after swi-return");
+  free(image);
+  machine_destroy(instance);
+}
+
 static void test_ram_device_path(void) {
   machine *instance;
   uint8_t *image;
@@ -2218,6 +2284,38 @@ static void test_ram_device_path(void) {
   REQUIRE(log.ram_count == 2U && log.ram_tick[0] == 8141U &&
               log.ram_tick[1] == 8147U,
           "user mode fetches 0x000210f0 twice");
+  REQUIRE(log.count == 5U && log.tick[2] == 8130U && log.tick[3] == 8141U &&
+              log.address[3] == UINT32_C(0x000210f0) && log.tick[4] == 8147U &&
+              log.address[4] == UINT32_C(0x000210f0),
+          "both returns after swi-return go to 0x000210f0");
+  free(image);
+  machine_destroy(instance);
+}
+
+static void test_ram_device_none_path(void) {
+  machine *instance;
+  uint8_t *image;
+  machine_stop stop;
+  return_log log = {0};
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  build_kernel_image(image, KERNEL_RAM_DEVICE_NONE);
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 10000U, observe_returns, &log, &stop) ==
+                  MACHINE_STATUS_UNSUPPORTED &&
+              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 8159U &&
+              stop.cpu_address == UINT32_C(0x00020a50),
+          "the near-miss guest reaches its stop word");
+  REQUIRE(log.ram_count == 2U && log.ram_tick[0] == 8126U &&
+              log.ram_tick[1] == 8158U,
+          "user mode fetches 0x000210f0 before swi-return and by a branch");
+  REQUIRE(log.count == 5U && log.tick[2] == 8126U &&
+              log.address[2] == UINT32_C(0x000210f0) && log.tick[3] == 8148U &&
+              log.tick[4] == 8156U &&
+              log.address[4] == UINT32_C(0x00020a48),
+          "one return follows swi-return and goes elsewhere");
   free(image);
   machine_destroy(instance);
 }
@@ -7276,6 +7374,11 @@ int main(int argc, char **argv) {
     return export_kernel_fixture(argv[2], KERNEL_RAM_DEVICE) ? EXIT_SUCCESS
                                                              : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-ram-device-none") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_RAM_DEVICE_NONE)
+               ? EXIT_SUCCESS
+               : EXIT_FAILURE;
+  }
   if (argc == 3 && strcmp(argv[1], "--write-kernel-c-bounds") == 0) {
     return export_kernel_fixture(argv[2], KERNEL_C_BOUNDS) ? EXIT_SUCCESS
                                                            : EXIT_FAILURE;
@@ -7306,6 +7409,7 @@ int main(int argc, char **argv) {
                   "--write-kernel-operator-early PATH|"
                   "--write-kernel-swi PATH|"
                   "--write-kernel-ram-device PATH|"
+                  "--write-kernel-ram-device-none PATH|"
                   "--write-fault-read PATH|"
                   "--write-fault-byte PATH|--write-fault-block PATH]\n");
     return EXIT_FAILURE;
@@ -7360,6 +7464,7 @@ int main(int argc, char **argv) {
   test_operator_path();
   test_software_interrupt_path();
   test_ram_device_path();
+  test_ram_device_none_path();
   test_user_bank_load();
   test_software_interrupt();
   test_event_mode();
