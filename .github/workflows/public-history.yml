@@ -1,9 +1,8 @@
 name: Public history
 
+# Every pushed branch and tag is public, with or without a pull request.
 on:
   push:
-    branches: [main]
-    tags: ["*"]
   pull_request:
 
 permissions:

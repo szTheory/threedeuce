@@ -51,6 +51,10 @@ mark, a backtick or `authored`. It does not decode UTF-16 (the default of
 Windows PowerShell redirection), skip a byte order mark or read file names.
 Review staged content all the same.
 
+The `pre-push` hook runs the history check on each pushed ref, before anything
+is published. CI runs it again on every pushed branch and tag, but only after
+publication: it detects a leak and does not prevent one.
+
 `tools/check.sh --rtf` prints how many times faster than guest time the core
 runs the authored fixture, with observers off. Record the figure with the
 machine and its load. It is a floor for a small authored guest and says nothing
