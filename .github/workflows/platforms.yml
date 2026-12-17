@@ -1,0 +1,62 @@
+name: Platforms
+
+# macOS and Windows stay off pull requests. They run weekly when main has
+# changed, on request, and before a release: a publishing workflow must call
+# this one and list that job in its needs.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  changed:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          run=true
+          if [ "$EVENT" = schedule ]; then
+            last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/platforms.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // ""')
+            if [ "$last" = "$GITHUB_SHA" ]; then run=false; fi
+          fi
+          echo "run=$run" >>"$GITHUB_OUTPUT"
+
+  platform:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: git config --global core.autocrlf false
+        shell: bash
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: tools/check.sh --platform
+        shell: bash
+
+  platforms:
+    if: always()
+    needs: [changed, platform]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          CHANGED: ${{ needs.changed.result }}
+          RUN: ${{ needs.changed.outputs.run }}
+          PLATFORM: ${{ needs.platform.result }}
+        run: |
+          test "$CHANGED" = success
+          if [ "$RUN" = true ]; then test "$PLATFORM" = success; fi

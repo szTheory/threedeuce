@@ -18,3 +18,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: tools/check.sh
+
+  # The one check that branch protection requires. Add new pull-request jobs
+  # to needs, so renaming or removing a job never strands the requirement.
+  gate:
+    if: always()
+    needs: [private-paths]
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.private-paths.result }}" = success

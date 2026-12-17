@@ -4,7 +4,7 @@ cd "$(git rev-parse --show-toplevel)"
 
 mode=${1:-full}
 if [ "$#" -gt 2 ]; then
-  echo "usage: tools/check.sh [--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+  echo "usage: tools/check.sh [--platform|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
   exit 2
 fi
 case "$mode" in
@@ -681,6 +681,25 @@ trace_smoke() {
 }
 
 case "$mode" in
+  --platform)
+    # The portable subset for hosts that pull requests do not cover. Windows
+    # writes CRLF, so the byte-exact trace transcripts run elsewhere only.
+    case "$(uname -s)" in
+      MINGW*|MSYS*) strict_flags="$strict_flags -D_CRT_SECURE_NO_WARNINGS" ;;
+    esac
+    compile_witness
+    compile_play
+    compile_sector
+    "$cc" $strict_flags -fsyntax-only src/libretro_preview.c
+    "$task_dir/boot_witness"
+    "$task_dir/play_witness"
+    "$task_dir/sector_witness"
+    case "$(uname -s)" in
+      MINGW*|MSYS*) ;;
+      *) trace_smoke ;;
+    esac
+    echo "platform gate: pass"
+    ;;
   --boot-quick)
     compile_witness
     "$task_dir/boot_witness"
@@ -716,6 +735,7 @@ case "$mode" in
     start_time=$(date +%s)
     tools/check-public-tree.sh --index
     tools/check-public-tree.sh --history HEAD
+    tools/check-ci-policy.sh
     compile_witness
     compile_trace
     compile_play
@@ -784,7 +804,7 @@ case "$mode" in
     echo "gate-time-seconds=$((end_time - start_time))"
     ;;
   *)
-    echo "usage: tools/check.sh [--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+    echo "usage: tools/check.sh [--platform|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
     exit 2
     ;;
 esac
