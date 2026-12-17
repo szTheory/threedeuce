@@ -1913,7 +1913,7 @@ static void require_refused(machine *instance, uint32_t address,
   }
   if (!okay) {
     (void)fprintf(stderr, "word %08x\n", (unsigned)word);
-    REQUIRE(0, "a refused status form stops at decode without effect");
+    REQUIRE(0, "a refused word stops at decode without effect");
   }
 }
 
@@ -2975,6 +2975,130 @@ static void test_pc_writes_and_refusals(machine *instance, uint8_t *image) {
                  reg(instance, 15U) == ALU_WORD_ADDRESS;
     REQUIRE(unchanged, "a refused encoding changes no register");
   }
+}
+
+/* r0, r1 and r3 hold the operands and r4 a sentinel. The flags are preset,
+   the word runs and the flags are read back. */
+static void test_multiply_results(machine *instance, uint8_t *image) {
+  static const struct {
+    uint32_t word;
+    uint32_t r0;
+    uint32_t r1;
+    uint32_t r3;
+    unsigned destination;
+    uint32_t result;
+    uint32_t flags_in;
+    uint32_t flags_out;
+  } rows[] = {
+      /* MUL r4, r0, r1 keeps all four flags. */
+      {0xe0040190U, 3U, 7U, 100U, 4U, 21U, 0U, 0U},
+      {0xe0040190U, 0xffffffffU, 0xffffffffU, 0U, 4U, 1U, 0xf0000000U,
+       0xf0000000U},
+      {0xe0040190U, 0xffffffffU, 7U, 0U, 4U, 0xfffffff9U, 0x40000000U,
+       0x40000000U},
+      {0xe0040190U, 0x10000U, 0x10000U, 0U, 4U, 0U, 0x80000000U, 0x80000000U},
+      /* MLA r4, r0, r1, r3 wraps and keeps the flags. */
+      {0xe0243190U, 3U, 7U, 100U, 4U, 121U, 0xf0000000U, 0xf0000000U},
+      {0xe0243190U, 0xffffffffU, 1U, 2U, 4U, 1U, 0U, 0U},
+      /* MULS: N and Z follow the result, C and V stay as they were. */
+      {0xe0140190U, 0xffffffffU, 7U, 0U, 4U, 0xfffffff9U, 0x70000000U,
+       0xb0000000U},
+      {0xe0140190U, 0xffffffffU, 7U, 0U, 4U, 0xfffffff9U, 0x40000000U,
+       0x80000000U},
+      {0xe0140190U, 0x10000U, 0x10000U, 0U, 4U, 0U, 0xb0000000U, 0x70000000U},
+      {0xe0140190U, 0x10000U, 0x10000U, 0U, 4U, 0U, 0x80000000U, 0x40000000U},
+      {0xe0140190U, 3U, 7U, 0U, 4U, 21U, 0xf0000000U, 0x30000000U},
+      /* MLAS takes its flags from the sum. */
+      {0xe0343190U, 3U, 7U, 0x80000000U, 4U, 0x80000015U, 0x70000000U,
+       0xb0000000U},
+      {0xe0343190U, 3U, 7U, 0x80000000U, 4U, 0x80000015U, 0x40000000U,
+       0x80000000U},
+      {0xe0343190U, 0xffffffffU, 1U, 1U, 4U, 0U, 0xb0000000U, 0x70000000U},
+      {0xe0343190U, 0xffffffffU, 1U, 1U, 4U, 0U, 0x80000000U, 0x40000000U},
+      /* Rd equal to Rs, Rd equal to Rn and Rm equal to Rs are legal. */
+      {0xe0010190U, 3U, 7U, 0U, 1U, 21U, 0U, 0U},
+      {0xe0233190U, 3U, 7U, 100U, 3U, 121U, 0U, 0U},
+      {0xe0040090U, 9U, 7U, 0U, 4U, 81U, 0U, 0U},
+      /* MUL ignores its Rn field, including 15. */
+      {0xe0043190U, 3U, 7U, 100U, 4U, 21U, 0U, 0U},
+      {0xe004f190U, 3U, 7U, 100U, 4U, 21U, 0U, 0U},
+      /* A failed condition: MULEQ, MLASEQ and MULSNE. */
+      {0x00040190U, 3U, 7U, 0U, 4U, 0x5aU, 0x30000000U, 0x30000000U},
+      {0x00343190U, 3U, 7U, 100U, 4U, 0x5aU, 0x80000000U, 0x80000000U},
+      {0x10140190U, 3U, 7U, 0U, 4U, 0x5aU, 0x40000000U, 0x40000000U},
+  };
+  size_t index;
+  for (index = 0U; index < COUNT_OF(rows); index += 1U) {
+    program code;
+    uint32_t expected[5];
+    unsigned number;
+    int okay;
+    start_program(&code, image);
+    emit_load(&code, 0U, rows[index].r0);
+    emit_load(&code, 1U, rows[index].r1);
+    emit_load(&code, 3U, rows[index].r3);
+    emit_mov(&code, 4U, 0x5aU);
+    emit_load(&code, 5U, rows[index].flags_in);
+    (void)emit(&code, UINT32_C(0xe128f005)); /* MSR CPSR_f, r5. */
+    (void)emit(&code, rows[index].word);
+    (void)emit(&code, UINT32_C(0xe10f6000)); /* MRS r6, CPSR. */
+    load_fixture(instance, image);
+    run_to(instance, code.at);
+    expected[0] = rows[index].r0;
+    expected[1] = rows[index].r1;
+    expected[2] = 0U;
+    expected[3] = rows[index].r3;
+    expected[4] = 0x5aU;
+    expected[rows[index].destination] = rows[index].result;
+    okay = reg(instance, 6U) == (rows[index].flags_out | 0xd3U);
+    for (number = 0U; number < 5U; number += 1U) {
+      okay &= reg(instance, number) == expected[number];
+    }
+    if (!okay) {
+      (void)fprintf(stderr, "multiply row %zu word %08x\n", index,
+                    (unsigned)rows[index].word);
+      REQUIRE(0, "a multiply gives its result and flags");
+    }
+  }
+}
+
+static void test_refused_multiplies(machine *instance, uint8_t *image) {
+  static const uint32_t refused[] = {
+      0xe0010291U, 0xe0110291U, /* Rd equal to Rm. */
+      0xe00f0291U, 0xe01f0291U, /* Rd of 15. */
+      0xe004029fU, 0xe014029fU, /* Rm of 15. */
+      0xe0040f91U, 0xe0140f91U, /* Rs of 15. */
+      0xe024f291U, 0xe034f291U, /* MLA with Rn of 15. */
+      0xe0840291U, 0xe0940291U, /* Long multiply. */
+      0xe0440291U, 0xe0540291U, /* Bit 22. */
+      0xe1004091U,              /* Swap. */
+      0xe00402b1U, 0xe00402d1U, 0xe00402f1U, /* Halfword spaces. */
+  };
+  size_t index;
+  for (index = 0U; index < COUNT_OF(refused); index += 1U) {
+    program code;
+    unsigned number;
+    uint32_t address;
+    start_program(&code, image);
+    for (number = 0U; number < 15U; number += 1U) {
+      emit_mov(&code, number, 0x21U + number);
+    }
+    address = emit(&code, refused[index]);
+    load_fixture(instance, image);
+    require_refused(instance, address, refused[index]);
+  }
+}
+
+static void test_multiply(void) {
+  machine *instance;
+  uint8_t *image;
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  test_multiply_results(instance, image);
+  test_refused_multiplies(instance, image);
+  free(image);
+  machine_destroy(instance);
 }
 
 static void test_data_processing(void) {
@@ -5251,6 +5375,7 @@ int main(int argc, char **argv) {
   test_byte_store_to_rom_is_read_only();
   test_condition_field();
   test_data_processing();
+  test_multiply();
   test_single_transfer();
   test_dram_entry_guest();
   test_block_transfer();
