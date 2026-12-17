@@ -5307,15 +5307,28 @@ static void test_mctl_bits(machine *instance, uint8_t *image) {
   }
 }
 
-/* Timers never count. */
+/* Timers never count. Timer n gets control nibble n, so each control bit is
+   also set on its own, whichever of them enables counting. */
 static void test_timer_holds(machine *instance, uint8_t *image) {
-  static const guest_op write[] = {{OP_STR, 0x03400100U, 0x1234U}};
+  guest_op ops[TIMER_WORDS + 2];
   machine_stop stop;
-  run_ops(instance, image, write, COUNT_OF(write));
-  REQUIRE(machine_advance(instance, 500000U, NULL, NULL, &stop) ==
-                  MACHINE_STATUS_BUDGET &&
-              word_at(instance, 0x03400100U) == 0x1234U,
-          "a timer count keeps its value while the guest spins");
+  uint32_t index;
+  int okay;
+  for (index = 0U; index < (uint32_t)TIMER_WORDS; index += 1U) {
+    ops[index] =
+        (guest_op){OP_STR, 0x03400100U + index * 4U, 0x1234U + index};
+  }
+  ops[TIMER_WORDS] = (guest_op){OP_STR, 0x03400200U, 0x76543210U};
+  ops[TIMER_WORDS + 1] = (guest_op){OP_STR, 0x03400208U, 0xfedcba98U};
+  run_ops(instance, image, ops, COUNT_OF(ops));
+  okay = machine_advance(instance, 500000U, NULL, NULL, &stop) ==
+             MACHINE_STATUS_BUDGET &&
+         word_at(instance, 0x03400200U) == 0x76543210U &&
+         word_at(instance, 0x03400208U) == 0xfedcba98U;
+  for (index = 0U; index < (uint32_t)TIMER_WORDS; index += 1U) {
+    okay &= word_at(instance, ops[index].address) == ops[index].value;
+  }
+  REQUIRE(okay, "no timer word changes under any control setting");
 }
 
 /* The interrupt mask and timer control banks: set address, clear address. */
@@ -5418,6 +5431,51 @@ static void test_set_clear_inert(machine *instance, uint8_t *image) {
           "no interrupt pends, no timer counts and the masks hold");
 }
 
+/* A completed sector read leaves a source pending. With its mask bit stored
+   and IRQ and FIQ enabled, the guest stays in its closing loop. */
+static void test_pending_is_not_delivered(uint8_t *image) {
+  static const guest_op ops[] = {
+      SET_MSYSBITS(0x52U),
+      REMAP,
+      {OP_STR, 0x03400048U, 0x20000000U}, /* Unmask the XBUS source. */
+      {UINT32_C(0xe321f013), 0U, 0U},     /* MSR CPSR_c, #0x13. */
+      {UINT32_C(0xe10f4000), 0U, 0U},     /* MRS r4, CPSR. */
+      {OP_STRB, 0x03400500U, 0U},
+      {OP_STRB, 0x03400580U, 0x10U}, /* One-sector READ of LBA 0. */
+      {OP_STRB, 0x03400580U, 0U},
+      {OP_STRB, 0x03400580U, 0U},
+      {OP_STRB, 0x03400580U, 0U},
+      {OP_STRB, 0x03400580U, 1U},
+      {OP_STRB, 0x03400580U, 0U},
+      {OP_STRB, 0x03400580U, 1U},
+      {OP_STR, 0x03300540U, 0x400000U},
+      {OP_STR, 0x03300544U, 2048U},
+  };
+  const uint32_t loop = 0x03000040U + (uint32_t)COUNT_OF(ops) * 12U;
+  block_provider provider = {0U};
+  machine *instance = NULL;
+  machine_stop stop;
+  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK &&
+              machine_attach_media(instance, 2048U, provide_block,
+                                   &provider) == MACHINE_STATUS_OK,
+          "pending source machine and media");
+  if (instance == NULL) {
+    return;
+  }
+  build_access_image(image, ops, COUNT_OF(ops));
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 500000U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              machine_sector_status(instance) == MACHINE_SECTOR_COMPLETE &&
+              reg(instance, 4U) == 0x13U &&
+              word_at(instance, 0x03400040U) == 0x20000000U &&
+              word_at(instance, 0x03400048U) == 0x20000000U,
+          "a source pends with its mask bit and the CPU enabled");
+  REQUIRE(stop.cpu_address == loop,
+          "a pending unmasked source is not delivered");
+  machine_destroy(instance);
+}
+
 static void test_set_clear_refusals(machine *instance, uint8_t *image) {
   unsigned bank;
   unsigned side;
@@ -5443,6 +5501,7 @@ static void test_clio_set_clear(void) {
   test_set_clear_results(instance, image);
   test_set_clear_lifetime(instance, image);
   test_set_clear_inert(instance, image);
+  test_pending_is_not_delivered(image);
   test_set_clear_refusals(instance, image);
   free(image);
   machine_destroy(instance);
