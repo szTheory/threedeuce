@@ -5901,7 +5901,7 @@ static void test_fence_words(void) {
   machine *instance;
   machine *other = NULL;
   uint8_t *image;
-  guest_op ops[2 * FENCE_WORDS + 1];
+  guest_op ops[2 * FENCE_WORDS + 2];
   size_t index;
 
   if (!open_fixture(&instance, &image)) {
@@ -5912,8 +5912,10 @@ static void test_fence_words(void) {
     ops[index + FENCE_WORDS] =
         (guest_op){OP_STR, fences[index], pattern[index]};
   }
-  /* Inside the range the first pair of values names. */
-  ops[2 * FENCE_WORDS] = (guest_op){OP_STR, 0x00200104U, 0xfeedfaceU};
+  /* Enable the fences in MADAM control, then store inside the range the first
+     pair of values names. */
+  ops[2 * FENCE_WORDS] = (guest_op){OP_STR, 0x03300008U, 0x00010000U};
+  ops[2 * FENCE_WORDS + 1] = (guest_op){OP_STR, 0x00200104U, 0xfeedfaceU};
   REQUIRE(machine_create(&other) == MACHINE_STATUS_OK,
           "second fence machine");
   if (other != NULL) {
@@ -5925,8 +5927,9 @@ static void test_fence_words(void) {
     REQUIRE(fences_read(instance, ones), "a fence word holds a full word");
     run_ops(instance, image, ops, COUNT_OF(ops));
     REQUIRE(fences_read(instance, pattern), "the fence words do not alias");
-    REQUIRE(word_at(instance, 0x00200104U) == 0xfeedfaceU,
-            "a fence word protects nothing");
+    REQUIRE(word_at(instance, 0x03300008U) == 0x00010000U &&
+                word_at(instance, 0x00200104U) == 0xfeedfaceU,
+            "an enabled fence protects nothing");
     REQUIRE(fences_read(other, zero),
             "fence words are private to one instance");
     REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK &&
