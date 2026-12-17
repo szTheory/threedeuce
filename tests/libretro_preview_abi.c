@@ -677,6 +677,7 @@ static void check_format_refusal(const char *fixture_path) {
   reject_pixel_format = 0;
   REQUIRE(load_fixture_path(fixture_path, 1),
           "format refusal leaves adapter ready for a later load");
+  (void)free(bytes);
 }
 
 static void check_withheld_input_negative_control(const char *fixture_path) {
