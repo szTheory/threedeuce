@@ -168,6 +168,7 @@ if [ -n "$stock" ]; then
   trap finish EXIT
   trap 'stop 129' HUP
   trap 'stop 130' INT
+  trap 'stop 131' QUIT
   trap 'stop 143' TERM
 fi
 # Compiler messages carry full paths, so they go to the log.
