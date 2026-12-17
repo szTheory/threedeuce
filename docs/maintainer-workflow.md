@@ -65,3 +65,7 @@ about game performance. Measured on 2026-12-17 at revision a5c1a02 on a Mac17,9
 agent's stock preview launch takes a run. `--stock --owner` takes none and is
 for a person only: agents and scripts never pass `--owner`. Nothing in the
 script enforces this.
+
+The allowance counts runs per working tree: the slots are in the ignored
+`.local/stock-runs`, so a new worktree or clone, or `git clean -x`, starts over.
+Do not use any of these to get more runs.
