@@ -15,6 +15,8 @@ typedef struct event_log {
 
 static unsigned failures;
 
+#define COUNT_OF(array) (sizeof(array) / sizeof((array)[0]))
+
 #define REQUIRE(condition, label)                                             \
   do {                                                                         \
     if (!(condition)) {                                                        \
@@ -1330,10 +1332,14 @@ static void test_madam_configuration(void) {
       {0x0330000cU, 0x00178906U, 0x00800000U},
       {0x0330000cU, 0x007fffffU, 0x01000000U},
       {0x0330000cU, 0x00000000U, 0xffffffffU},
+      {0x03300008U, 0x00000000U, 0x00008000U}, /* MCTL above bit 14. */
+      {0x03300008U, 0x00002000U, 0x00008000U},
+      {0x03300008U, 0x00004000U, 0x0000005aU},
+      {0x03300008U, 0x00006000U, 0x00000001U}, /* MCTL below bit 13. */
   };
   static const uint32_t refused_accesses[][2] = {
-      {0x03300008U, 0xe5912000U}, /* LDR at MCTL. */
-      {0x03300008U, 0xe5812000U}, /* STR at MCTL. */
+      {0x03300008U, 0xe5d12000U}, /* LDRB at MCTL. */
+      {0x03300008U, 0xe5c12000U}, /* STRB at MCTL. */
       {0x03300004U, 0xe5d12000U}, /* LDRB. */
       {0x03300004U, 0xe5c12000U}, /* STRB. */
       {0x0330000cU, 0xe5d12000U},
@@ -1362,6 +1368,7 @@ static void test_madam_configuration(void) {
     REQUIRE(word_at(instance, pairs[index].address) == pairs[index].accepted,
             "a refused configuration value preserves the previous word");
     REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK &&
+                word_at(instance, UINT32_C(0x03300008)) == UINT32_C(0) &&
                 word_at(instance, UINT32_C(0x03300004)) == UINT32_C(0x29) &&
                 word_at(instance, UINT32_C(0x0330000c)) ==
                     UINT32_C(0x007fffff),
@@ -1378,7 +1385,7 @@ static void test_madam_configuration(void) {
     REQUIRE(machine_advance(instance, 2U, NULL, NULL, &stop) ==
                     MACHINE_STATUS_DATA_UNMAPPED &&
                 stop.cpu_address == 4U && reg(instance, 2U) == 0U,
-            "MCTL and byte access to the configuration words stop");
+            "byte access to the configuration words stops");
   }
   free(image);
   machine_destroy(instance);
@@ -1399,6 +1406,237 @@ static void test_byte_store_to_rom_is_read_only(void) {
                   MACHINE_STATUS_READ_ONLY &&
               stop.stage == MACHINE_STAGE_DATA_WRITE && stop.cpu_address == 4U,
           "a byte store to ROM stops as read-only");
+  free(image);
+  machine_destroy(instance);
+}
+
+/* Video line counter. A spinning guest lets inspection read it at chosen
+   attempted-work counts. Every expected value is derived by hand from
+   12,512,500,000 / 60,000 attempted instructions per field and 263 lines. */
+#define VCNT_ADDRESS UINT32_C(0x03400034)
+
+static void test_line_counter(void) {
+  static const struct {
+    uint64_t work;
+    uint32_t value;
+  } points[] = {
+      {0U, 0U},         {7929U, 9U},       {7930U, 10U},
+      {11101U, 13U},    {11102U, 14U},     {208541U, 262U},
+      {208542U, 0x800U}, {417083U, 0x906U}, {417084U, 0U},
+  };
+  static const uint32_t refused[][2] = {
+      {0xe5812000U, MACHINE_STAGE_DATA_WRITE}, /* STR r2, [r1]. */
+      {0xe5d12000U, MACHINE_STAGE_DATA_READ},  /* LDRB r2, [r1]. */
+      {0xe5c12000U, MACHINE_STAGE_DATA_WRITE}, /* STRB r2, [r1]. */
+      {0xe8810004U, MACHINE_STAGE_DATA_WRITE}, /* STMIA r1, {r2}. */
+  };
+  machine *instance;
+  uint8_t *image;
+  machine_stop stop;
+  uint64_t done = 0U;
+  size_t index;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  put_be32(image, 0U, UINT32_C(0xeafffffe)); /* B . */
+  load_fixture(instance, image);
+  for (index = 0U; index < COUNT_OF(points); index += 1U) {
+    REQUIRE(machine_advance(instance, points[index].work - done, NULL, NULL,
+                            &stop) == MACHINE_STATUS_BUDGET,
+            "the line counter guest spins");
+    done = points[index].work;
+    if (word_at(instance, VCNT_ADDRESS) != points[index].value) {
+      (void)fprintf(stderr, "line counter at %u\n",
+                    (unsigned)points[index].work);
+      REQUIRE(0, "the line counter follows attempted guest work");
+    }
+  }
+
+  /* The load executes as tick 7929; one tick later would give line 10. */
+  (void)memset(image, 0, BOOT_IMAGE_SIZE);
+  put_be32(image, 0x00U, UINT32_C(0xe59f1018)); /* LDR r1, =VCNT. */
+  put_be32(image, 0x04U, UINT32_C(0xe59f0018)); /* LDR r0, =3963. */
+  put_be32(image, 0x08U, UINT32_C(0xe1a00000)); /* MOV r0, r0. */
+  put_be32(image, 0x0cU, UINT32_C(0xe2500001)); /* SUBS r0, r0, #1. */
+  put_be32(image, 0x10U, UINT32_C(0x1afffffd)); /* BNE 0x0c. */
+  put_be32(image, 0x14U, UINT32_C(0xe5912000)); /* LDR r2, [r1]. */
+  put_be32(image, 0x20U, VCNT_ADDRESS);
+  put_be32(image, 0x24U, UINT32_C(3963));
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 7930U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              stop.cpu_address == UINT32_C(0x18) && reg(instance, 2U) == 9U,
+          "a guest load sees the line of its own tick");
+
+  for (index = 0U; index < COUNT_OF(refused); index += 1U) {
+    (void)memset(image, 0, BOOT_IMAGE_SIZE);
+    put_be32(image, 0U, UINT32_C(0xe59f1018)); /* LDR r1, =VCNT. */
+    put_be32(image, 4U, refused[index][0]);
+    put_be32(image, 32U, VCNT_ADDRESS);
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 2U, NULL, NULL, &stop) ==
+                    MACHINE_STATUS_DATA_UNMAPPED &&
+                (uint32_t)stop.stage == refused[index][1] &&
+                stop.cpu_address == 4U && reg(instance, 2U) == 0U &&
+                word_at(instance, VCNT_ADDRESS) == 0U,
+            "the line counter refuses stores and byte access");
+  }
+  free(image);
+  machine_destroy(instance);
+}
+
+/* MADAM control is per instance and accepts bits 13 and 14 only. */
+static void test_madam_control(void) {
+  machine *instance;
+  machine *other = NULL;
+  uint8_t *image;
+  machine_stop stop;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  REQUIRE(machine_create(&other) == MACHINE_STATUS_OK, "second MCTL machine");
+  build_store_pair(image, UINT32_C(0x03300008), UINT32_C(0x6000),
+                   UINT32_C(0x2000));
+  load_fixture(instance, image);
+  if (other != NULL) {
+    load_fixture(other, image);
+    REQUIRE(machine_advance(instance, 3U, NULL, NULL, &stop) ==
+                    MACHINE_STATUS_BUDGET &&
+                word_at(instance, UINT32_C(0x03300008)) == UINT32_C(0x6000),
+            "MCTL stores a word for readback");
+    REQUIRE(word_at(other, UINT32_C(0x03300008)) == 0U,
+            "MCTL is not shared between instances");
+    REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK &&
+                word_at(instance, UINT32_C(0x03300008)) == 0U,
+            "a reset clears MCTL");
+  }
+  machine_destroy(other);
+  free(image);
+  machine_destroy(instance);
+}
+
+/* Authored hand-off guest. It runs from the permanent ROM window, so a remap
+   does not move it: remap, write a header at 0x00010000, wait for line 10,
+   set MCTL bits 13 and 14, drive ADBIO pins 0 and 1 and enter the header. */
+typedef enum kernel_variant {
+  KERNEL_ENTRY = 0,
+  KERNEL_OTHER,
+  KERNEL_BYPASS,
+  KERNEL_VRAM,
+  KERNEL_ROM,
+  KERNEL_TWICE
+} kernel_variant;
+
+static void build_kernel_image(uint8_t *image, kernel_variant variant) {
+  static const uint32_t program[] = {
+      0xe3a00000U, /* 0x10 MOV r0, #0. */
+      0xe5800000U, /* 0x14 STR r0, [r0]: remap. */
+      0xe3a0a801U, /* 0x18 MOV r10, #0x00010000. */
+      0xe59f109cU, /* 0x1c LDR r1, =no-effect word. */
+      0xe58a1000U, /* 0x20 STR r1, [r10]. */
+      0xe58a1004U, /* 0x24 STR r1, [r10, #4]. */
+      0xe58a1008U, /* 0x28 STR r1, [r10, #8]. */
+      0xe59f1090U, /* 0x2c LDR r1, =header exit. */
+      0xe58a100cU, /* 0x30 STR r1, [r10, #12]. */
+      0xe3a024efU, /* 0x34 MOV r2, #0xef000000. */
+      0xe58a2100U, /* 0x38 STR r2, [r10, #0x100]. */
+      0xe58a2120U, /* 0x3c STR r2, [r10, #0x120]. */
+      0xe3a08634U, /* 0x40 MOV r8, #0x03400000. */
+      0xe5983034U, /* 0x44 poll: LDR r3, [r8, #0x34]. */
+      0xe1a04a83U, /* 0x48 MOV r4, r3, LSL #21. */
+      0xe1a04aa4U, /* 0x4c MOV r4, r4, LSR #21. */
+      0xe354000aU, /* 0x50 CMP r4, #10. */
+      0x3afffffaU, /* 0x54 BCC poll. */
+      0xe3a09633U, /* 0x58 MOV r9, #0x03300000. */
+      0xe5995008U, /* 0x5c LDR r5, [r9, #8]. */
+      0xe3855a02U, /* 0x60 ORR r5, r5, #0x2000. */
+      0xe5895008U, /* 0x64 STR r5, [r9, #8]. */
+      0xe5995008U, /* 0x68 LDR r5, [r9, #8]. */
+      0xe3855901U, /* 0x6c ORR r5, r5, #0x4000. */
+      0xe5895008U, /* 0x70 STR r5, [r9, #8]. */
+      0xe3a06010U, /* 0x74 MOV r6, #0x10. */
+      0xe5886084U, /* 0x78 STR r6, [r8, #0x84]. */
+      0xe3a06011U, /* 0x7c MOV r6, #0x11. */
+      0xe5886084U, /* 0x80 STR r6, [r8, #0x84]. */
+      0xe5987084U, /* 0x84 LDR r7, [r8, #0x84]. */
+      0xe3877022U, /* 0x88 ORR r7, r7, #0x22. */
+      0xe5887084U, /* 0x8c STR r7, [r8, #0x84]. */
+      0xe3a0f801U, /* 0x90 MOV pc, #0x00010000. */
+  };
+  uint32_t header_exit = UINT32_C(0xea00003b); /* B 0x00010100. */
+  size_t index;
+  (void)memset(image, 0, BOOT_IMAGE_SIZE);
+  put_be32(image, 0x00U, UINT32_C(0xe59ff000)); /* LDR pc, [pc]. */
+  put_be32(image, 0x08U, UINT32_C(0x03000010));
+  for (index = 0U; index < COUNT_OF(program); index += 1U) {
+    put_be32(image, 0x10U + index * 4U, program[index]);
+  }
+  if (variant == KERNEL_OTHER) {
+    header_exit = UINT32_C(0xea000043); /* B 0x00010120. */
+  }
+  if (variant == KERNEL_BYPASS) {
+    put_be32(image, 0x90U, UINT32_C(0xe59ff030)); /* LDR pc, =0x0001000c. */
+  }
+  if (variant == KERNEL_VRAM) {
+    header_exit = UINT32_C(0xe3a0f602); /* MOV pc, #0x00200000. */
+    /* STR r2, [r0, r10, LSL #5]: the SWI goes to 0x00200000. */
+    put_be32(image, 0x3cU, UINT32_C(0xe780228a));
+  }
+  if (variant == KERNEL_ROM) {
+    /* No remap and no stores: the same header shape sits in ROM. */
+    for (index = 0x14U; index <= 0x3cU; index += 4U) {
+      put_be32(image, index, UINT32_C(0xe1a00000));
+    }
+    for (index = 0U; index < 3U; index += 1U) {
+      put_be32(image, 0x10000U + index * 4U, UINT32_C(0xe1a00000));
+    }
+    put_be32(image, 0x1000cU, header_exit);
+    put_be32(image, 0x10100U, UINT32_C(0xef000000));
+  }
+  if (variant == KERNEL_TWICE) {
+    /* The target branches back to the header for ever. */
+    put_be32(image, 0x34U, UINT32_C(0xe59f2090)); /* LDR r2, =B header. */
+  }
+  put_be32(image, 0xc0U, UINT32_C(0xe1a00000)); /* MOV r0, r0. */
+  put_be32(image, 0xc4U, header_exit);
+  put_be32(image, 0xc8U, UINT32_C(0x0001000c));
+  put_be32(image, 0xccU, UINT32_C(0xeaffffbe)); /* B 0x00010000. */
+}
+
+static int export_kernel_fixture(const char *path, kernel_variant variant) {
+  uint8_t *image = (uint8_t *)malloc(BOOT_IMAGE_SIZE);
+  int okay;
+  if (image == NULL) {
+    return 0;
+  }
+  build_kernel_image(image, variant);
+  okay = write_bytes(path, image, BOOT_IMAGE_SIZE);
+  free(image);
+  return okay;
+}
+
+static void test_kernel_handoff(void) {
+  machine *instance;
+  uint8_t *image;
+  machine_stop stop;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  build_kernel_image(image, KERNEL_ENTRY);
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 10000U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_UNSUPPORTED &&
+              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 7958U &&
+              stop.cpu_address == UINT32_C(0x00010100),
+          "the hand-off guest reaches its kernel entry");
+  REQUIRE(reg(instance, 3U) == 10U, "the line poll loads line 10");
+  REQUIRE(word_at(instance, UINT32_C(0x03300008)) == UINT32_C(0x6000),
+          "the display enable bits are set in MCTL");
+  REQUIRE(word_at(instance, UINT32_C(0x03400084)) == UINT32_C(0x33),
+          "both ADBIO pins are driven high");
   free(image);
   machine_destroy(instance);
 }
@@ -2680,8 +2918,6 @@ typedef struct guest_op {
 #define OP_LDRB(rd) (UINT32_C(0xe5d20000) | ((uint32_t)(rd) << 12U))
 #define SET_MSYSBITS(value) {OP_STR, UINT32_C(0x03300004), (value)}
 #define REMAP {OP_STR, UINT32_C(0), UINT32_C(0)}
-#define COUNT_OF(array) (sizeof(array) / sizeof((array)[0]))
-
 static void build_access_image(uint8_t *image, const guest_op *ops,
                                size_t count) {
   size_t index;
@@ -3432,6 +3668,30 @@ int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--write-vram-entry") == 0) {
     return export_vram_entry_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-entry") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_ENTRY) ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-other") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_OTHER) ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-bypass") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_BYPASS) ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-vram") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_VRAM) ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-rom") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_ROM) ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-twice") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_TWICE) ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE;
+  }
   if (argc != 1) {
     (void)fprintf(stderr,
                   "usage: boot_witness [--write-fixture PATH|--write-short PATH|"
@@ -3439,7 +3699,10 @@ int main(int argc, char **argv) {
                   "--write-config-remap PATH|--write-config-stop PATH|"
                   "--write-dram-entry PATH|--write-dram-stay PATH|"
                   "--write-sizing-entry PATH|--write-sizing-wrong PATH|"
-                  "--write-vram-entry PATH]\n");
+                  "--write-vram-entry PATH|--write-kernel-entry PATH|"
+                  "--write-kernel-other PATH|--write-kernel-bypass PATH|"
+                  "--write-kernel-vram PATH|--write-kernel-rom PATH|"
+                  "--write-kernel-twice PATH]\n");
     return EXIT_FAILURE;
   }
 
@@ -3458,6 +3721,20 @@ int main(int argc, char **argv) {
                         UINT32_C(0x11), UINT32_C(0x40)); /* Driven pad. */
   test_clio_config_word(UINT32_C(0x03400084), UINT32_C(1),
                         UINT32_C(0), UINT32_C(0x40)); /* Input pulldown. */
+  test_clio_config_word(UINT32_C(0x03400084), UINT32_C(0x33),
+                        UINT32_C(0x33), UINT32_C(0x4)); /* ADBIO pins. */
+  test_clio_config_word(UINT32_C(0x03400084), UINT32_C(0x33),
+                        UINT32_C(0x33), UINT32_C(0x8)); /* ADBIO pins. */
+  test_clio_config_word(UINT32_C(0x03400084), UINT32_C(0x33),
+                        UINT32_C(0x33), UINT32_C(0x40)); /* ADBIO pins. */
+  test_clio_config_word(UINT32_C(0x03400084), UINT32_C(0x33),
+                        UINT32_C(0x33), UINT32_C(0x80)); /* ADBIO pins. */
+  test_clio_config_word(UINT32_C(0x03400084), UINT32_C(0x22),
+                        UINT32_C(0x22), UINT32_C(0x4)); /* ADBIO pins. */
+  test_clio_config_word(UINT32_C(0x03400084), UINT32_C(0x13),
+                        UINT32_C(0x11), UINT32_C(0x4)); /* ADBIO pins. */
+  test_clio_config_word(UINT32_C(0x03400084), UINT32_C(0x2),
+                        UINT32_C(0x0), UINT32_C(0x4)); /* ADBIO pins. */
   test_clio_power_on_latch();
   test_madam_revision_diagnostic_write();
   test_brooktree_register_writes();
@@ -3470,6 +3747,9 @@ int main(int argc, char **argv) {
   test_instances_and_edges();
   test_config_to_remap();
   test_madam_configuration();
+  test_madam_control();
+  test_line_counter();
+  test_kernel_handoff();
   test_byte_store_to_rom_is_read_only();
   test_condition_field();
   test_data_processing();

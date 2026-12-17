@@ -90,6 +90,10 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-sizing-entry "$task_dir/sizing-entry.bin"
   "$task_dir/boot_witness" --write-sizing-wrong "$task_dir/sizing-wrong.bin"
   "$task_dir/boot_witness" --write-vram-entry "$task_dir/vram-entry.bin"
+  for variant in entry other bypass vram rom twice; do
+    "$task_dir/boot_witness" "--write-kernel-$variant" \
+      "$task_dir/kernel-$variant.bin"
+  done
 
   positive_output=$("$task_dir/trace-firmware" "$task_dir/authored.bin")
   repeat_output=$("$task_dir/trace-firmware" "$task_dir/authored.bin")
@@ -145,8 +149,8 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'first-stop reason=budget stage=budget tick=1000000 address=03000018' \
-    'guest-work attempted=1000000' > "$task_dir/loop.expected"
+    'first-stop reason=budget stage=budget tick=10000000 address=03000018' \
+    'guest-work attempted=10000000' > "$task_dir/loop.expected"
   cmp "$task_dir/loop.expected" "$task_dir/loop.out"
 
   "$task_dir/trace-firmware" "$task_dir/config-remap.bin" > "$task_dir/config-remap.out"
@@ -233,6 +237,85 @@ trace_smoke() {
     'first-stop reason=unsupported stage=decode tick=9 address=00000000' \
     'guest-work attempted=10' > "$task_dir/vram-entry.expected"
   cmp "$task_dir/vram-entry.expected" "$task_dir/vram-entry.out"
+
+  # Kernel milestones. The poll's load runs as tick 14 + 5n, so its first line
+  # of 10 or more is tick 7934 and the jump to the header is tick 7953.
+  "$task_dir/trace-firmware" "$task_dir/kernel-entry.bin" > "$task_dir/kernel-entry.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=7954 address=00010000' \
+    'kernel-entry tick=7958 address=00010100' \
+    'first-stop reason=unsupported stage=decode tick=7958 address=00010100' \
+    'guest-work attempted=7959' > "$task_dir/kernel-entry.expected"
+  cmp "$task_dir/kernel-entry.expected" "$task_dir/kernel-entry.out"
+  "$task_dir/trace-firmware" "$task_dir/kernel-entry.bin" > "$task_dir/kernel-entry-repeat.out"
+  cmp "$task_dir/kernel-entry.out" "$task_dir/kernel-entry-repeat.out"
+
+  # The entry is the address observed, not a fixed one.
+  "$task_dir/trace-firmware" "$task_dir/kernel-other.bin" > "$task_dir/kernel-other.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=7954 address=00010000' \
+    'kernel-entry tick=7958 address=00010120' \
+    'first-stop reason=unsupported stage=decode tick=7958 address=00010120' \
+    'guest-work attempted=7959' > "$task_dir/kernel-other.expected"
+  cmp "$task_dir/kernel-other.expected" "$task_dir/kernel-other.out"
+
+  # Entering at the header exit skips the image start: no kernel line.
+  "$task_dir/trace-firmware" "$task_dir/kernel-bypass.bin" > "$task_dir/kernel-bypass.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'first-stop reason=unsupported stage=decode tick=7955 address=00010100' \
+    'guest-work attempted=7956' > "$task_dir/kernel-bypass.expected"
+  cmp "$task_dir/kernel-bypass.expected" "$task_dir/kernel-bypass.out"
+
+  # A fetch outside DRAM is neither the image nor the entry.
+  "$task_dir/trace-firmware" "$task_dir/kernel-vram.bin" > "$task_dir/kernel-vram.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=7954 address=00010000' \
+    'first-stop reason=unsupported stage=decode tick=7958 address=00200000' \
+    'guest-work attempted=7959' > "$task_dir/kernel-vram.expected"
+  cmp "$task_dir/kernel-vram.expected" "$task_dir/kernel-vram.out"
+  "$task_dir/trace-firmware" "$task_dir/kernel-rom.bin" > "$task_dir/kernel-rom.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'first-stop reason=unsupported stage=decode tick=7958 address=00010100' \
+    'guest-work attempted=7959' > "$task_dir/kernel-rom.expected"
+  cmp "$task_dir/kernel-rom.expected" "$task_dir/kernel-rom.out"
+
+  # A header entered again and again reports once. Five instructions per pass
+  # from tick 7954 leave the next fetch at 0x00010004 when the cap is reached.
+  "$task_dir/trace-firmware" "$task_dir/kernel-twice.bin" > "$task_dir/kernel-twice.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=7954 address=00010000' \
+    'kernel-entry tick=7958 address=00010100' \
+    'first-stop reason=budget stage=budget tick=10000000 address=00010004' \
+    'guest-work attempted=10000000' > "$task_dir/kernel-twice.expected"
+  cmp "$task_dir/kernel-twice.expected" "$task_dir/kernel-twice.out"
 
   if negative_output=$("$task_dir/trace-firmware" "$task_dir/short.bin"); then
     echo "short trace input unexpectedly admitted" >&2
