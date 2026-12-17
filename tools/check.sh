@@ -4,7 +4,7 @@ cd "$(git rev-parse --show-toplevel)"
 
 mode=${1:-full}
 if [ "$#" -gt 2 ]; then
-  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--try-check|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
   exit 2
 fi
 case "$mode" in
@@ -533,6 +533,206 @@ stock_allow() {
   stock_git commit -qm control
 }
 
+# tools/try-preview.sh in a throwaway copy of the files it needs. No window can
+# open, even from a regressed script: the copy passes the program it selects to
+# a recording stub instead of running it, and its Applications folders are moved
+# under the task directory.
+try_preview_control() {
+  try_repo="$task_dir/try-repo"
+  try_os=$(uname -s)
+  try_stub="$task_dir/try-stub"
+  try_args="$task_dir/try-stub.args"
+  try_root="$task_dir/try-system"
+  try_home="$task_dir/try-home"
+  try_bin="$task_dir/try-bin"
+  try_app=Applications/RetroArch.app/Contents/MacOS/RetroArch
+  try_log="$task_dir/try.log"
+  mkdir -p "$try_repo/tools" "$try_repo/src" "$try_repo/fixtures" \
+    "$try_repo/tests" "$try_repo/third_party/libretro"
+  for file in tools/check.sh src/machine.c src/machine.h \
+    src/libretro_preview.c fixtures/play_image.h tests/play_witness.c \
+    third_party/libretro/libretro.h; do
+    cp "$file" "$try_repo/$file"
+  done
+  git init -q "$try_repo"
+  # Both rewrites are checked before anything runs: one launch line, replaced.
+  # shellcheck disable=SC2016
+  sed -e 's|^exec "$program" |exec "$THREEDEUCE_TEST_STUB" "$program" |' \
+    -e 's|/Applications/|$THREEDEUCE_TEST_ROOT/Applications/|g' \
+    tools/try-preview.sh > "$try_repo/tools/try-preview.sh"
+  # shellcheck disable=SC2016
+  if [ "$(grep -c '^[[:space:]]*exec ' "$try_repo/tools/try-preview.sh")" != 1 ] ||
+    ! grep -qxF 'exec "$THREEDEUCE_TEST_STUB" "$program" "$@" -L "$core" "$content"' \
+      "$try_repo/tools/try-preview.sh"; then
+    echo "try preview control: the launch line changed, so nothing was run" >&2
+    exit 1
+  fi
+  chmod +x "$try_repo/tools/try-preview.sh"
+  # The stub must expand its own variables.
+  # shellcheck disable=SC2016
+  printf '%s\n' '#!/bin/sh' 'printf '\''%s\n'\'' "$@" > "$0.args"' \
+    'pwd -P > "$0.cwd"' > "$try_stub"
+  chmod +x "$try_stub"
+  # Harmless stand-ins for anything a regression might find on PATH, and for an
+  # installed RetroArch.
+  mkdir -p "$try_bin" "$try_root/${try_app%/*}" "$try_home"
+  printf '%s\n' '#!/bin/sh' 'exit 97' > "$try_bin/retroarch"
+  chmod +x "$try_bin/retroarch"
+  # One file where the filesystem ignores case.
+  [ -e "$try_bin/RetroArch" ] || cp "$try_bin/retroarch" "$try_bin/RetroArch"
+  cp "$try_bin/retroarch" "$try_bin/open"
+  cp "$try_bin/retroarch" "$try_root/$try_app"
+  # The script asks uname which host it is on; the search cases answer for it.
+  # shellcheck disable=SC2016
+  printf '%s\n' '#!/bin/sh' 'echo "$THREEDEUCE_TEST_OS"' > "$try_bin/uname"
+  chmod +x "$try_bin/uname"
+  export THREEDEUCE_TEST_OS="$try_os"
+  # The directory the launch cases run from, outside the copy.
+  try_cwd="$task_dir/try caller"
+  mkdir -p "$try_cwd"
+  cp "$try_bin/retroarch" "$try_cwd/chosen-program"
+  cp "$try_bin/retroarch" "$try_bin/chosen-program"
+  # try_run PROGRAM COMPILER [ARGUMENT...], from that directory.
+  try_run() {
+    try_program=$1
+    try_compiler=$2
+    shift 2
+    rm -f "$try_args"
+    (cd "$try_cwd" && PATH="$try_bin:$PATH" HOME="$try_home" \
+      THREEDEUCE_TEST_STUB="$try_stub" THREEDEUCE_TEST_ROOT="$try_root" \
+      THREEDEUCE_RETROARCH="$try_program" CC="$try_compiler" \
+      "$try_repo/tools/try-preview.sh" "$@") > "$try_log" 2>&1
+  }
+  try_fail() {
+    echo "try preview control failed: $1" >&2
+    cat "$try_log" >&2
+    exit 1
+  }
+
+  if THREEDEUCE_TEST_OS=Darwin try_run "$task_dir/no-such-program" "$cc" ||
+    ! grep -q '^RetroArch was not found\.' "$try_log" ||
+    grep -qF "${task_dir##*/}" "$try_log" || [ -e "$try_repo/.local" ]; then
+    try_fail 'missing program'
+  fi
+
+  # A bare override names the file in the caller's directory, not one on PATH.
+  try_run chosen-program "$cc" --max-frames 1 || try_fail 'launch'
+  extension=so
+  if [ "$(uname -s)" = Darwin ]; then
+    extension=dylib
+  fi
+  core="$try_repo/.local/try/threedeuce_libretro.$extension"
+  content="$try_repo/.local/try/threedeuce-diagnostic.td3diag"
+  {
+    read -r selected && read -r first && read -r second && read -r third &&
+      read -r core_argument && read -r content_argument && ! read -r _
+  } < "$try_args" || try_fail 'argument count'
+  case "$selected" in
+    /*/"try caller/chosen-program") ;;
+    *) try_fail 'relative override' ;;
+  esac
+  if [ "$first $second $third" != '--max-frames 1 -L' ]; then
+    try_fail 'arguments'
+  fi
+  if [ "$(cat "$try_stub.cwd")" != "$(cd "$try_cwd" && pwd -P)" ]; then
+    try_fail 'working directory'
+  fi
+  case "$core_argument" in
+    /*/.local/try/"${core##*/}") ;;
+    *) try_fail 'core argument' ;;
+  esac
+  case "$content_argument" in
+    /*/.local/try/"${content##*/}") ;;
+    *) try_fail 'content argument' ;;
+  esac
+  "$task_dir/play_witness" --write-fixture "$task_dir/try-expected.bin"
+  cmp "$task_dir/try-expected.bin" "$content" || try_fail 'exported diagnostic'
+  # Intentional word splitting supplies the compiler flag list.
+  # shellcheck disable=SC2086
+  "$cc" $strict_flags -O2 tests/libretro_preview_abi.c -ldl \
+    -o "$task_dir/try-abi"
+  "$task_dir/try-abi" "$core_argument" "$content_argument" > "$try_log" 2>&1 ||
+    try_fail 'built core and content'
+
+  # Each build step fails alone, with the last good outputs still in place.
+  # try_compiler NAME ARGUMENT: the compiler, refusing one argument.
+  try_compiler() {
+    # shellcheck disable=SC2016
+    printf '%s\n' '#!/bin/sh' 'for argument do' \
+      "  [ \"\$argument\" != '$2' ] || { echo \"refused by \$0\" >&2; exit 1; }" \
+      'done' \
+      'exec "$THREEDEUCE_TEST_CC" "$@"' > "$task_dir/$1"
+    chmod +x "$task_dir/$1"
+  }
+  try_compiler try-no-core -shared
+  try_compiler try-no-fixture tests/play_witness.c
+  # Run by a relative path with a decoy in CDPATH, then through relative and
+  # absolute symlinks.
+  mkdir -p "$task_dir/try-decoy/tools" "$task_dir/try links"
+  if ! (cd "$try_repo" && CDPATH="$task_dir/try-decoy" PATH="$try_bin:$PATH" \
+    THREEDEUCE_TEST_STUB="$try_stub" THREEDEUCE_TEST_ROOT="$try_root" \
+    THREEDEUCE_RETROARCH="$try_stub" CC="$cc" \
+    tools/try-preview.sh) > "$try_log" 2>&1 ||
+    [ "$(wc -l < "$try_log")" -ne 1 ]; then
+    try_fail 'CDPATH'
+  fi
+  ln -s ../try-repo/tools/try-preview.sh "$task_dir/try links/relative"
+  ln -s "$task_dir/try links/relative" "$task_dir/try links/absolute"
+  rm -f "$try_args"
+  if ! (cd "$task_dir" && PATH="$try_bin:$PATH" \
+    THREEDEUCE_TEST_STUB="$try_stub" THREEDEUCE_TEST_ROOT="$try_root" \
+    THREEDEUCE_RETROARCH="$try_stub" CC="$cc" \
+    "try links/absolute") > "$try_log" 2>&1 || [ ! -f "$try_args" ]; then
+    try_fail 'symlink'
+  fi
+
+  # try_refused OS PROGRAM MESSAGE NAME
+  try_refused() {
+    if THREEDEUCE_TEST_OS=$1 try_run "$2" "$cc" || [ -e "$try_args" ] ||
+      [ "$(cat "$try_log")" != "RetroArch was not found. $3" ]; then
+      try_fail "$4"
+    fi
+  }
+  mac_refusal='Install RetroArch for macOS in an Applications folder, or set THREEDEUCE_RETROARCH to its program.'
+  other_refusal='Set THREEDEUCE_RETROARCH to its program.'
+  # An override that cannot run is refused, with an installed one to fall to.
+  printf '%s\n' '#!/bin/sh' > "$try_cwd/not-executable"
+  try_refused Darwin not-executable "$mac_refusal" 'non-executable override'
+  try_refused Darwin "$try_bin" "$mac_refusal" 'directory override'
+  # Only macOS searches the Applications folders.
+  try_refused Linux '' "$other_refusal" 'search off macOS'
+
+  # try_found PROGRAM NAME: what the search selects with no override.
+  try_found() {
+    if ! THREEDEUCE_TEST_OS=Darwin try_run '' "$cc" ||
+      [ "$(head -n 1 "$try_args")" != "$1" ]; then
+      try_fail "$2"
+    fi
+  }
+  mkdir -p "$try_home$try_root/${try_app%/*}"
+  cp "$try_bin/retroarch" "$try_home$try_root/$try_app"
+  try_found "$try_root/$try_app" 'system Applications folder first'
+  chmod -x "$try_root/$try_app"
+  try_found "$try_home$try_root/$try_app" 'home Applications folder'
+  rm "$try_home$try_root/$try_app"
+  try_refused Darwin '' "$mac_refusal" 'nothing installed'
+
+  # try_broken COMPILER MESSAGE: one line, with no path to this host.
+  try_broken() {
+    if THREEDEUCE_TEST_CC="$cc" try_run "$try_stub" "$1" ||
+      [ -e "$try_args" ] || [ ! -s "$try_repo/.local/try/build.log" ] ||
+      [ "$(cat "$try_log")" != "$2 See .local/try/build.log in the checkout." ]
+    then
+      try_fail "broken build with ${1##*/}"
+    fi
+  }
+  try_broken "$task_dir/try-no-core" 'The preview core did not build.'
+  try_broken "$task_dir/try-no-fixture" \
+    'The authored diagnostic was not written.'
+  try_broken no-such-compiler 'The preview core did not build.'
+  echo "try preview control: pass"
+}
+
 case "$mode" in
   --platform)
     # The portable subset for hosts that pull requests do not cover.
@@ -548,6 +748,9 @@ case "$mode" in
     "$task_dir/play_witness"
     "$task_dir/sector_witness"
     trace_smoke
+    if [ "$(uname -s)" = Darwin ]; then
+      try_preview_control
+    fi
     echo "platform gate: pass"
     ;;
   --rtf)
@@ -573,6 +776,10 @@ case "$mode" in
   --sector-quick)
     compile_sector
     "$task_dir/sector_witness"
+    ;;
+  --try-check)
+    compile_play
+    try_preview_control
     ;;
   --write-play-fixture)
     if [ "$#" -ne 2 ]; then
@@ -645,6 +852,7 @@ case "$mode" in
     done
     trace_smoke
     trace_stock_control
+    try_preview_control
     # The branch table is indexed by guest addresses, so its two controls also
     # run under both sanitizers, against the transcripts just checked.
     # shellcheck disable=SC2086
@@ -667,7 +875,7 @@ case "$mode" in
     echo "gate-time-seconds=$((end_time - start_time))"
     ;;
   *)
-    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--try-check|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
     exit 2
     ;;
 esac
