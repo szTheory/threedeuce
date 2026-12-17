@@ -21,6 +21,11 @@
 #define TRACE_OPERATOR_ENTRY UINT32_C(0x00020000)
 #define TRACE_OPERATOR_CODE UINT32_C(0x00020100)
 #define TRACE_USER_MODE UINT32_C(0x10)
+/* The software interrupt vector, and the address after the operator's SWI, from
+   static reading. */
+#define TRACE_SWI_VECTOR UINT32_C(0x00000008)
+#define TRACE_SWI_RETURN UINT32_C(0x00020a30)
+#define TRACE_SUPERVISOR_MODE UINT32_C(0x13)
 /* Branch edges are kept for the first 64 KiB of the unpacked image, one per
    source word. */
 #define TRACE_BRANCH_END (TRACE_KERNEL_IMAGE + UINT32_C(0x00010000))
@@ -42,6 +47,8 @@ typedef struct trace_state {
   int operator_create_seen;
   int operator_entry_seen;
   int operator_code_seen;
+  int swi_vector_seen;
+  int swi_return_seen;
   uint32_t last_fetch_value;
   uint32_t last_fetch_mode;
   /* The last fetch from the C entry on, or 0 if it was not from DRAM. */
@@ -155,6 +162,24 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
       event->mode == TRACE_USER_MODE) {
     state->operator_code_seen = 1;
     (void)printf("operator-code tick=%" PRIu64 " address=%08" PRIx32
+                 " mode=%02" PRIx32 "\n",
+                 event->tick, event->address, event->mode);
+  }
+  /* In this model software interrupt is the only way from user to supervisor
+     mode, so gating on operator_code_seen is what makes the entry come from the
+     operator's user code. The next exception type added must revisit this. */
+  if (state->operator_code_seen && !state->swi_vector_seen &&
+      event->address == TRACE_SWI_VECTOR &&
+      event->mode == TRACE_SUPERVISOR_MODE) {
+    state->swi_vector_seen = 1;
+    (void)printf("swi-vector tick=%" PRIu64 " address=%08" PRIx32
+                 " mode=%02" PRIx32 "\n",
+                 event->tick, event->address, event->mode);
+  }
+  if (state->swi_vector_seen && !state->swi_return_seen &&
+      event->address == TRACE_SWI_RETURN && event->mode == TRACE_USER_MODE) {
+    state->swi_return_seen = 1;
+    (void)printf("swi-return tick=%" PRIu64 " address=%08" PRIx32
                  " mode=%02" PRIx32 "\n",
                  event->tick, event->address, event->mode);
   }
