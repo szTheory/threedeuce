@@ -3798,6 +3798,8 @@ static void test_failed_block_transfers(machine *instance, uint8_t *image) {
        MACHINE_STAGE_DATA_WRITE, 0x03300580U, MACHINE_BUS_UNMAPPED, 0U},
       {0xe8a0000eU, 0x03400100U, MACHINE_STATUS_DATA_UNMAPPED,
        MACHINE_STAGE_DATA_WRITE, 0x03400100U, MACHINE_BUS_UNMAPPED, 0U},
+      {0xe8a0000eU, 0x03400048U, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE, 0x03400048U, MACHINE_BUS_UNMAPPED, 0U},
       /* STMDB, LDMDB and STMDA that wrap below address zero. */
       {0xe9200006U, 0x00000004U, MACHINE_STATUS_DATA_UNMAPPED,
        MACHINE_STAGE_DATA_WRITE, 0xfffffffcU, MACHINE_BUS_UNMAPPED, 0U},
@@ -5224,6 +5226,136 @@ static void test_timer_holds(machine *instance, uint8_t *image) {
           "a timer count keeps its value while the guest spins");
 }
 
+/* The interrupt mask and timer control banks: set address, clear address. */
+enum { SET_CLEAR_BANKS = 4 };
+
+static const uint32_t set_clear_pairs[SET_CLEAR_BANKS][2] = {
+    {0x03400048U, 0x0340004cU},
+    {0x03400068U, 0x0340006cU},
+    {0x03400200U, 0x03400204U},
+    {0x03400208U, 0x0340020cU},
+};
+
+static int banks_read(const machine *instance, const uint32_t *expected) {
+  unsigned bank;
+  unsigned side;
+  for (bank = 0U; bank < (unsigned)SET_CLEAR_BANKS; bank += 1U) {
+    for (side = 0U; side < 2U; side += 1U) {
+      uint32_t value = 0U;
+      if (machine_inspect_word(instance, set_clear_pairs[bank][side],
+                               &value) != MACHINE_STATUS_OK ||
+          value != (expected == NULL ? 0U : expected[bank])) {
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static void test_set_clear_results(machine *instance, uint8_t *image) {
+  unsigned bank;
+  for (bank = 0U; bank < (unsigned)SET_CLEAR_BANKS; bank += 1U) {
+    const guest_op ops[] = {
+        {OP_STR, set_clear_pairs[bank][0], 0x00000005U},
+        {OP_STR, set_clear_pairs[bank][0], 0x80000002U},
+        {OP_STR, set_clear_pairs[bank][1], 0x00000001U},
+        {OP_LDR(4), set_clear_pairs[bank][0], 0U},
+        {OP_LDR(5), set_clear_pairs[bank][1], 0U},
+    };
+    run_ops(instance, image, ops, COUNT_OF(ops));
+    REQUIRE(reg(instance, 4U) == 0x80000006U &&
+                reg(instance, 5U) == 0x80000006U,
+            "a bank sets, clears and reads at both its addresses");
+  }
+}
+
+static void test_set_clear_lifetime(machine *instance, uint8_t *image) {
+  static const uint32_t expected[SET_CLEAR_BANKS] = {
+      0x11111111U, 0x22222222U, 0x44444444U, 0x88888888U};
+  guest_op ops[SET_CLEAR_BANKS];
+  machine *other = NULL;
+  unsigned bank;
+  for (bank = 0U; bank < (unsigned)SET_CLEAR_BANKS; bank += 1U) {
+    ops[bank] =
+        (guest_op){OP_STR, set_clear_pairs[bank][0], expected[bank]};
+  }
+  REQUIRE(machine_create(&other) == MACHINE_STATUS_OK,
+          "second set and clear machine");
+  if (other == NULL) {
+    return;
+  }
+  build_access_image(image, ops, COUNT_OF(ops));
+  load_fixture(other, image);
+  run_ops(instance, image, ops, COUNT_OF(ops));
+  REQUIRE(banks_read(instance, expected), "the four banks do not alias");
+  REQUIRE(banks_read(other, NULL), "the banks are private to one instance");
+  REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK &&
+              banks_read(instance, NULL),
+          "a reset clears every bank");
+  run_ops(instance, image, ops, COUNT_OF(ops));
+  load_fixture(instance, image);
+  REQUIRE(banks_read(instance, NULL), "a reload clears every bank");
+  machine_destroy(other);
+}
+
+/* Nothing is delivered and no timer counts, with IRQ and FIQ enabled. */
+static void test_set_clear_inert(machine *instance, uint8_t *image) {
+  static const guest_op ops[] = {
+      {OP_STR, 0x03400048U, 0xffffffffU},
+      {OP_STR, 0x03400068U, 0xffffffffU},
+      {OP_STR, 0x03400100U, 0x00001234U},
+      {OP_STR, 0x03400200U, 0xffffffffU},
+      {OP_STR, 0x03400208U, 0xffffffffU},
+      {OP_STR, 0x03400044U, 0xffffffffU},
+      {OP_LDR(4), 0x03400040U, 0U},
+  };
+  size_t end = 0x40U + COUNT_OF(ops) * 12U;
+  machine_stop stop;
+  build_access_image(image, ops, COUNT_OF(ops));
+  put_be32(image, end, UINT32_C(0xe321f013));      /* MSR CPSR_c, #0x13. */
+  put_be32(image, end + 4U, UINT32_C(0xeafffffe)); /* B . */
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 500000U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              stop.cpu_address == 0x03000000U + (uint32_t)end + 4U,
+          "a masked and enabled guest is never interrupted");
+  REQUIRE(reg(instance, 4U) == 0U &&
+              word_at(instance, 0x03400100U) == 0x1234U &&
+              word_at(instance, 0x03400048U) == 0xffffffffU &&
+              word_at(instance, 0x03400068U) == 0xffffffffU,
+          "no interrupt pends, no timer counts and the masks hold");
+}
+
+static void test_set_clear_refusals(machine *instance, uint8_t *image) {
+  unsigned bank;
+  unsigned side;
+  for (bank = 0U; bank < (unsigned)SET_CLEAR_BANKS; bank += 1U) {
+    for (side = 0U; side < 2U; side += 1U) {
+      uint32_t address = set_clear_pairs[bank][side];
+      require_word_stops(instance, image,
+                         (guest_op){OP_LDRB(4), address, 0U},
+                         MACHINE_STAGE_DATA_READ);
+      require_word_stops(instance, image, (guest_op){OP_STRB, address, 0U},
+                         MACHINE_STAGE_DATA_WRITE);
+    }
+  }
+}
+
+static void test_clio_set_clear(void) {
+  machine *instance;
+  uint8_t *image;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  test_set_clear_results(instance, image);
+  test_set_clear_lifetime(instance, image);
+  test_set_clear_inert(instance, image);
+  test_set_clear_refusals(instance, image);
+  free(image);
+  machine_destroy(instance);
+}
+
 static void test_stored_registers(void) {
   machine *instance;
   uint8_t *image;
@@ -5555,6 +5687,7 @@ int main(int argc, char **argv) {
   test_memory_configuration();
   test_stub_devices();
   test_stored_registers();
+  test_clio_set_clear();
   test_decoder_sweep();
   if (failures != 0U) {
     (void)fprintf(stderr, "boot witness: %u assertion(s) failed\n", failures);
