@@ -100,7 +100,7 @@ trace_smoke() {
   for variant in entry other bypass vram rom twice calls skip skip-first \
     skip-second stale return modes c-skip c-loop c-away c-bounds create \
     create-skip create-loop operator operator-svc operator-skip \
-    operator-early; do
+    operator-early operator-twice; do
     "$task_dir/boot_witness" "--write-kernel-$variant" \
       "$task_dir/kernel-$variant.bin"
   done
@@ -575,6 +575,25 @@ trace_smoke() {
     'first-stop reason=unsupported stage=decode tick=7978 address=00020000' \
     'guest-work attempted=7979' > "$task_dir/kernel-operator-early.expected"
   cmp "$task_dir/kernel-operator-early.expected" "$task_dir/kernel-operator-early.out"
+
+  # Each operator line reports once. This guest fetches both addresses twice in
+  # user mode, as the stop past the second pass shows.
+  "$task_dir/trace-firmware" "$task_dir/kernel-operator-twice.bin" > "$task_dir/kernel-operator-twice.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=7991 address=00010000 mode=13' \
+    'kernel-entry tick=7995 address=00010100 mode=13' \
+    'kernel-c-entry tick=7996 address=00011928 mode=13' \
+    'operator-entry tick=8001 address=00020000 mode=10' \
+    'operator-code tick=8002 address=00020100 mode=10' \
+    'private-instruction value=ef000000' \
+    'first-stop reason=unsupported stage=decode tick=8009 address=0002010c' \
+    'guest-work attempted=8010' > "$task_dir/kernel-operator-twice.expected"
+  cmp "$task_dir/kernel-operator-twice.expected" "$task_dir/kernel-operator-twice.out"
 
   # One refused access each: the width is observed, and only a write keeps
   # its value, on a private line.

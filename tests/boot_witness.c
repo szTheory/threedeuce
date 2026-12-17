@@ -1583,7 +1583,8 @@ typedef enum kernel_variant {
   KERNEL_OPERATOR,
   KERNEL_OPERATOR_SVC,
   KERNEL_OPERATOR_SKIP,
-  KERNEL_OPERATOR_EARLY
+  KERNEL_OPERATOR_EARLY,
+  KERNEL_OPERATOR_TWICE
 } kernel_variant;
 
 typedef struct kernel_patch {
@@ -1892,6 +1893,24 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x00010108U, 0xe3a0e802U}, /* MOV lr, #0x20000. */
         {0x0001010cU, 0xe1b0f00eU}, /* MOVS pc, lr. */
         {0x00020000U, 0xef000000U}, /* SWI. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
+  if (variant == KERNEL_OPERATOR_TWICE) {
+    /* Both operator addresses are fetched twice in user mode. */
+    static const kernel_patch patches[] = {
+        {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
+        {0x00010108U, 0x00011928U},
+        {0x00011928U, 0xe3a00000U}, /* MOV r0, #0. */
+        {0x0001192cU, 0xe3a01010U}, /* MOV r1, #0x10. */
+        {0x00011930U, 0xe169f001U}, /* MSR SPSR, r1. */
+        {0x00011934U, 0xe3a0e802U}, /* MOV lr, #0x20000. */
+        {0x00011938U, 0xe1b0f00eU}, /* MOVS pc, lr. */
+        {0x00020000U, 0xea00003eU}, /* B 0x00020100. */
+        {0x00020100U, 0xe2800001U}, /* ADD r0, r0, #1. */
+        {0x00020104U, 0xe3500002U}, /* CMP r0, #2. */
+        {0x00020108U, 0x3affffbcU}, /* BCC 0x00020000. */
+        {0x0002010cU, 0xef000000U}, /* SWI. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -4074,6 +4093,43 @@ static void test_user_bank_load_stops(machine *instance, uint8_t *image) {
   REQUIRE(okay, "a failed user bank load changes no register");
 }
 
+/* The base comes from the current mode, also where it is banked: r13 in every
+   privileged mode and r8 in FIQ. The user bank's r8 and r13 point at a decoy. */
+static void test_user_bank_load_base(machine *instance, uint8_t *image) {
+  static const unsigned bases[2] = {8U, 13U};
+  const uint32_t current = BANK_DATA + 0x20U;
+  const uint32_t decoy = BANK_DATA + 0x40U;
+  size_t slot;
+  size_t index;
+  for (slot = 0U; slot < PRIVILEGED_MODES; slot += 1U) {
+    for (index = 0U; index < COUNT_OF(bases); index += 1U) {
+      unsigned base = bases[index];
+      program code;
+
+      start_program(&code, image);
+      emit_load(&code, 2U, BANK_DATA);
+      emit_mode(&code, privileged[slot]);
+      (void)emit(&code, UINT32_C(0xe8d22100)); /* LDMIA r2, {r8, r13}^. */
+      (void)emit(&code, UINT32_C(0xe1a00000)); /* MOV r0, r0. */
+      emit_load(&code, base, current);
+      /* LDMIA base, {r3}^. */
+      (void)emit(&code, UINT32_C(0xe8d00008) | ((uint32_t)base << 16U));
+      (void)emit(&code, UINT32_C(0xe1a00000));
+      put_be32(image, BANK_DATA, decoy);
+      put_be32(image, BANK_DATA + 4U, decoy);
+      put_be32(image, current, UINT32_C(0x600d0001));
+      put_be32(image, decoy, UINT32_C(0xbad00001));
+      load_fixture(instance, image);
+      run_to(instance, code.at);
+      if (reg(instance, 3U) != UINT32_C(0x600d0001) ||
+          reg(instance, base) != current) {
+        (void)fprintf(stderr, "mode %u base r%u\n", (unsigned)slot, base);
+        REQUIRE(0, "a user bank load takes its base from the current mode");
+      }
+    }
+  }
+}
+
 static void test_user_bank_load(void) {
   machine *instance;
   uint8_t *image;
@@ -4084,6 +4140,7 @@ static void test_user_bank_load(void) {
   test_user_bank_load_modes(instance, image);
   test_user_bank_load_forms(instance, image);
   test_user_bank_load_stops(instance, image);
+  test_user_bank_load_base(instance, image);
   free(image);
   machine_destroy(instance);
 }
@@ -6343,6 +6400,10 @@ int main(int argc, char **argv) {
   }
   if (argc == 3 && strcmp(argv[1], "--write-kernel-operator-early") == 0) {
     return export_kernel_fixture(argv[2], KERNEL_OPERATOR_EARLY) ? EXIT_SUCCESS
+                                                                 : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-operator-twice") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_OPERATOR_TWICE) ? EXIT_SUCCESS
                                                                  : EXIT_FAILURE;
   }
   if (argc == 3 && strcmp(argv[1], "--write-kernel-c-bounds") == 0) {
