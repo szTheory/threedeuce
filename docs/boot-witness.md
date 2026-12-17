@@ -505,14 +505,29 @@ use this bounded procedure:
    `tools/trace-stock.sh` does steps 3 and 4 in one command. Copy
    `.env.example` to the ignored `.env` and set `THREEDEUCE_FZ1_IMAGE` there;
    a relative path is taken from the repository root, and a variable already
-   set in the shell takes priority. The script builds the tracer, runs it once
-   under the same alarm and keeps the binary, `trace.out` and `trace.timing`
-   in a new owner-only `.local/trace.*` directory, without printing the image
-   path. It times the run only where `/usr/bin/time` exists. It does not check
-   extent, digests or authorization, so steps 1 and 2 still come first. To
-   load the same setting for step 2, run its commands through the loader, for
-   example `tools/with-env.sh sh -c 'wc -c < "$THREEDEUCE_FZ1_IMAGE"'`, from
-   the repository root.
+   set in the shell takes priority. The script builds the tracer and runs it
+   once under the same alarm, without printing the image path. It times the run
+   only where `/usr/bin/time` exists.
+
+   Each run keeps an owner-only `.local/stock-runs/phase-P/N/` directory with
+   the tracer binary, `trace.out`, `trace.timing` and `record`. The record
+   holds the source revision, the image SHA-256 and the exit status. The
+   tracked `tools/stock-allowance` names the phase `P` and the number of runs
+   granted for it, so a new or larger grant is a commit. Every attempt that
+   reaches the guest start counts, including a host timeout or a crash; its
+   record may lack the status if the script itself was stopped. A refusal or a
+   compile failure does not count. Besides an unset or unreadable image, the
+   script refuses a missing or malformed allowance, a run past the allowance,
+   and a tracked change or untracked file under `src/` or `tools/`.
+
+   The count is per checkout. Deleting `.local` or running the tracer by hand
+   bypasses it, and there is no tamper protection: it guards against mistakes,
+   not evasion. The runner is not exercised on Windows. It does not check
+   extent, compare the digest with a known value or check authorization, so
+   steps 1 and 2 still come first. To load the same setting for step 2, run its
+   commands through the loader, for example
+   `tools/with-env.sh sh -c 'wc -c < "$THREEDEUCE_FZ1_IMAGE"'`, from the
+   repository root.
 5. Preserve only the candidate identity, source and environment, local digest,
    authorized scope, sanitized milestone/stop tuples, the separate host
    elapsed result, and disposition in ignored local or external storage.

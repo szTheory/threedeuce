@@ -411,9 +411,32 @@ trace_stock_control() {
     stock_fail 'new phase'
   fi
 
+  # A committed tree with free slots for each case below.
+  echo outside > "$stock_repo/notes"
+  stock_git add notes
+  stock_allow 'phase=14' 'runs=2'
+  stock_dirty() {
+    stock_stops '^Stock run refused: src/ or tools/ has uncommitted' "$1"
+    if grep -q -e 'trace-firmware\.c' -e 'x\.h' -e 'allowance' \
+      "$task_dir/stock.log"; then
+      stock_fail "$1 named a file"
+    fi
+  }
+  echo '/* uncommitted */' >> "$stock_repo/tools/trace-firmware.c"
+  stock_dirty 'changed source'
+  stock_git checkout -q -- tools/trace-firmware.c
+  echo '/* untracked */' > "$stock_repo/src/x.h"
+  stock_dirty 'untracked source'
+  rm "$stock_repo/src/x.h"
+  printf '%s\n' 'phase=14' 'runs=9' > "$stock_repo/tools/stock-allowance"
+  stock_dirty 'uncommitted allowance'
+  stock_git checkout -q -- tools/stock-allowance
+  echo changed >> "$stock_repo/notes"
+  stock_run || stock_fail 'change outside src and tools'
+
   # The planted command substitution must stay literal text.
   # shellcheck disable=SC2016
-  stock_allow 'phase=14' 'runs=$(echo 9)'
+  stock_allow 'phase=15' 'runs=$(echo 9)'
   stock_stops '^Stock run refused: tools/stock-allowance is missing' \
     'malformed allowance'
 

@@ -55,6 +55,12 @@ while IFS= read -r line || [ -n "$line" ]; do
 done < "$allowance"
 [ -n "$phase" ] && [ -n "$runs" ] || refuse "$malformed"
 
+# The recorded revision must hold what is built and run. git's output names
+# files, so it is not shown.
+dirty='src/ or tools/ has uncommitted or untracked files.'
+changes=$(git status --porcelain --untracked-files=all -- src tools 2> /dev/null) ||
+    refuse "$dirty"
+[ -z "$changes" ] || refuse "$dirty"
 revision=$(git rev-parse HEAD) || refuse 'the revision cannot be read.'
 
 slots=.local/stock-runs/phase-$phase
