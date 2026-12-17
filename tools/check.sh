@@ -94,6 +94,9 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-sizing-entry "$task_dir/sizing-entry.bin"
   "$task_dir/boot_witness" --write-sizing-wrong "$task_dir/sizing-wrong.bin"
   "$task_dir/boot_witness" --write-vram-entry "$task_dir/vram-entry.bin"
+  "$task_dir/boot_witness" --write-fault-read "$task_dir/fault-read.bin"
+  "$task_dir/boot_witness" --write-fault-byte "$task_dir/fault-byte.bin"
+  "$task_dir/boot_witness" --write-fault-block "$task_dir/fault-block.bin"
   for variant in entry other bypass vram rom twice calls skip skip-first \
     skip-second stale return modes c-skip c-loop create; do
     "$task_dir/boot_witness" "--write-kernel-$variant" \
@@ -182,7 +185,8 @@ trace_smoke() {
     'admission ok' \
     'first-fetch tick=0 address=00000000 bus=ok' \
     'permanent-rom-fetch tick=1 address=03000010' \
-    'data-fault address=03300008' \
+    'data-fault address=03300008 access=write width=word' \
+    'private-value value=00000052' \
     'first-stop reason=data-unmapped stage=data-write tick=9 address=03000030' \
     'guest-work attempted=10' > "$task_dir/config-stop.expected"
   cmp "$task_dir/config-stop.expected" "$task_dir/config-stop.out"
@@ -198,7 +202,8 @@ trace_smoke() {
     'post-remap-fetch tick=3 address=03000018' \
     'dram-entry tick=8 address=00000000' \
     'memory-config msysbits=00000029' \
-    'data-fault address=03300008' \
+    'data-fault address=03300008 access=write width=word' \
+    'private-value value=0000005a' \
     'first-stop reason=data-unmapped stage=data-write tick=10 address=00000008' \
     'guest-work attempted=11' > "$task_dir/dram-entry.expected"
   cmp "$task_dir/dram-entry.expected" "$task_dir/dram-entry.out"
@@ -225,7 +230,8 @@ trace_smoke() {
     'post-remap-fetch tick=6 address=03000024' \
     'dram-entry tick=308 address=00000000' \
     'memory-config msysbits=00000029' \
-    'data-fault address=03300008' \
+    'data-fault address=03300008 access=write width=word' \
+    'private-value value=0000005a' \
     'first-stop reason=data-unmapped stage=data-write tick=310 address=00000008' \
     'guest-work attempted=311' > "$task_dir/sizing-entry.expected"
   cmp "$task_dir/sizing-entry.expected" "$task_dir/sizing-entry.out"
@@ -440,6 +446,7 @@ trace_smoke() {
     'kernel-image tick=7964 address=00010000' \
     'kernel-entry tick=7968 address=00010100' \
     'kernel-c-entry tick=7969 address=00011928' \
+    'private-branch tick=7970 from=00011928 to=00011928' \
     'first-stop reason=budget stage=budget tick=10000000 address=00011928' \
     'guest-work attempted=10000000' > "$task_dir/kernel-c-loop.expected"
   cmp "$task_dir/kernel-c-loop.expected" "$task_dir/kernel-c-loop.out"
@@ -457,10 +464,43 @@ trace_smoke() {
     'kernel-entry tick=7995 address=00010100' \
     'kernel-c-entry tick=7996 address=00011928' \
     'operator-create tick=8005 address=00011858' \
+    'private-branch tick=8005 from=00011948 to=00011858' \
     'first-stop reason=unsupported stage=decode tick=8005 address=00011858' \
     'guest-work attempted=8006' > "$task_dir/kernel-create.expected"
   cmp "$task_dir/kernel-create.expected" "$task_dir/kernel-create.out"
   cmp "$task_dir/kernel-create.expected" "$task_dir/kernel-create-repeat.out"
+
+  # One refused access each: the width is observed, and only a write keeps
+  # its value, on a private line.
+  "$task_dir/trace-firmware" "$task_dir/fault-read.bin" > "$task_dir/fault-read.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000040' \
+    'data-fault address=03800000 access=read width=word' \
+    'first-stop reason=data-unmapped stage=data-read tick=3 address=03000048' \
+    'guest-work attempted=4' > "$task_dir/fault-read.expected"
+  cmp "$task_dir/fault-read.expected" "$task_dir/fault-read.out"
+  "$task_dir/trace-firmware" "$task_dir/fault-byte.bin" > "$task_dir/fault-byte.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000040' \
+    'data-fault address=03800000 access=write width=byte' \
+    'private-value value=0000005a' \
+    'first-stop reason=data-unmapped stage=data-write tick=3 address=03000048' \
+    'guest-work attempted=4' > "$task_dir/fault-byte.expected"
+  cmp "$task_dir/fault-byte.expected" "$task_dir/fault-byte.out"
+  "$task_dir/trace-firmware" "$task_dir/fault-block.bin" > "$task_dir/fault-block.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000040' \
+    'data-fault address=03800000 access=write width=block' \
+    'private-value value=000000a5' \
+    'first-stop reason=data-unmapped stage=data-write tick=3 address=03000048' \
+    'guest-work attempted=4' > "$task_dir/fault-block.expected"
+  cmp "$task_dir/fault-block.expected" "$task_dir/fault-block.out"
 
   if negative_output=$("$task_dir/trace-firmware" "$task_dir/short.bin"); then
     echo "short trace input unexpectedly admitted" >&2

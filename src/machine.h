@@ -60,6 +60,14 @@ typedef enum machine_bus_status {
   MACHINE_BUS_READ_ONLY
 } machine_bus_status;
 
+/* The width of a refused data access. */
+typedef enum machine_access {
+  MACHINE_ACCESS_NONE = 0,
+  MACHINE_ACCESS_WORD,
+  MACHINE_ACCESS_BYTE,
+  MACHINE_ACCESS_BLOCK
+} machine_access;
+
 typedef struct machine_event {
   machine_event_kind kind;
   uint64_t tick;
@@ -72,6 +80,8 @@ typedef struct machine_event {
   /* Nonzero on a successful fetch whose word came from DRAM. Zero on every
      other fetch and on all other events. */
   int fetch_from_dram;
+  /* Set only on a refused data read or write. */
+  machine_access access;
 } machine_event;
 
 typedef void (*machine_observer_fn)(void *context,

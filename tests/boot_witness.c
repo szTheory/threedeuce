@@ -105,7 +105,8 @@ static int trace_equal(const event_log *left, const event_log *right) {
         a->bus_status != b->bus_status ||
         a->mapping_before != b->mapping_before ||
         a->mapping_after != b->mapping_after ||
-        a->fetch_from_dram != b->fetch_from_dram) {
+        a->fetch_from_dram != b->fetch_from_dram ||
+        a->access != b->access) {
       return 0;
     }
   }
@@ -5498,7 +5499,97 @@ static void test_decoder_sweep(void) {
   machine_destroy(instance);
 }
 
+#define OP_LDM UINT32_C(0xe8920008) /* LDMIA r2, {r3}. */
+#define OP_STM UINT32_C(0xe8820008) /* STMIA r2, {r3}. */
+
+/* A refused data event names its direction and width. Every other event
+   carries no width. */
+static void test_refused_access_widths(void) {
+  static const struct {
+    guest_op op;
+    machine_event_kind kind;
+    machine_access access;
+  } rows[] = {
+      {{OP_LDR(4), 0x03800000U, 0U}, MACHINE_EVENT_READ, MACHINE_ACCESS_WORD},
+      {{OP_STR, 0x03800000U, 0x5aU}, MACHINE_EVENT_WRITE, MACHINE_ACCESS_WORD},
+      {{OP_LDRB(4), 0x03800000U, 0U}, MACHINE_EVENT_READ, MACHINE_ACCESS_BYTE},
+      {{OP_STRB, 0x03800000U, 0x5aU}, MACHINE_EVENT_WRITE,
+       MACHINE_ACCESS_BYTE},
+      {{OP_LDM, 0x03800000U, 0U}, MACHINE_EVENT_READ, MACHINE_ACCESS_BLOCK},
+      {{OP_STM, 0x03800000U, 0x5aU}, MACHINE_EVENT_WRITE,
+       MACHINE_ACCESS_BLOCK},
+      /* Unaligned and read-only refusals carry the width too. */
+      {{OP_LDR(4), 0x00200102U, 0U}, MACHINE_EVENT_READ, MACHINE_ACCESS_WORD},
+      {{OP_STR, 0x00200102U, 0x5aU}, MACHINE_EVENT_WRITE, MACHINE_ACCESS_WORD},
+      {{OP_STR, 0x03000200U, 0x5aU}, MACHINE_EVENT_WRITE, MACHINE_ACCESS_WORD},
+      {{OP_LDM, 0x00200102U, 0U}, MACHINE_EVENT_READ, MACHINE_ACCESS_BLOCK},
+      {{OP_STM, 0x00200102U, 0x5aU}, MACHINE_EVENT_WRITE,
+       MACHINE_ACCESS_BLOCK},
+  };
+  machine *instance;
+  uint8_t *image;
+  size_t row;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  for (row = 0U; row < COUNT_OF(rows); row += 1U) {
+    event_log log;
+    machine_stop stop;
+    size_t index;
+    unsigned refused = 0U;
+    int okay = 1;
+    (void)memset(&log, 0, sizeof(log));
+    build_access_image(image, &rows[row].op, 1U);
+    load_fixture(instance, image);
+    (void)machine_advance(instance, 4U, observe, &log, &stop);
+    for (index = 0U; index < log.count; index += 1U) {
+      const machine_event *event = &log.events[index];
+      if (event->bus_status == MACHINE_BUS_OK) {
+        okay &= event->access == MACHINE_ACCESS_NONE;
+      } else {
+        refused += 1U;
+        okay &= event->kind == rows[row].kind &&
+                event->access == rows[row].access;
+      }
+    }
+    if (!okay || refused != 1U) {
+      (void)fprintf(stderr, "access row %zu\n", row);
+      REQUIRE(0, "a refused data event names its direction and width");
+    }
+  }
+  free(image);
+  machine_destroy(instance);
+}
+
+/* One refused access for the tracer: four attempts, stopping at tick 3. */
+static int export_fault_fixture(const char *path, uint32_t word,
+                                uint32_t value) {
+  const guest_op op = {word, 0x03800000U, value};
+  uint8_t *image = (uint8_t *)malloc(BOOT_IMAGE_SIZE);
+  int okay;
+  if (image == NULL) {
+    return 0;
+  }
+  build_access_image(image, &op, 1U);
+  okay = write_bytes(path, image, BOOT_IMAGE_SIZE);
+  free(image);
+  return okay;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 3 && strcmp(argv[1], "--write-fault-read") == 0) {
+    return export_fault_fixture(argv[2], OP_LDR(4), 0U) ? EXIT_SUCCESS
+                                                        : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-fault-byte") == 0) {
+    return export_fault_fixture(argv[2], OP_STRB, 0x5aU) ? EXIT_SUCCESS
+                                                         : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-fault-block") == 0) {
+    return export_fault_fixture(argv[2], OP_STM, 0xa5U) ? EXIT_SUCCESS
+                                                        : EXIT_FAILURE;
+  }
   if (argc == 3 && strcmp(argv[1], "--write-fixture") == 0) {
     return export_fixture(argv[2], BOOT_IMAGE_SIZE) ? EXIT_SUCCESS
                                                     : EXIT_FAILURE;
@@ -5624,7 +5715,8 @@ int main(int argc, char **argv) {
                   "--write-kernel-stale PATH|"
                   "--write-kernel-return PATH|--write-kernel-modes PATH|"
                   "--write-kernel-c-skip PATH|--write-kernel-c-loop PATH|"
-                  "--write-kernel-create PATH]\n");
+                  "--write-kernel-create PATH|--write-fault-read PATH|"
+                  "--write-fault-byte PATH|--write-fault-block PATH]\n");
     return EXIT_FAILURE;
   }
 
@@ -5688,6 +5780,7 @@ int main(int argc, char **argv) {
   test_stub_devices();
   test_stored_registers();
   test_clio_set_clear();
+  test_refused_access_widths();
   test_decoder_sweep();
   if (failures != 0U) {
     (void)fprintf(stderr, "boot witness: %u assertion(s) failed\n", failures);
