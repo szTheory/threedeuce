@@ -16,6 +16,10 @@
 #define TRACE_KERNEL_C_ENTRY UINT32_C(0x00011928)
 /* Where the kernel creates the operator task. */
 #define TRACE_OPERATOR_CREATE UINT32_C(0x00011858)
+/* Branch edges are kept for the first 64 KiB of the unpacked image, one per
+   source word. */
+#define TRACE_BRANCH_END (TRACE_KERNEL_IMAGE + UINT32_C(0x00010000))
+#define TRACE_BRANCH_SOURCES 16384U
 
 typedef struct trace_state {
   int first_fetch_seen;
@@ -31,8 +35,14 @@ typedef struct trace_state {
   int kernel_entry_seen;
   int kernel_c_entry_seen;
   int operator_create_seen;
+  /* The last DRAM fetch from the C entry on. */
+  uint32_t previous_fetch;
+  unsigned char branch_seen[TRACE_BRANCH_SOURCES];
   int data_fault_seen;
   uint32_t data_fault_address;
+  uint32_t data_fault_value;
+  machine_event_kind data_fault_kind;
+  machine_access data_fault_access;
 } trace_state;
 
 static const char *bus_name(machine_bus_status status) {
@@ -50,12 +60,48 @@ static const char *bus_name(machine_bus_status status) {
   }
 }
 
+static const char *width_name(machine_access access) {
+  switch (access) {
+  case MACHINE_ACCESS_WORD:
+    return "word";
+  case MACHINE_ACCESS_BYTE:
+    return "byte";
+  case MACHINE_ACCESS_BLOCK:
+    return "block";
+  default:
+    return "unknown";
+  }
+}
+
+/* A non-sequential DRAM fetch within the range, the first time for each
+   source address. The line is private: it describes the image's code. */
+static void trace_branch(trace_state *state, const machine_event *event) {
+  uint32_t from = state->previous_fetch;
+  uint32_t to = event->address;
+  size_t slot;
+  state->previous_fetch = to;
+  if (to == from + UINT32_C(4) || from < TRACE_KERNEL_IMAGE ||
+      from >= TRACE_BRANCH_END || to < TRACE_KERNEL_IMAGE ||
+      to >= TRACE_BRANCH_END) {
+    return;
+  }
+  slot = (size_t)((from - TRACE_KERNEL_IMAGE) / UINT32_C(4));
+  if (state->branch_seen[slot] != 0U) {
+    return;
+  }
+  state->branch_seen[slot] = 1U;
+  (void)printf("private-branch tick=%" PRIu64 " from=%08" PRIx32
+               " to=%08" PRIx32 "\n",
+               event->tick, from, to);
+}
+
 /* The entry is whatever DRAM fetch follows the header's last word, the first
    time the four header words are fetched in order. Other fetches between them
    are calls out of the header and do not count. Each fetch of the image start
    begins the order again. Only addresses and ticks are printed. */
 static void trace_kernel(trace_state *state, const machine_event *event) {
   int from_dram;
+  int c_entry_before = state->kernel_c_entry_seen;
   if (event->kind != MACHINE_EVENT_FETCH) {
     return;
   }
@@ -98,6 +144,12 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
     } else {
       state->kernel_header_next += 4U;
     }
+  }
+  /* Last, so the line follows any checkpoint line of the same fetch. */
+  if (c_entry_before) {
+    trace_branch(state, event);
+  } else if (state->kernel_c_entry_seen) {
+    state->previous_fetch = event->address;
   }
 }
 
@@ -150,6 +202,9 @@ static void trace_event(void *context, const machine_event *event) {
       event->bus_status != MACHINE_BUS_OK) {
     state->data_fault_seen = 1;
     state->data_fault_address = event->address;
+    state->data_fault_value = event->value;
+    state->data_fault_kind = event->kind;
+    state->data_fault_access = event->access;
   }
 }
 
@@ -232,8 +287,16 @@ int main(int argc, char **argv) {
   }
   if (trace.data_fault_seen && (stop.stage == MACHINE_STAGE_DATA_READ ||
                                 stop.stage == MACHINE_STAGE_DATA_WRITE)) {
-    (void)printf("data-fault address=%08" PRIx32 "\n",
-                 trace.data_fault_address);
+    (void)printf("data-fault address=%08" PRIx32 " access=%s width=%s\n",
+                 trace.data_fault_address,
+                 trace.data_fault_kind == MACHINE_EVENT_WRITE ? "write"
+                                                              : "read",
+                 width_name(trace.data_fault_access));
+    /* A refused write value may come from the image, so it stays private. */
+    if (trace.data_fault_kind == MACHINE_EVENT_WRITE) {
+      (void)printf("private-value value=%08" PRIx32 "\n",
+                   trace.data_fault_value);
+    }
   }
   (void)printf("first-stop reason=%s stage=%s tick=%" PRIu64
                " address=%08" PRIx32 "\n",

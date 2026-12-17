@@ -409,11 +409,14 @@ static machine_status write_byte_at(machine *instance, uint32_t address,
                                     uint8_t value);
 static void try_start_sector(machine *instance);
 
-static void emit_event(machine_observer_fn observer, void *context,
-                       machine_event_kind kind, uint64_t tick,
-                       uint32_t instruction_address, uint32_t address,
-                       uint32_t value, machine_bus_status bus_status,
-                       machine_mapping before, machine_mapping after) {
+/* A data access of the given width, which the event keeps only when it was
+   refused. */
+static void emit_access(machine_observer_fn observer, void *context,
+                        machine_event_kind kind, uint64_t tick,
+                        uint32_t instruction_address, uint32_t address,
+                        uint32_t value, machine_bus_status bus_status,
+                        machine_mapping before, machine_mapping after,
+                        machine_access width) {
   machine_event event;
   if (observer == NULL) {
     return;
@@ -427,7 +430,18 @@ static void emit_event(machine_observer_fn observer, void *context,
   event.mapping_before = before;
   event.mapping_after = after;
   event.fetch_from_dram = 0;
+  event.access = bus_status == MACHINE_BUS_OK ? MACHINE_ACCESS_NONE : width;
   observer(context, &event);
+}
+
+/* Events that are never refused. */
+static void emit_event(machine_observer_fn observer, void *context,
+                       machine_event_kind kind, uint64_t tick,
+                       uint32_t instruction_address, uint32_t address,
+                       uint32_t value, machine_bus_status bus_status,
+                       machine_mapping before, machine_mapping after) {
+  emit_access(observer, context, kind, tick, instruction_address, address,
+              value, bus_status, before, after, MACHINE_ACCESS_NONE);
 }
 
 /* A fetch leaves the mapping alone. Its backing region uses the same decode
@@ -450,6 +464,7 @@ static void emit_fetch(const machine *instance, machine_observer_fn observer,
   event.fetch_from_dram =
       bus_status == MACHINE_BUS_OK &&
       cpu_ram(instance, instance->mapping, address).region == RAM_DRAM;
+  event.access = MACHINE_ACCESS_NONE;
   observer(context, &event);
 }
 
@@ -681,9 +696,9 @@ static machine_status write_word_at(machine *instance, uint32_t address,
   uint32_t writable = UINT32_C(0);
   int clear = 0;
   if (!aligned_word(address)) {
-    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+    emit_access(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_UNALIGNED,
-               instance->mapping, instance->mapping);
+               instance->mapping, instance->mapping, MACHINE_ACCESS_WORD);
     return MACHINE_STATUS_DATA_UNALIGNED;
   }
   ram = cpu_ram(instance, instance->mapping, address);
@@ -946,14 +961,14 @@ static machine_status write_word_at(machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   if (contained_word(address, MACHINE_ROM_BASE, instance->firmware_extent)) {
-    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+    emit_access(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_READ_ONLY,
-               instance->mapping, instance->mapping);
+               instance->mapping, instance->mapping, MACHINE_ACCESS_WORD);
     return MACHINE_STATUS_READ_ONLY;
   }
-  emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+  emit_access(observer, observer_context, MACHINE_EVENT_WRITE, tick,
              instruction_address, address, value, MACHINE_BUS_UNMAPPED,
-             instance->mapping, instance->mapping);
+             instance->mapping, instance->mapping, MACHINE_ACCESS_WORD);
   return MACHINE_STATUS_DATA_UNMAPPED;
 }
 
@@ -1660,7 +1675,7 @@ static machine_status execute_single_transfer(
     } else {
       access_status = read_word_at(instance, address, &value);
     }
-    emit_event(observer, observer_context, MACHINE_EVENT_READ, tick,
+    emit_access(observer, observer_context, MACHINE_EVENT_READ, tick,
                instruction_address, address,
                access_status == MACHINE_STATUS_OK ? value : UINT32_C(0),
                access_status == MACHINE_STATUS_OK
@@ -1668,7 +1683,7 @@ static machine_status execute_single_transfer(
                    : (access_status == MACHINE_STATUS_DATA_UNALIGNED
                           ? MACHINE_BUS_UNALIGNED
                           : MACHINE_BUS_UNMAPPED),
-               instance->mapping, instance->mapping);
+               instance->mapping, instance->mapping, byte != 0U ? MACHINE_ACCESS_BYTE : MACHINE_ACCESS_WORD);
     if (access_status != MACHINE_STATUS_OK) {
       return access_status;
     }
@@ -1684,14 +1699,14 @@ static machine_status execute_single_transfer(
     if (byte != 0U) {
       machine_mapping previous = instance->mapping;
       access_status = write_byte_at(instance, address, (uint8_t)value);
-      emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+      emit_access(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                  instruction_address, address, value & UINT32_C(0xff),
                  access_status == MACHINE_STATUS_OK
                      ? MACHINE_BUS_OK
                      : (access_status == MACHINE_STATUS_READ_ONLY
                                 ? MACHINE_BUS_READ_ONLY
                                 : MACHINE_BUS_UNMAPPED),
-                 previous, previous);
+                 previous, previous, MACHINE_ACCESS_BYTE);
       if (instance->mapping != previous) {
         emit_event(observer, observer_context, MACHINE_EVENT_MAPPING,
                    tick, instruction_address, address, value & UINT32_C(0xff),
@@ -1795,11 +1810,11 @@ static machine_status execute_block_transfer(
     }
   }
   if (!aligned_word(lowest)) {
-    emit_event(observer, observer_context,
+    emit_access(observer, observer_context,
                load != 0U ? MACHINE_EVENT_READ : MACHINE_EVENT_WRITE, tick,
                instruction_address, lowest,
                load != 0U ? UINT32_C(0) : values[0], MACHINE_BUS_UNALIGNED,
-               instance->mapping, instance->mapping);
+               instance->mapping, instance->mapping, MACHINE_ACCESS_BLOCK);
     return MACHINE_STATUS_DATA_UNALIGNED;
   }
   if (load != 0U) {
@@ -1807,12 +1822,12 @@ static machine_status execute_block_transfer(
       uint32_t address = lowest + index * UINT32_C(4);
       uint32_t value = UINT32_C(0);
       machine_status status = read_word_at(instance, address, &value);
-      emit_event(observer, observer_context, MACHINE_EVENT_READ, tick,
+      emit_access(observer, observer_context, MACHINE_EVENT_READ, tick,
                  instruction_address, address,
                  status == MACHINE_STATUS_OK ? value : UINT32_C(0),
                  status == MACHINE_STATUS_OK ? MACHINE_BUS_OK
                                              : failed_bus_status(status),
-                 instance->mapping, instance->mapping);
+                 instance->mapping, instance->mapping, MACHINE_ACCESS_BLOCK);
       if (status != MACHINE_STATUS_OK) {
         return status;
       }
@@ -1832,10 +1847,10 @@ static machine_status execute_block_transfer(
       machine_status status =
           classify_block_store(instance, address, &mapping);
       if (status != MACHINE_STATUS_OK) {
-        emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+        emit_access(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                    instruction_address, address, values[index],
                    failed_bus_status(status), instance->mapping,
-                   instance->mapping);
+                   instance->mapping, MACHINE_ACCESS_BLOCK);
         return status;
       }
     }
