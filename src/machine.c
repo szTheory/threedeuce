@@ -59,6 +59,10 @@
 #define MACHINE_CLIO_TIMER_FIELDS UINT32_C(0x0000ffff)
 #define MACHINE_CLIO_SLACK UINT32_C(0x03400220)
 #define MACHINE_CLIO_SLACK_FIELDS UINT32_C(0x000003ff)
+/* The word below the Uncle word, which public sources name as its card ID.
+   Zero means no card. This is an assumption: no board was measured. Read
+   only. */
+#define MACHINE_CLIO_UNCLE_ID UINT32_C(0x0340c000)
 /* The FMV card's Uncle word. No card is fitted, so only zero is accepted. */
 #define MACHINE_CLIO_UNCLE_BITS UINT32_C(0x0340c004)
 /* Stored and read back only: no memory protection is enforced. */
@@ -647,6 +651,10 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
   }
   if (address == MACHINE_CLIO_REVISION) {
     *out_value = MACHINE_CLIO_REVISION_VALUE;
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_CLIO_UNCLE_ID) {
+    *out_value = UINT32_C(0);
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_CLIO_AUDOUT) {

@@ -31,6 +31,9 @@
 #define TRACE_SWI_VECTOR UINT32_C(0x00000008)
 #define TRACE_SWI_RETURN UINT32_C(0x00020a30)
 #define TRACE_SUPERVISOR_MODE UINT32_C(0x13)
+/* Where the RAM device's software interrupt returns. The address is from static
+   reading and is unobserved. */
+#define TRACE_RAM_DEVICE_RETURN UINT32_C(0x000210f0)
 /* Branch edges are kept for the first 64 KiB of the unpacked image, one per
    source word. */
 #define TRACE_BRANCH_END (TRACE_KERNEL_IMAGE + UINT32_C(0x00010000))
@@ -54,6 +57,7 @@ typedef struct trace_state {
   int operator_code_seen;
   int swi_vector_seen;
   int swi_return_seen;
+  int ram_return_seen;
   uint32_t last_fetch_value;
   uint32_t last_fetch_mode;
   /* The last fetch from the C entry on, or 0 if it was not from DRAM. */
@@ -123,6 +127,7 @@ static void trace_branch(trace_state *state, const machine_event *event) {
 static void trace_kernel(trace_state *state, const machine_event *event) {
   int from_dram;
   int c_entry_before = state->kernel_c_entry_seen;
+  int swi_return_before = state->swi_return_seen;
   if (event->kind != MACHINE_EVENT_FETCH) {
     return;
   }
@@ -185,6 +190,19 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
       event->address == TRACE_SWI_RETURN && event->mode == TRACE_USER_MODE) {
     state->swi_return_seen = 1;
     (void)printf("swi-return tick=%" PRIu64 " address=%08" PRIx32
+                 " mode=%02" PRIx32 "\n",
+                 event->tick, event->address, event->mode);
+  }
+  /* last_fetch_mode still holds the previous fetch here. Requiring it to be a
+     supervisor fetch makes the line mean a return, not a branch or a
+     fall-through that reaches the address. It does not show what the returned
+     value was. */
+  if (swi_return_before && !state->ram_return_seen &&
+      event->mode == TRACE_USER_MODE &&
+      state->last_fetch_mode == TRACE_SUPERVISOR_MODE &&
+      event->address == TRACE_RAM_DEVICE_RETURN) {
+    state->ram_return_seen = 1;
+    (void)printf("ram-device-return tick=%" PRIu64 " address=%08" PRIx32
                  " mode=%02" PRIx32 "\n",
                  event->tick, event->address, event->mode);
   }

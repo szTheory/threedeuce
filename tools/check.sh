@@ -318,6 +318,8 @@ trace_smoke() {
   #   guest reaches it in user mode, as the private line shows, without one.
   # kernel-operator-twice: each operator line reports once. This guest fetches
   #   both addresses twice in user mode, as the stop past the second pass shows.
+  # kernel-ram-device: a user-mode read of 0x0340c000 and two returns from a
+  #   software interrupt to 0x000210f0. The return line prints once.
   for name in fixture full-rom remap-fault loop config-remap config-stop \
     dram-entry dram-stay sizing-entry sizing-wrong vram-entry \
     kernel-entry kernel-other kernel-bypass kernel-vram kernel-rom \
@@ -326,7 +328,7 @@ trace_smoke() {
     kernel-c-away kernel-c-bounds kernel-create kernel-operator \
     kernel-operator-svc kernel-operator-skip kernel-swi fault-read fault-byte \
     fault-block kernel-create-skip kernel-create-loop kernel-operator-early \
-    kernel-operator-twice; do
+    kernel-operator-twice kernel-ram-device; do
     "$task_dir/boot_witness" "--write-$name" "$task_dir/$name.bin"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" > "$task_dir/$name.out"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" \
