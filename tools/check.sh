@@ -93,11 +93,15 @@ checker_controls() {
   cp tools/with-env.sh "$env_repo/tools/"
   # The planted command substitution must stay literal text.
   printf '%s\n' 'THREEDEUCE_CONTROL=$(exit 9)' 'THREEDEUCE_KEPT=file' \
+    'THREEDEUCE_KEPT=file-again' 'THREEDEUCE_LAST=' 'THREEDEUCE_LAST=last' \
     'OTHER_CONTROL=leaked' > "$env_repo/.env"
+  printf 'THREEDEUCE_CRLF="crlf"\r\n' >> "$env_repo/.env"
   # shellcheck disable=SC2016
-  if ! env -u THREEDEUCE_CONTROL -u OTHER_CONTROL THREEDEUCE_KEPT=shell \
+  if ! env -u THREEDEUCE_CONTROL -u THREEDEUCE_LAST -u THREEDEUCE_CRLF \
+    -u OTHER_CONTROL THREEDEUCE_KEPT=shell \
     "$env_repo/tools/with-env.sh" sh -c \
     '[ "$THREEDEUCE_CONTROL" = "\$(exit 9)" ] && [ "$THREEDEUCE_KEPT" = shell ] &&
+     [ "$THREEDEUCE_LAST" = last ] && [ "$THREEDEUCE_CRLF" = crlf ] &&
      [ -z "${OTHER_CONTROL+set}" ]'; then
     echo ".env loader control failed" >&2
     exit 1
