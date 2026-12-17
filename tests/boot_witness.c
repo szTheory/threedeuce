@@ -3409,7 +3409,7 @@ static void test_pc_writes_and_refusals(machine *instance, uint8_t *image) {
       0xe080f211U, 0xe08f4211U, 0xe080421fU, 0xe0804f11U, /* R15 shifts. */
       0xe1b0f001U, 0xe25ef004U, 0xe3b0f000U, /* S with Rd of 15. */
       0xe1004001U, 0xe3204001U, 0xe1404001U, 0xe1604001U, /* S clear. */
-      0xe0040294U, 0xe1004091U, 0xe1d040b0U, 0xe0004ff1U, /* Bits 7 and 4. */
+      0xe0040294U, 0xe1404091U, 0xe1d040b0U, 0xe0004ff1U, /* Bits 7 and 4. */
       0xe1104001U, 0xe1304001U, 0xe1504001U, 0xe1704001U, /* Compare Rd. */
       0xe3504001U,
       0xe1a14001U, 0xe1e14001U, 0xe3a14001U, /* Move with Rn. */
@@ -3547,7 +3547,7 @@ static void test_refused_multiplies(machine *instance, uint8_t *image) {
       0xe024f291U, 0xe034f291U, /* MLA with Rn of 15. */
       0xe0840291U, 0xe0940291U, /* Long multiply. */
       0xe0440291U, 0xe0540291U, /* Bit 22. */
-      0xe1004091U,              /* Swap. */
+      0xe1404091U,              /* Byte swap. */
       0xe00402b1U, 0xe00402d1U, 0xe00402f1U, /* Halfword spaces. */
   };
   size_t index;
@@ -3573,6 +3573,143 @@ static void test_multiply(void) {
   }
   test_multiply_results(instance, image);
   test_refused_multiplies(instance, image);
+  free(image);
+  machine_destroy(instance);
+}
+
+/* Word SWP with Rn=r0, or r2 where the row says so. r1 holds the value to
+   store and SWAP_OLD is at SWAP_AT before the swap. */
+#define SWAP_AT UINT32_C(0x00200100)
+#define SWAP_OLD UINT32_C(0x11223344)
+#define SWAP_NEW UINT32_C(0xaabbccdd)
+
+static void build_swap(program *code, uint8_t *image, uint32_t address,
+                       uint32_t flags) {
+  start_program(code, image);
+  emit_load(code, 0U, SWAP_AT);
+  emit_load(code, 1U, SWAP_OLD);
+  (void)emit(code, UINT32_C(0xe5801000)); /* STR r1, [r0]. */
+  emit_load(code, 0U, address);
+  emit_load(code, 2U, address);
+  emit_load(code, 1U, SWAP_NEW);
+  emit_mov(code, 4U, 0x5aU);
+  emit_load(code, 5U, flags);
+  (void)emit(code, UINT32_C(0xe128f005)); /* MSR CPSR_f, r5. */
+}
+
+static void test_swap_results(machine *instance, uint8_t *image) {
+  static const struct {
+    uint32_t word;
+    unsigned destination;
+    uint32_t stored;
+  } rows[] = {
+      {0xe1004091U, 4U, SWAP_NEW}, /* Distinct registers. */
+      {0xe1022091U, 2U, SWAP_NEW}, /* Rd is the base. */
+      {0xe1001091U, 1U, SWAP_NEW}, /* Rd is the source. */
+      {0xe1004090U, 4U, SWAP_AT},  /* Rm is the base. */
+  };
+  size_t index;
+  for (index = 0U; index < COUNT_OF(rows); index += 1U) {
+    program code;
+    uint32_t expected[5];
+    machine_stop stop;
+    event_log log;
+    unsigned number;
+    int okay;
+    build_swap(&code, image, SWAP_AT, 0xf0000000U);
+    (void)emit(&code, rows[index].word);
+    load_fixture(instance, image);
+    run_to(instance, code.at - 4U);
+    for (number = 0U; number < 5U; number += 1U) {
+      expected[number] = reg(instance, number);
+    }
+    expected[rows[index].destination] = SWAP_OLD;
+    (void)memset(&log, 0, sizeof(log));
+    okay = machine_advance(instance, 1U, observe, &log, &stop) ==
+               MACHINE_STATUS_BUDGET &&
+           stop.cpu_address == code.at &&
+           count_kind(&log, MACHINE_EVENT_READ) == 1U &&
+           count_kind(&log, MACHINE_EVENT_WRITE) == 1U &&
+           word_at(instance, SWAP_AT) == rows[index].stored;
+    for (number = 0U; number < 5U; number += 1U) {
+      okay &= reg(instance, number) == expected[number];
+    }
+    if (!okay) {
+      (void)fprintf(stderr, "swap word %08x\n", (unsigned)rows[index].word);
+      REQUIRE(0, "a word swap exchanges a register with memory");
+    }
+  }
+}
+
+static void test_refused_swaps(machine *instance, uint8_t *image) {
+  static const uint32_t refused[] = {
+      0xe1404091U,              /* Byte swap. */
+      0xe100f091U,              /* Rd of 15. */
+      0xe100409fU,              /* Rm of 15. */
+      0xe10f4091U,              /* Rn of 15. */
+      0xe1004191U,              /* Bits 11:8 set. */
+      0xe1104091U, 0xe1204091U, /* Bits 20 and 21. */
+  };
+  static const struct {
+    uint32_t address;
+    machine_status status;
+    machine_stage stage;
+  } failed[] = {
+      {0x00700000U, MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_READ},
+      {SWAP_AT + 2U, MACHINE_STATUS_DATA_UNALIGNED, MACHINE_STAGE_DATA_READ},
+      {0x03000000U, MACHINE_STATUS_READ_ONLY, MACHINE_STAGE_DATA_WRITE},
+      /* The assumed zero word reads but takes no write. */
+      {0x0340c000U, MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_WRITE},
+  };
+  program code;
+  machine_stop stop;
+  event_log log;
+  size_t index;
+  for (index = 0U; index < COUNT_OF(refused); index += 1U) {
+    build_swap(&code, image, SWAP_AT, 0U);
+    (void)emit(&code, refused[index]);
+    load_fixture(instance, image);
+    require_refused(instance, code.at - 4U, refused[index]);
+    REQUIRE(word_at(instance, SWAP_AT) == SWAP_OLD,
+            "a refused swap word stores nothing");
+  }
+  for (index = 0U; index < COUNT_OF(failed); index += 1U) {
+    build_swap(&code, image, failed[index].address, 0U);
+    (void)emit(&code, UINT32_C(0xe1004091));
+    load_fixture(instance, image);
+    run_to(instance, code.at - 4U);
+    if (machine_advance(instance, 1U, NULL, NULL, &stop) !=
+            failed[index].status ||
+        stop.stage != failed[index].stage || reg(instance, 4U) != 0x5aU ||
+        reg(instance, 15U) != code.at - 4U ||
+        word_at(instance, SWAP_AT) != SWAP_OLD) {
+      (void)fprintf(stderr, "swap address %08x\n",
+                    (unsigned)failed[index].address);
+      REQUIRE(0, "a failed swap has its typed stop and changes nothing");
+    }
+  }
+  build_swap(&code, image, SWAP_AT, 0U);
+  (void)emit(&code, UINT32_C(0x01004091)); /* SWPEQ with Z clear. */
+  load_fixture(instance, image);
+  run_to(instance, code.at - 4U);
+  (void)memset(&log, 0, sizeof(log));
+  REQUIRE(machine_advance(instance, 1U, observe, &log, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              count_kind(&log, MACHINE_EVENT_READ) == 0U &&
+              count_kind(&log, MACHINE_EVENT_WRITE) == 0U &&
+              reg(instance, 4U) == 0x5aU &&
+              word_at(instance, SWAP_AT) == SWAP_OLD,
+          "a skipped swap touches no bus");
+}
+
+static void test_swap(void) {
+  machine *instance;
+  uint8_t *image;
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  test_swap_results(instance, image);
+  test_refused_swaps(instance, image);
   free(image);
   machine_destroy(instance);
 }
@@ -7475,6 +7612,7 @@ int main(int argc, char **argv) {
   test_condition_field();
   test_data_processing();
   test_multiply();
+  test_swap();
   test_single_transfer();
   test_dram_entry_guest();
   test_block_transfer();

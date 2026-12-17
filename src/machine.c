@@ -1548,7 +1548,7 @@ static machine_status execute_data_processing(machine *instance, uint32_t word,
   /* Bits 7 and 4 together are the multiply, swap and halfword space. */
   if (!immediate && (word & UINT32_C(0x90)) == UINT32_C(0x90)) {
     if ((word & UINT32_C(0x0fc000f0)) != UINT32_C(0x00000090)) {
-      return MACHINE_STATUS_UNSUPPORTED; /* Swap, halfword and long forms. */
+      return MACHINE_STATUS_UNSUPPORTED; /* Halfword and long forms. */
     }
     return execute_multiply(instance, word, instruction_address);
   }
@@ -2058,6 +2058,48 @@ static machine_status write_spsr(machine *instance, uint32_t field,
   return MACHINE_STATUS_OK;
 }
 
+/* Word SWP (ARM60 data sheet section 4.9): a read, then a write of Rm, then
+   Rd takes the old word. Byte swap is not implemented. R15 is refused as any
+   operand. */
+static machine_status execute_swap(machine *instance, uint32_t word,
+                                   uint32_t instruction_address, uint64_t tick,
+                                   machine_observer_fn observer,
+                                   void *observer_context,
+                                   machine_stage *out_stage) {
+  unsigned register_n = (unsigned)((word >> 16U) & UINT32_C(15));
+  unsigned destination = (unsigned)((word >> 12U) & UINT32_C(15));
+  unsigned register_m = (unsigned)(word & UINT32_C(15));
+  uint32_t address;
+  uint32_t stored;
+  uint32_t loaded = UINT32_C(0);
+  machine_status status;
+  if (register_n == 15U || destination == 15U || register_m == 15U) {
+    return MACHINE_STATUS_UNSUPPORTED;
+  }
+  address = instance->registers[register_n];
+  stored = instance->registers[register_m];
+  *out_stage = MACHINE_STAGE_DATA_READ;
+  status = read_word_at(instance, address, &loaded);
+  emit_access(observer, observer_context, MACHINE_EVENT_READ, tick,
+              instruction_address, address,
+              status == MACHINE_STATUS_OK ? loaded : UINT32_C(0),
+              status == MACHINE_STATUS_OK ? MACHINE_BUS_OK
+                                          : failed_bus_status(status),
+              instance->mapping, instance->mapping, MACHINE_ACCESS_WORD);
+  if (status != MACHINE_STATUS_OK) {
+    return status;
+  }
+  *out_stage = MACHINE_STAGE_DATA_WRITE;
+  status = write_word_at(instance, address, stored, observer, observer_context,
+                         tick, instruction_address);
+  if (status != MACHINE_STATUS_OK) {
+    return status;
+  }
+  instance->registers[destination] = loaded;
+  instance->pc = instruction_address + UINT32_C(4);
+  return MACHINE_STATUS_OK;
+}
+
 static machine_status execute_instruction(machine *instance, uint32_t word,
                                           uint32_t instruction_address,
                                           uint64_t tick,
@@ -2160,6 +2202,11 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     instance->registers[destination] = instance->spsr[slot];
     instance->pc = next_pc;
     return MACHINE_STATUS_OK;
+  }
+
+  if ((word & UINT32_C(0x0ff00ff0)) == UINT32_C(0x01000090)) {
+    return execute_swap(instance, word, instruction_address, tick, observer,
+                        observer_context, out_stage);
   }
 
   if ((word & UINT32_C(0x0c000000)) == UINT32_C(0x00000000)) {

@@ -78,7 +78,17 @@ Data processing covers all sixteen operations:
 - Refused: a register-specified shift naming R15 in any field; a destination
   of R15 with the S bit set; `TST`, `TEQ`, `CMP` and `CMN` with the S bit
   clear or a nonzero destination field; `MOV` and `MVN` with a nonzero first
-  operand field; and the swap, halfword and long multiply encodings.
+  operand field; and the halfword and long multiply encodings.
+
+Single data swap covers the word form of `SWP`, following section 4.9 of the
+data sheet:
+
+- The word at Rn is read, Rm is written there and Rd takes the old word. Rd may
+  be the same register as Rm or Rn.
+- Refused: the byte form and R15 as any operand. An unaligned address stops as
+  it does for other word accesses.
+- A failed read or write stops with its bus diagnostic and leaves Rd unchanged.
+- The data sheet locks the pair; the model has no other bus master to exclude.
 
 Multiply covers `MUL` and `MLA`, with and without S:
 
@@ -356,7 +366,7 @@ The model has these open limits:
   addresses were reached, not that the kernel handler or the operator task
   works or that any device matches a board.
 - The store that triggers the remap is discarded.
-- Swap, `STM` with the S bit (the user-bank store) and the refused S-bit forms
+- Byte swap, `STM` with the S bit (the user-bank store) and the refused S-bit forms
   of `LDM` stop at decode. Software interrupt is the only exception modelled:
   data abort and FIQ are not entered, a failed access stops the machine, and no
   hardware interrupt is delivered.
