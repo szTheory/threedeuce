@@ -110,7 +110,7 @@ checker_controls() {
     exit 1
   fi
   checker=$(pwd)/tools/check-public-tree.sh
-  for planted in private-path env-file home-path; do
+  for planted in private-path env-file home-path trace-line trace-quoted; do
     repo="$task_dir/planted-$planted"
     git init -q "$repo"
     case "$planted" in
@@ -126,20 +126,74 @@ checker_controls() {
         expected='home directory path'
         printf '/%s/someone/project\n' Users > "$repo/notes"
         ;;
+      trace-line)
+        expected='private firmware trace line'
+        printf '%s value=%s\n' private-value 00000000 > "$repo/notes"
+        ;;
+      trace-quoted)
+        expected='private firmware trace line'
+        printf '  > %s value=%s\n' private-value 00000000 > "$repo/notes"
+        ;;
     esac
-    git -C "$repo" add -f -A
-    git -C "$repo" -c user.name=control -c user.email=control@invalid \
-      -c core.hooksPath=/dev/null commit -qm planted
+    commit_planted "$repo"
     for form in --index '--history HEAD'; do
-      # Intentional word splitting separates the option from its revision.
-      # shellcheck disable=SC2086
-      if (cd "$repo" && "$checker" $form) 2> "$task_dir/planted.log" ||
-        ! grep -q "$expected" "$task_dir/planted.log"; then
-        echo "public tree check missed a planted $planted ($form)" >&2
-        exit 1
-      fi
+      expect_refusal "$repo" "$form" "$expected" "$planted"
     done
   done
+
+  # A removed line is gone from the index and still public in history.
+  repo="$task_dir/planted-trace-history"
+  git init -q "$repo"
+  printf '%s value=%s\n' private-value 00000000 > "$repo/notes"
+  commit_planted "$repo"
+  echo removed > "$repo/notes"
+  commit_planted "$repo"
+  if ! (cd "$repo" && "$checker" --index); then
+    echo "public tree check rejected a removed trace line in the index" >&2
+    exit 1
+  fi
+  expect_refusal "$repo" '--history HEAD' 'private firmware trace line' \
+    trace-history
+
+  # Positive control: prose about the records and an authored record pass.
+  repo="$task_dir/prose"
+  git init -q "$repo"
+  {
+    echo 'A private-value line gives the refused word.'
+    echo 'private-value gives the refused word or byte.'
+    # The backquotes are literal prose.
+    # shellcheck disable=SC2016
+    echo 'Lines that start with `private-` stay in the private output.'
+    printf 'authored %s value=%s\n' private-value 00000000
+  } > "$repo/notes"
+  commit_planted "$repo"
+  if ! (cd "$repo" && "$checker" --index && "$checker" --history HEAD); then
+    echo "public tree check rejected prose about trace records" >&2
+    exit 1
+  fi
+}
+
+commit_planted() {
+  git -C "$1" add -f -A
+  git -C "$1" -c user.name=control -c user.email=control@invalid \
+    -c core.hooksPath=/dev/null commit -qm planted
+}
+
+# expect_refusal REPOSITORY FORM MESSAGE NAME
+expect_refusal() {
+  # Intentional word splitting separates the option from its revision.
+  # shellcheck disable=SC2086
+  if (cd "$1" && "$checker" $2) 2> "$task_dir/planted.log" ||
+    ! grep -q "$3" "$task_dir/planted.log"; then
+    echo "public tree check missed a planted $4 ($2)" >&2
+    exit 1
+  fi
+}
+
+# check_transcript EXPECTED ACTUAL. Transcripts are public, so their private
+# records carry an authored prefix that tracer output never has.
+check_transcript() {
+  sed 's/^private-/authored private-/' "$2" | cmp "$1" -
 }
 
 trace_smoke() {
@@ -246,16 +300,19 @@ trace_smoke() {
 
   "$task_dir/trace-firmware" "$task_dir/config-stop.bin" > "$task_dir/config-stop.out"
   "$task_dir/trace-firmware" "$task_dir/config-stop.bin" > "$task_dir/config-stop-repeat.out"
-  printf '%s\n' \
-    'admission ok' \
-    'first-fetch tick=0 address=00000000 bus=ok' \
-    'permanent-rom-fetch tick=1 address=03000010' \
-    'data-fault address=03300008 access=write width=word' \
-    'private-value value=00000052' \
-    'first-stop reason=data-unmapped stage=data-write tick=9 address=03000030' \
-    'guest-work attempted=10' > "$task_dir/config-stop.expected"
-  cmp "$task_dir/config-stop.expected" "$task_dir/config-stop.out"
-  cmp "$task_dir/config-stop.expected" "$task_dir/config-stop-repeat.out"
+  check_transcript tests/transcripts/config-stop.txt "$task_dir/config-stop.out"
+  check_transcript tests/transcripts/config-stop.txt \
+    "$task_dir/config-stop-repeat.out"
+
+  # One changed hex digit must fail the comparison.
+  sed 's/value=00000052$/value=00000053/' tests/transcripts/config-stop.txt \
+    > "$task_dir/altered.txt"
+  if check_transcript "$task_dir/altered.txt" "$task_dir/config-stop.out" \
+    > /dev/null; then
+    echo "transcript control: an altered transcript passed" >&2
+    exit 1
+  fi
+  echo "transcript control: pass"
 
   "$task_dir/trace-firmware" "$task_dir/dram-entry.bin" > "$task_dir/dram-entry.out"
   "$task_dir/trace-firmware" "$task_dir/dram-entry.bin" > "$task_dir/dram-entry-repeat.out"
@@ -815,8 +872,7 @@ trace_stock_control() {
 
 case "$mode" in
   --platform)
-    # The portable subset for hosts that pull requests do not cover. Windows
-    # writes CRLF, so the byte-exact trace transcripts run elsewhere only.
+    # The portable subset for hosts that pull requests do not cover.
     case "$(uname -s)" in
       MINGW*|MSYS*) strict_flags="$strict_flags -D_CRT_SECURE_NO_WARNINGS" ;;
     esac
@@ -828,10 +884,7 @@ case "$mode" in
     "$task_dir/boot_witness"
     "$task_dir/play_witness"
     "$task_dir/sector_witness"
-    case "$(uname -s)" in
-      MINGW*|MSYS*) ;;
-      *) trace_smoke ;;
-    esac
+    trace_smoke
     echo "platform gate: pass"
     ;;
   --rtf)
