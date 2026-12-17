@@ -1582,7 +1582,8 @@ typedef enum kernel_variant {
   KERNEL_C_BOUNDS,
   KERNEL_OPERATOR,
   KERNEL_OPERATOR_SVC,
-  KERNEL_OPERATOR_SKIP
+  KERNEL_OPERATOR_SKIP,
+  KERNEL_OPERATOR_EARLY
 } kernel_variant;
 
 typedef struct kernel_patch {
@@ -1880,6 +1881,17 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x00011934U, 0xe28eec01U}, /* ADD lr, lr, #0x100. */
         {0x00011938U, 0xe1b0f00eU}, /* MOVS pc, lr. */
         {0x00020100U, 0xef000000U}, /* SWI. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
+  if (variant == KERNEL_OPERATOR_EARLY) {
+    /* User mode is entered at the operator entry, but no C entry comes first. */
+    static const kernel_patch patches[] = {
+        {0x00010100U, 0xe3a01010U}, /* MOV r1, #0x10. */
+        {0x00010104U, 0xe169f001U}, /* MSR SPSR, r1. */
+        {0x00010108U, 0xe3a0e802U}, /* MOV lr, #0x20000. */
+        {0x0001010cU, 0xe1b0f00eU}, /* MOVS pc, lr. */
+        {0x00020000U, 0xef000000U}, /* SWI. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -6310,6 +6322,10 @@ int main(int argc, char **argv) {
     return export_kernel_fixture(argv[2], KERNEL_OPERATOR_SKIP) ? EXIT_SUCCESS
                                                                 : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-operator-early") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_OPERATOR_EARLY) ? EXIT_SUCCESS
+                                                                 : EXIT_FAILURE;
+  }
   if (argc == 3 && strcmp(argv[1], "--write-kernel-c-bounds") == 0) {
     return export_kernel_fixture(argv[2], KERNEL_C_BOUNDS) ? EXIT_SUCCESS
                                                            : EXIT_FAILURE;
@@ -6337,6 +6353,7 @@ int main(int argc, char **argv) {
                   "--write-kernel-operator PATH|"
                   "--write-kernel-operator-svc PATH|"
                   "--write-kernel-operator-skip PATH|"
+                  "--write-kernel-operator-early PATH|"
                   "--write-fault-read PATH|"
                   "--write-fault-byte PATH|--write-fault-block PATH]\n");
     return EXIT_FAILURE;
