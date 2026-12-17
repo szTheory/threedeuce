@@ -1929,23 +1929,51 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
     patch_kernel(image, patches, COUNT_OF(patches));
   }
   if (variant == KERNEL_SWI) {
-    /* The operator's user code takes one software interrupt, and its handler
-       returns to user mode with a block load. */
+    /* The whole chain, with a visit that each tracer condition must ignore.
+       The vector word jumps to r7, which user and supervisor mode share, as
+       they do r5, the continuation of the visits to 0x00020100 and
+       0x00020a30. In order:
+       1. supervisor visit of 0x08 from kernel code;
+       2. user mode at the operator entry;
+       3. SWI before the operator code; its handler visits 0x00020100;
+       4. user fetch of the operator code, then user visit of 0x08;
+       5. user fetch of 0x00020a30 before the next SWI;
+       6. SWI at 0x00020a2c; its handler visits 0x00020a30, then returns there
+          with a block load;
+       7. the stop word, in user mode. */
     static const kernel_patch patches[] = {
         {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
         {0x00010108U, 0x00011928U},
-        {0x00000008U, 0xea00003cU}, /* B 0x00000100. */
-        {0x00000100U, 0xe92d4f00U}, /* STMDB sp!, {r8-fp, lr}. */
-        {0x00000104U, 0xe8fd8f00U}, /* LDMIA sp!, {r8-fp, pc}^. */
+        {0x00000008U, 0xe1a0f007U}, /* MOV pc, r7. */
+        {0x00000100U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x108. */
+        {0x00000104U, 0xea007ffdU}, /* B 0x00020100. */
+        {0x00000108U, 0xe1b0f00eU}, /* MOVS pc, lr. */
+        {0x00000200U, 0xe92d4f00U}, /* STMDB sp!, {r8-fp, lr}. */
+        {0x00000204U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x20c. */
+        {0x00000208U, 0xea008208U}, /* B 0x00020a30. */
+        {0x0000020cU, 0xe28e5010U}, /* ADD r5, lr, #0x10: the stop. */
+        {0x00000210U, 0xe8fd8f00U}, /* LDMIA sp!, {r8-fp, pc}^. */
         {0x00011928U, 0xe3a0da13U}, /* MOV sp, #0x13000. */
-        {0x0001192cU, 0xe3a01010U}, /* MOV r1, #0x10. */
-        {0x00011930U, 0xe169f001U}, /* MSR SPSR, r1. */
-        {0x00011934U, 0xe3a0e802U}, /* MOV lr, #0x20000. */
-        {0x00011938U, 0xe1b0f00eU}, /* MOVS pc, lr. */
-        {0x00020000U, 0xea00003eU}, /* B 0x00020100. */
-        {0x00020100U, 0xea000249U}, /* B 0x00020a2c. */
-        {0x00020a2cU, 0xef000000U}, /* SWI. */
-        {0x00020a30U, 0xee000000U}, /* Stop. */
+        {0x0001192cU, 0xe28f7000U}, /* ADD r7, pc, #0: 0x11934. */
+        {0x00011930U, 0xe3a0f008U}, /* MOV pc, #8. */
+        {0x00011934U, 0xe3a07c01U}, /* MOV r7, #0x100. */
+        {0x00011938U, 0xe3a01010U}, /* MOV r1, #0x10. */
+        {0x0001193cU, 0xe169f001U}, /* MSR SPSR, r1. */
+        {0x00011940U, 0xe3a0e802U}, /* MOV lr, #0x20000. */
+        {0x00011944U, 0xe1b0f00eU}, /* MOVS pc, lr. */
+        {0x00020000U, 0xef000000U}, /* SWI, handled at 0x100. */
+        {0x00020004U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x2000c. */
+        {0x00020008U, 0xea00003cU}, /* B 0x00020100. */
+        {0x0002000cU, 0xe28f7000U}, /* ADD r7, pc, #0: 0x20014. */
+        {0x00020010U, 0xe3a0f008U}, /* MOV pc, #8. */
+        {0x00020014U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x2001c. */
+        {0x00020018U, 0xea000284U}, /* B 0x00020a30. */
+        {0x0002001cU, 0xe3a07c02U}, /* MOV r7, #0x200. */
+        {0x00020020U, 0xea000281U}, /* B 0x00020a2c. */
+        {0x00020100U, 0xe1a0f005U}, /* MOV pc, r5. */
+        {0x00020a2cU, 0xef000000U}, /* SWI, handled at 0x200. */
+        {0x00020a30U, 0xe1a0f005U}, /* MOV pc, r5. */
+        {0x00020a40U, 0xee000000U}, /* Stop. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -2056,9 +2084,12 @@ static void test_software_interrupt_path(void) {
   load_fixture(instance, image);
   REQUIRE(machine_advance(instance, 10000U, NULL, NULL, &stop) ==
                   MACHINE_STATUS_UNSUPPORTED &&
-              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 8013U &&
-              stop.cpu_address == UINT32_C(0x00020a30),
+              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 8091U &&
+              stop.cpu_address == UINT32_C(0x00020a40),
           "the interrupt guest returns past its software interrupt");
+  REQUIRE(reg(instance, 5U) == UINT32_C(0x00020a40) &&
+              reg(instance, 7U) == UINT32_C(0x00000200),
+          "the interrupt guest takes the second handler and its last visit");
   REQUIRE(reg(instance, 13U) == 0U && reg(instance, 14U) == 0U,
           "the interrupt guest stops on the user stack and link registers");
   REQUIRE(reg(instance, 8U) == UINT32_C(0x03400000) &&

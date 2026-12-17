@@ -637,9 +637,12 @@ trace_smoke() {
     'guest-work attempted=8010' > "$task_dir/kernel-operator-twice.expected"
   cmp "$task_dir/kernel-operator-twice.expected" "$task_dir/kernel-operator-twice.out"
 
-  # Operator code, one software interrupt and its return. The vector fetch
-  # prints in supervisor mode and the return fetch in user mode, in that order,
-  # once each. The stop word is the next user fetch, at the return address.
+  # Operator code, a software interrupt and its return. The guest first makes
+  # the visits that must print nothing: 0x08 from kernel code before any user
+  # code, 0x00020100 in supervisor mode before the user fetch of it, 0x08 in
+  # user mode, 0x00020a30 in user mode before the interrupt, and 0x00020a30 in
+  # supervisor mode after it. Each line prints once, the vector in supervisor
+  # mode and then the return in user mode.
   "$task_dir/trace-firmware" "$task_dir/kernel-swi.bin" > "$task_dir/kernel-swi.out"
   "$task_dir/trace-firmware" "$task_dir/kernel-swi.bin" > "$task_dir/kernel-swi-repeat.out"
   printf '%s\n' \
@@ -648,16 +651,16 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7997 address=00010000 mode=13' \
-    'kernel-entry tick=8001 address=00010100 mode=13' \
-    'kernel-c-entry tick=8002 address=00011928 mode=13' \
-    'operator-entry tick=8007 address=00020000 mode=10' \
-    'operator-code tick=8008 address=00020100 mode=10' \
-    'swi-vector tick=8010 address=00000008 mode=13' \
-    'swi-return tick=8013 address=00020a30 mode=10' \
+    'kernel-image tick=8051 address=00010000 mode=13' \
+    'kernel-entry tick=8055 address=00010100 mode=13' \
+    'kernel-c-entry tick=8056 address=00011928 mode=13' \
+    'operator-entry tick=8065 address=00020000 mode=10' \
+    'operator-code tick=8073 address=00020100 mode=10' \
+    'swi-vector tick=8083 address=00000008 mode=13' \
+    'swi-return tick=8090 address=00020a30 mode=10' \
     'private-instruction value=ee000000' \
-    'first-stop reason=unsupported stage=decode tick=8013 address=00020a30' \
-    'guest-work attempted=8014' > "$task_dir/kernel-swi.expected"
+    'first-stop reason=unsupported stage=decode tick=8091 address=00020a40' \
+    'guest-work attempted=8092' > "$task_dir/kernel-swi.expected"
   cmp "$task_dir/kernel-swi.expected" "$task_dir/kernel-swi.out"
   cmp "$task_dir/kernel-swi.expected" "$task_dir/kernel-swi-repeat.out"
 
