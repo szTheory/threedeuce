@@ -15,6 +15,15 @@ fail() {
   exit 1
 }
 
+# One multiplier for both wall-time limits, for slow or translated hosts.
+scale=${THREEDEUCE_TIMEOUT_SCALE:-1}
+case "$scale" in
+  [1-9]|10) ;;
+  *) fail "THREEDEUCE_TIMEOUT_SCALE must be 1 to 10" ;;
+esac
+abi_limit=$((20 * scale))
+startup_limit=$((45 * scale))
+
 worker_build() {
   source_root=$1
   work_root=$2
@@ -133,7 +142,7 @@ worker_run_abi() {
   work_root=$2
   extract_dir=$3
   worker_build_abi_test "$source_root" "$work_root"
-  timeout --signal=TERM --kill-after=3s 20s \
+  timeout --signal=TERM --kill-after=3s "${abi_limit}s" \
     "$work_root/build/libretro_preview_abi" \
     "$extract_dir/$core_name" "$extract_dir/$fixture_name"
 }
@@ -183,7 +192,7 @@ EOF
       XDG_STATE_HOME="$runtime_dir/xdg/state" \
       XDG_RUNTIME_DIR="$runtime_dir/xdg/runtime" \
       LIBGL_ALWAYS_SOFTWARE=1 \
-      timeout --signal=TERM --kill-after=3s 45s \
+      timeout --signal=TERM --kill-after=3s "${startup_limit}s" \
       xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' \
       retroarch --verbose --config "$config_path" \
       --libretro "$extract_dir/$core_name" --max-frames 12 \
@@ -397,6 +406,11 @@ host_main() {
   mode=${1:-}
   shift || true
   case "$mode" in
+    --limits)
+      [ "$#" -eq 0 ] || fail "usage: tools/check-libretro-preview.sh --limits"
+      printf 'abi=%s startup=%s\n' "$abi_limit" "$startup_limit"
+      return 0
+      ;;
     --startup|--abi-only)
       [ "$#" -eq 0 ] || fail "usage: tools/check-libretro-preview.sh $mode"
       ;;
@@ -430,7 +444,7 @@ PY
         fail "Receipt source revision is not available in this checkout"
       ;;
     *)
-      fail "usage: tools/check-libretro-preview.sh --startup | --abi-only | --qualify REV OUTPUT_DIR | --verify-package OUTPUT_DIR"
+      fail "usage: tools/check-libretro-preview.sh --limits | --startup | --abi-only | --qualify REV OUTPUT_DIR | --verify-package OUTPUT_DIR"
       ;;
   esac
 
@@ -493,6 +507,7 @@ PY
         --name "$container_name" --rm --read-only \
         --tmpfs /tmp:rw,nosuid,nodev,size=128m \
         --security-opt no-new-privileges --cap-drop ALL \
+        -e "THREEDEUCE_TIMEOUT_SCALE=$scale" \
         -e "PREVIEW_HOST_ARCH=$host_arch" -e "PREVIEW_IMAGE_ID=$expected_image_id" \
         -v "$source_dir:/source:ro" -v "$work_dir:/work:rw" \
         --workdir /source "$image_ref" /bin/sh /source/tools/check-libretro-preview.sh \
@@ -502,6 +517,7 @@ PY
         --name "$container_name" --rm --read-only \
         --tmpfs /tmp:rw,nosuid,nodev,size=128m \
         --security-opt no-new-privileges --cap-drop ALL \
+        -e "THREEDEUCE_TIMEOUT_SCALE=$scale" \
         -e "PREVIEW_HOST_ARCH=$host_arch" -e "PREVIEW_IMAGE_ID=$expected_image_id" \
         -v "$source_dir:/source:ro" -v "$work_dir:/work:rw" \
         -v "$package_dir:/package:ro" --workdir /source "$image_ref" \
@@ -512,6 +528,7 @@ PY
         --name "$container_name" --rm --read-only \
         --tmpfs /tmp:rw,nosuid,nodev,size=128m \
         --security-opt no-new-privileges --cap-drop ALL \
+        -e "THREEDEUCE_TIMEOUT_SCALE=$scale" \
         -e "PREVIEW_HOST_ARCH=$host_arch" -v "$source_dir:/source:ro" \
         -v "$work_dir:/work:rw" --workdir /source "$image_ref" \
         /bin/sh /source/tools/check-libretro-preview.sh \

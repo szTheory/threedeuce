@@ -173,6 +173,24 @@ checker_controls() {
   fi
 }
 
+# The preview limits follow one checked multiplier; no Docker is needed.
+preview_limit_control() {
+  preview=tools/check-libretro-preview.sh
+  if [ "$(env -u THREEDEUCE_TIMEOUT_SCALE "$preview" --limits)" != 'abi=20 startup=45' ] ||
+    [ "$(THREEDEUCE_TIMEOUT_SCALE=3 "$preview" --limits)" != 'abi=60 startup=135' ]; then
+    echo "preview limit control: wrong limits" >&2
+    exit 1
+  fi
+  for value in 0 11 x; do
+    if refusal=$(THREEDEUCE_TIMEOUT_SCALE=$value "$preview" --limits 2>&1) ||
+      [ "$refusal" != 'THREEDEUCE_TIMEOUT_SCALE must be 1 to 10' ]; then
+      echo "preview limit control: $value was not refused" >&2
+      exit 1
+    fi
+  done
+  echo "preview limit control: pass"
+}
+
 commit_planted() {
   git -C "$1" add -f -A
   git -C "$1" -c user.name=control -c user.email=control@invalid \
@@ -521,6 +539,7 @@ case "$mode" in
     tools/check-public-tree.sh --index
     tools/check-public-tree.sh --history HEAD
     tools/check-ci-policy.sh
+    preview_limit_control
     checker_controls
     compile_witness
     compile_trace

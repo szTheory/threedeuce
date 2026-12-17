@@ -22,6 +22,21 @@ must call `Platforms`, list that job in `needs`, grant it `actions: read` and
 `contents: read`, and run `tools/check.sh` itself. `tools/check-ci-policy.sh`
 checks the `needs` and the gate run.
 
+Each hosted job is limited to 5 minutes of run time, which the same check
+enforces; observed job run times were 2 to 66 s. The preview ABI test and
+RetroArch startup have their own limits. On a slow or translated host, set
+`THREEDEUCE_TIMEOUT_SCALE` (1 to 10) to multiply both: set it in the shell, or
+in `.env` and run the preview script through `tools/with-env.sh`.
+
+Measured on 2026-12-17 on an arm64 macOS host with the linux/amd64 image
+translated, load average about 13, revision f86e56a with temporary timers and
+the authored fixture:
+
+| Step | Limit | Three runs |
+|------|-------|------------|
+| ABI test | 20 s | 0.29, 0.23, 0.33 s |
+| RetroArch startup | 45 s | 2.26, 2.19, 2.26 s |
+
 Each authored trace fixture has one transcript file in `tests/transcripts`.
 Edit it by hand; there is no option that writes it from tracer output.
 `Platforms` runs the transcripts on macOS and Windows.
