@@ -1336,6 +1336,9 @@ static void test_madam_configuration(void) {
       {0x03300008U, 0x00002000U, 0x00008000U},
       {0x03300008U, 0x00004000U, 0x0000005aU},
       {0x03300008U, 0x00006000U, 0x00000001U}, /* MCTL below bit 13. */
+      {0x03300008U, 0x00002000U, 0x00001000U}, /* MCTL bit 12. */
+      {0x03300008U, 0x00004000U, 0x00010000U}, /* MCTL bit 16. */
+      {0x03300008U, 0x00006000U, 0x80006000U}, /* MCTL bit 31. */
   };
   static const uint32_t refused_accesses[][2] = {
       {0x03300008U, 0xe5d12000U}, /* LDRB at MCTL. */
