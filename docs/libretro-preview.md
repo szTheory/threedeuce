@@ -36,7 +36,8 @@ saves, or external assets.
 
 The core takes a 1 MiB image only when `THREEDEUCE_PREVIEW_STOCK=1` is set, and
 the package never contains one. After a guest stop the last good frame stays on
-screen with no sound.
+screen with no sound. The source checkout's stock option is documented in
+`README.md`.
 
 ## Included component provenance
 

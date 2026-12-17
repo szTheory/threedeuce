@@ -20,5 +20,24 @@ program. Extra arguments go to RetroArch. Relative paths, in the variable or
 the arguments, start from the directory you run the command in.
 
 The build output stays in the ignored `.local/try` directory, and compiler
-messages go to `.local/try/build.log`. This runs the authored diagnostic only
-and never reads firmware.
+messages go to `.local/try/build.log`. Without `--stock` this runs the authored
+diagnostic only and never reads firmware.
+
+### Your own firmware image
+
+Copy `.env.example` to the ignored `.env`, set `THREEDEUCE_FZ1_IMAGE` to your
+own 1 MiB firmware image, and run:
+
+```sh
+tools/try-preview.sh --stock --owner
+```
+
+The preview shows what the firmware puts in one 240-line picture and holds it
+after the first unsupported access, with no sound from then on. It reads no
+disc. Expect a still picture, not a working console: in one run watched on
+macOS, the boot logo was seen. Close RetroArch to end the command. Its output
+is in `.local/try/stock.log`; keep that file private.
+
+`--owner` is for a person at the keyboard. Without it, `--stock` takes one of
+the recorded runs granted by `tools/stock-allowance` and refuses uncommitted
+source changes.
