@@ -5920,6 +5920,7 @@ static void test_memory_configuration(void) {
 #define OP_FILL UINT32_C(0xffffffff)
 #define OP_STM3 UINT32_C(0xe8820038) /* STMIA r2, {r3-r5}. */
 #define OP_LDM3 UINT32_C(0xe8920038) /* LDMIA r2, {r3-r5}. */
+#define OP_LDM2 UINT32_C(0xe8920018) /* LDMIA r2, {r3, r4}. */
 #define OP_JUMP UINT32_C(0xe1a0f002) /* MOV pc, r2. */
 #define SESSION_BUDGET UINT64_C(100000)
 #define HDELAY UINT32_C(0x03400080)
@@ -6624,6 +6625,12 @@ static void test_clio_uncle_id(machine *instance, uint8_t *image) {
       {OP_LDR(4), 0x03000000U, 0U},
       {OP_LDR(4), 0x0340c000U, 0U},
   };
+  static const guest_op block[] = {
+      {OP_LDR(4), 0x03000000U, 0U},
+      {OP_LDM2, 0x0340c000U, 0x55U},
+  };
+  static const guest_op branch[] = {{OP_JUMP, 0x0340c000U, 0U}};
+  machine_stop stop;
   static const guest_op uncle_bits[] = {
       {OP_STR, 0x0340c004U, 0U},
       {OP_LDR(4), 0x03000000U, 0U},
@@ -6649,6 +6656,18 @@ static void test_clio_uncle_id(machine *instance, uint8_t *image) {
   REQUIRE(access_stops(instance, image, (guest_op){OP_STM3, 0x0340c000U, 0U},
                        MACHINE_STAGE_DATA_WRITE),
           "0x0340c000 refuses a block store");
+  run_ops(instance, image, block, COUNT_OF(block));
+  REQUIRE(reg(instance, 3U) == 0U && reg(instance, 4U) == 0U,
+          "a block load reads zero from 0x0340c000 and 0x0340c004");
+  /* Device words are fetched like any word: two zero words run, and the
+     fetch past them stops. */
+  build_access_image(image, branch, COUNT_OF(branch));
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 16U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_FETCH_UNMAPPED &&
+              stop.stage == MACHINE_STAGE_FETCH && stop.tick == 6U &&
+              stop.cpu_address == UINT32_C(0x0340c008),
+          "a branch to 0x0340c000 runs on and stops at 0x0340c008");
   REQUIRE(access_stops(instance, image,
                        (guest_op){OP_LDR(4), 0x0340bffcU, 0U},
                        MACHINE_STAGE_DATA_READ),

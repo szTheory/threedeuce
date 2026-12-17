@@ -385,6 +385,8 @@ they must not re-enter the same machine.
 These are word registers. Each refusal stops with the existing typed bus
 status and changes no register, memory or device state. Byte access and block
 stores are refused for all of them. Cold reset and a load zero the stored ones.
+A block load and an instruction fetch read these words as a word load does, so
+a branch to `0x0340c000` runs two zero words and stops at `0x0340c008`.
 
 | Address | Register | Accepted write | Read | Reset |
 | --- | --- | --- | --- | --- |
