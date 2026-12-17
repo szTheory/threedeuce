@@ -6258,7 +6258,9 @@ static void test_decoder_sweep(void) {
   for (index = 0U; index < SWEEP_FORCED_CASES; index += 1U) {
     uint32_t bits = xorshift32(&state);
     /* LDM and STM: these S-bit shapes must refuse, the whole space stays
-       clean. STM, LDM with writeback and LDM with R15 listed. */
+       clean. STM, LDM with writeback and LDM with R15 listed. The return
+       shapes among them refuse only because the sweep writes no saved
+       status. */
     sweep_case(instance, image,
                UINT32_C(0xe8400000) | (bits & UINT32_C(0x01efffff)), index, 1);
     sweep_case(instance, image,
@@ -6267,9 +6269,13 @@ static void test_decoder_sweep(void) {
                UINT32_C(0xe8508000) | (bits & UINT32_C(0x01ffffff)), index, 1);
     sweep_case(instance, image,
                UINT32_C(0xe8000000) | (bits & UINT32_C(0x01ffffff)), index, 0);
-    /* Coprocessor and SWI. */
+    /* Coprocessor, then the software interrupt, which need not refuse. */
     sweep_case(instance, image,
-               UINT32_C(0xec000000) | (bits & UINT32_C(0x03ffffff)), index, 1);
+               UINT32_C(0xec000000) | (bits & UINT32_C(0x01ffffff)), index, 1);
+    sweep_case(instance, image,
+               UINT32_C(0xee000000) | (bits & UINT32_C(0x00ffffff)), index, 1);
+    sweep_case(instance, image,
+               UINT32_C(0xef000000) | (bits & UINT32_C(0x00ffffff)), index, 0);
     /* Register offset with bit 4 set. */
     sweep_case(instance, image,
                UINT32_C(0xe6000010) | (bits & UINT32_C(0x01ffffef)), index, 1);

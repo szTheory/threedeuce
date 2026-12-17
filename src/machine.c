@@ -11,6 +11,7 @@
 #define MACHINE_PSR_DEFINED_BITS UINT32_C(0xf00000df)
 #define MACHINE_PSR_CONTROL UINT32_C(0x000000ff)
 #define MACHINE_PSR_MODE UINT32_C(0x0000001f)
+#define MACHINE_PSR_IRQ_DISABLE UINT32_C(0x00000080)
 /* Bit 5 of the control byte is reserved. */
 #define MACHINE_PSR_RESERVED_CONTROL UINT32_C(0x00000020)
 #define MACHINE_PSR_MODE_USR UINT32_C(0x10)
@@ -413,6 +414,8 @@ static machine_status read_byte_at(const machine *instance, uint32_t address,
 static machine_status write_byte_at(machine *instance, uint32_t address,
                                     uint8_t value);
 static void try_start_sector(machine *instance);
+static void switch_mode(machine *instance, uint32_t control);
+static int saved_status_slot(const machine *instance, unsigned *out_index);
 
 /* A data access of the given width, which the event keeps only when it was
    refused. */
@@ -1838,15 +1841,32 @@ static machine_status execute_block_transfer(
   uint32_t lowest;
   uint32_t index;
   unsigned number;
+  int returns =
+      psr != 0U && load != 0U && (list & UINT32_C(0x8000)) != 0U;
+  uint32_t saved = UINT32_C(0);
 
-  /* The S bit is accepted only as a privileged load into the user bank:
-     no R15 in the list and no writeback. */
+  /* The S bit is accepted only on a privileged load, in two forms. Without
+     R15 it loads the user bank and takes no writeback. With R15 it is an
+     exception return: the current bank is loaded and the saved status
+     restored, so that status must have been written. */
   if (register_n == 15U || list == UINT32_C(0) ||
       (writeback != 0U && (list & (UINT32_C(1) << register_n)) != 0U) ||
-      (psr != 0U &&
-       (load == 0U || writeback != 0U ||
-        (list & UINT32_C(0x8000)) != 0U || user_mode(instance)))) {
+      (psr != 0U && (load == 0U || user_mode(instance) ||
+                     (writeback != 0U && !returns)))) {
     return MACHINE_STATUS_UNSUPPORTED;
+  }
+  if (returns) {
+    unsigned slot;
+    unsigned target;
+    if (!saved_status_slot(instance, &slot) || !instance->spsr_written[slot]) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    saved = instance->spsr[slot];
+    /* No authored control reaches this: every writer of a saved status
+       already refuses a mode that is not modelled. */
+    if (!mode_index(saved & MACHINE_PSR_MODE, &target)) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
   }
   for (number = 0U; number < 16U; number += 1U) {
     if ((list & (UINT32_C(1) << number)) != 0U) {
@@ -1897,7 +1917,7 @@ static machine_status execute_block_transfer(
     for (index = UINT32_C(0); index < count; index += UINT32_C(1)) {
       if (registers[index] == 15U) {
         next_pc = values[index];
-      } else if (psr != 0U) {
+      } else if (psr != 0U && !returns) {
         *user_register(instance, registers[index]) = values[index];
       } else {
         instance->registers[registers[index]] = values[index];
@@ -1929,6 +1949,11 @@ static machine_status execute_block_transfer(
   if (writeback != 0U) {
     instance->registers[register_n] =
         up != 0U ? base + count * UINT32_C(4) : base - count * UINT32_C(4);
+  }
+  /* After the writeback, which belongs to the mode being left. */
+  if (returns) {
+    instance->cpsr_flags = saved & MACHINE_CPSR_FLAGS;
+    switch_mode(instance, saved);
   }
   instance->pc = next_pc;
   return MACHINE_STATUS_OK;
@@ -2041,6 +2066,21 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
   /* A failed condition has no effect beyond advancing. */
   if (!condition_passes(condition, instance->cpsr_flags)) {
     instance->pc = next_pc;
+    return MACHINE_STATUS_OK;
+  }
+
+  /* SWI. The status is read before the bank switch, and the link register and
+     saved status are written after it, into the supervisor bank. */
+  if ((word & UINT32_C(0x0f000000)) == UINT32_C(0x0f000000)) {
+    uint32_t saved = instance->cpsr_flags | instance->cpsr_control;
+    unsigned slot = 0U;
+    switch_mode(instance, (instance->cpsr_control & ~MACHINE_PSR_MODE) |
+                              MACHINE_PSR_MODE_SVC | MACHINE_PSR_IRQ_DISABLE);
+    (void)saved_status_slot(instance, &slot);
+    instance->registers[14] = next_pc;
+    instance->spsr[slot] = saved;
+    instance->spsr_written[slot] = 1;
+    instance->pc = UINT32_C(0x00000008);
     return MACHINE_STATUS_OK;
   }
 
