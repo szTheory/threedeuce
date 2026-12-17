@@ -283,9 +283,8 @@ static int stock_admitted(size_t size) {
 }
 
 void retro_set_environment(retro_environment_t callback) {
-  if (environment_callback != callback) {
-    log_callback = NULL;
-  }
+  /* The logger is kept until retro_deinit: RetroArch on macOS sets an
+     environment without one while a game is loaded. */
   environment_callback = callback;
   capture_log_interface();
 }
