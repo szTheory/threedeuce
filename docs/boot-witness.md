@@ -459,6 +459,10 @@ use this bounded procedure:
      -Wshadow -Wstrict-prototypes -Werror -O2 src/machine.c \
      tools/trace-firmware.c -o "$TRACE_EXE"
    ```
+   The image path may instead come from `THREEDEUCE_FZ1_IMAGE`. Copy
+   `.env.example` to the ignored `.env`, set the path there, and prefix a
+   command with `tools/with-env.sh` to load it. A variable already set in the
+   shell takes priority.
 4. With the previous checks complete, set `TRACE_OUTPUT` and `TRACE_TIMING`
    to private local paths. Run the trace once:
 

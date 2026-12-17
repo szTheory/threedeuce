@@ -88,6 +88,20 @@ checker_controls() {
     echo "static analysis passed a planted finding" >&2
     exit 1
   fi
+  env_repo="$task_dir/planted-env"
+  mkdir -p "$env_repo/tools"
+  cp tools/with-env.sh "$env_repo/tools/"
+  # The planted command substitution must stay literal text.
+  printf '%s\n' 'THREEDEUCE_CONTROL=$(exit 9)' 'THREEDEUCE_KEPT=file' \
+    'OTHER_CONTROL=leaked' > "$env_repo/.env"
+  # shellcheck disable=SC2016
+  if ! env -u THREEDEUCE_CONTROL -u OTHER_CONTROL THREEDEUCE_KEPT=shell \
+    "$env_repo/tools/with-env.sh" sh -c \
+    '[ "$THREEDEUCE_CONTROL" = "\$(exit 9)" ] && [ "$THREEDEUCE_KEPT" = shell ] &&
+     [ -z "${OTHER_CONTROL+set}" ]'; then
+    echo ".env loader control failed" >&2
+    exit 1
+  fi
   checker=$(pwd)/tools/check-public-tree.sh
   for planted in private-path home-path; do
     repo="$task_dir/planted-$planted"
