@@ -4277,9 +4277,10 @@ typedef struct swi_guest {
 } swi_guest;
 
 /* A supervisor enters user code, which interrupts twice. The handler records
-   its entry state in r1 to r4, pushes, and returns with a block load. */
+   its entry state in r1 to r4, pushes, and returns with a block load, or
+   records only r1 and returns with MOVS pc, lr. */
 static swi_guest load_swi_guest(machine *instance, uint8_t *image,
-                                uint32_t user_status) {
+                                uint32_t user_status, int movs_return) {
   swi_guest guest;
   program code;
   uint32_t link;
@@ -4299,11 +4300,15 @@ static swi_guest load_swi_guest(machine *instance, uint8_t *image,
   guest.second = emit(&code, SWI_WORD);
   code.at = SWI_HANDLER;
   (void)emit(&code, UINT32_C(0xe10f1000)); /* MRS r1, CPSR. */
-  (void)emit(&code, UINT32_C(0xe14f2000)); /* MRS r2, SPSR. */
-  (void)emit(&code, UINT32_C(0xe1a0300e)); /* MOV r3, lr. */
-  (void)emit(&code, UINT32_C(0xe1a0400d)); /* MOV r4, sp. */
-  (void)emit(&code, UINT32_C(0xe92d4f00)); /* STMDB sp!, {r8-fp, lr}. */
-  (void)emit(&code, UINT32_C(0xe8fd8f00)); /* LDMIA sp!, {r8-fp, pc}^. */
+  if (movs_return) {
+    (void)emit(&code, UINT32_C(0xe1b0f00e)); /* MOVS pc, lr. */
+  } else {
+    (void)emit(&code, UINT32_C(0xe14f2000)); /* MRS r2, SPSR. */
+    (void)emit(&code, UINT32_C(0xe1a0300e)); /* MOV r3, lr. */
+    (void)emit(&code, UINT32_C(0xe1a0400d)); /* MOV r4, sp. */
+    (void)emit(&code, UINT32_C(0xe92d4f00)); /* STMDB sp!, {r8-fp, lr}. */
+    (void)emit(&code, UINT32_C(0xe8fd8f00)); /* LDMIA sp!, {r8-fp, pc}^. */
+  }
 
   load_fixture(instance, image);
   step(instance, 1U);
@@ -4317,7 +4322,7 @@ static void test_software_interrupt_round_trip(machine *instance,
                                                uint8_t *image,
                                                uint32_t user_status) {
   uint32_t handled = (user_status & UINT32_C(0xf0000040)) | 0x93U;
-  swi_guest guest = load_swi_guest(instance, image, user_status);
+  swi_guest guest = load_swi_guest(instance, image, user_status, 0);
   unsigned visit;
 
   for (visit = 0U; visit < 2U; visit += 1U) {
@@ -4346,10 +4351,37 @@ static void test_software_interrupt_round_trip(machine *instance,
   }
 }
 
+/* A handler returns from a user interrupt with MOVS pc, lr, twice. */
+static void test_movs_interrupt_return(machine *instance, uint8_t *image) {
+  const uint32_t user_status = UINT32_C(0xa0000010);
+  swi_guest guest = load_swi_guest(instance, image, user_status, 1);
+  unsigned visit;
+
+  for (visit = 0U; visit < 2U; visit += 1U) {
+    uint32_t swi = visit == 0U ? guest.first : guest.second;
+    step(instance, 1U);
+    REQUIRE(reg(instance, 15U) == SWI_VECTOR,
+            "the MOVS return guest reaches vector 0x08");
+    step(instance, 2U); /* The vector branch and the status read. */
+    REQUIRE(reg(instance, 1U) == UINT32_C(0xa0000093),
+            "the MOVS return starts in supervisor mode with IRQ disabled");
+    step(instance, 1U);
+    REQUIRE(reg(instance, 15U) == swi + 4U,
+            "the MOVS return continues after the interrupt");
+    REQUIRE(reg(instance, 13U) == 0x71U && reg(instance, 14U) == 0x72U,
+            "the MOVS return restores the user stack and link registers");
+    if (visit == 0U) {
+      step(instance, 1U);
+      REQUIRE(reg(instance, 0U) == user_status,
+              "the MOVS return restores flags, masks and user mode");
+    }
+  }
+}
+
 /* The interrupt and its fetches carry the old mode, the vector and the return
    loads the supervisor mode, and the fetch after the return the user mode. */
 static void test_software_interrupt_events(machine *instance, uint8_t *image) {
-  swi_guest guest = load_swi_guest(instance, image, 0x00000010U);
+  swi_guest guest = load_swi_guest(instance, image, 0x00000010U, 0);
   const machine_event *event;
   event_log log;
   machine_stop stop;
@@ -4618,6 +4650,7 @@ static void test_software_interrupt(void) {
   }
   test_software_interrupt_round_trip(instance, image, 0xa0000010U);
   test_software_interrupt_round_trip(instance, image, 0x60000050U);
+  test_movs_interrupt_return(instance, image);
   test_software_interrupt_events(instance, image);
   test_return_without_writeback(instance, image);
   test_return_from_fiq(instance, image);
