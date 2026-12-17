@@ -873,9 +873,17 @@ static void check_stock_admission(const char *fixture_path) {
 
 /* The guest ends in an unmapped write between fields 3 and 4. */
 static void check_stock_held_frame(void) {
+  /* The diagnostic's sound program with no input: every sample is silent, but
+     the running guest produces PCM, so its absence after the stop shows. */
+  static const stock_image_word sound[] = {
+      {UINT32_C(0x03301800), UINT32_C(0x9bff8023)},
+      {UINT32_C(0x03301804), UINT32_C(0x9bfe8022)},
+      {UINT32_C(0x03301808), UINT32_C(0x81c00000)}};
   stock_image_options options = stock_image_default_options();
   size_t run;
   size_t audio_at_stop;
+  options.overrides = sound;
+  options.override_count = sizeof(sound) / sizeof(sound[0]);
   if (!load_stock(&options)) {
     REQUIRE(0, "1 MiB content admitted with the opt-in");
     return;
@@ -891,6 +899,7 @@ static void check_stock_held_frame(void) {
   api.run();
   REQUIRE(frame_is_kept(), "the stopping run sends the last good frame");
   audio_at_stop = seen.audio_frames;
+  REQUIRE(audio_at_stop > (size_t)2000, "the running guest produces PCM");
   for (run = (size_t)4; run < (size_t)7; run += (size_t)1) {
     api.run();
     REQUIRE(frame_is_kept(), "runs after the stop repeat the last good frame");

@@ -48,6 +48,12 @@ static uint64_t pending_frame_tick;
 static int startup_frame_observed_this_run;
 static int startup_marker_logged;
 static int first_stop_logged;
+/* Set once the guest has stopped; no later run advances the machine. */
+static int session_stopped;
+static uint32_t held_frame[MACHINE_FRAME_WIDTH * MACHINE_FRAME_HEIGHT];
+static int held_frame_valid;
+static uint64_t good_frames;
+static machine_video_result last_refusal;
 
 static void reset_adapter_clock(void) {
   field_floor_deadline = UINT64_C(0);
@@ -64,6 +70,10 @@ static void reset_adapter_session_flags(void) {
   startup_frame_observed_this_run = 0;
   startup_marker_logged = 0;
   first_stop_logged = 0;
+  session_stopped = 0;
+  held_frame_valid = 0;
+  good_frames = UINT64_C(0);
+  last_refusal = MACHINE_VIDEO_NONE;
   reset_adapter_clock();
 }
 
@@ -83,6 +93,18 @@ static void log_first_stop(const char *reason, const char *stage,
                    "\n",
                    reason, stage, tick);
     }
+  }
+}
+
+/* Names and counts only: no addresses, words or paths. */
+static void log_video(void) {
+  if (log_callback != NULL) {
+    log_callback(
+        RETRO_LOG_INFO,
+        "THREEDEUCE_VIDEO frames=%" PRIu64 " last=%s refusal=%s\n",
+        good_frames,
+        machine_video_result_name(machine_video_status(active_machine)),
+        machine_video_result_name(last_refusal));
   }
 }
 
@@ -226,6 +248,26 @@ static void deliver_audio_batch(void) {
   }
 }
 
+static void send_video(const uint32_t *pixels) {
+  if (video_callback != NULL) {
+    video_callback(pixels, MACHINE_FRAME_WIDTH, MACHINE_FRAME_HEIGHT,
+                   (size_t)MACHINE_FRAME_WIDTH * sizeof(uint32_t));
+  }
+}
+
+/* Records what the field of this run did, for the held frame and video line. */
+static void note_field(void) {
+  machine_video_result result = machine_video_status(active_machine);
+  if (result != MACHINE_VIDEO_NONE && result != MACHINE_VIDEO_DRAWN) {
+    last_refusal = result;
+  }
+  if (frame_sent_this_run && pending_frame_valid) {
+    (void)memcpy(held_frame, pending_frame, sizeof(held_frame));
+    held_frame_valid = 1;
+    good_frames += UINT64_C(1);
+  }
+}
+
 static int fixture_matches(const uint8_t *bytes) {
   static uint8_t expected[PLAY_IMAGE_SIZE];
   play_image_build(expected, sizeof(expected));
@@ -305,6 +347,14 @@ void retro_get_system_av_info(struct retro_system_av_info *info) {
   info->timing.sample_rate = (double)MACHINE_AUDIO_RATE;
 }
 
+static void declare_input(void) {
+  static struct retro_input_descriptor descriptors[] = {
+      {0U, RETRO_DEVICE_JOYPAD, 0U, RETRO_DEVICE_ID_JOYPAD_A, "A button"},
+      {0U, 0U, 0U, 0U, NULL}};
+  (void)environment_callback(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS,
+                             descriptors);
+}
+
 bool retro_load_game(const struct retro_game_info *game) {
   enum retro_pixel_format pixel_format = RETRO_PIXEL_FORMAT_XRGB8888;
   machine *candidate = NULL;
@@ -346,6 +396,7 @@ bool retro_load_game(const struct retro_game_info *game) {
   }
   active_machine = candidate;
   reset_adapter_session_flags();
+  declare_input();
   return true;
 }
 
@@ -392,10 +443,13 @@ void retro_run(void) {
     input_poll_callback();
   }
   if (active_machine == NULL) {
-    if (video_callback != NULL) {
-      video_callback(blank_frame, MACHINE_FRAME_WIDTH, MACHINE_FRAME_HEIGHT,
-                     (size_t)MACHINE_FRAME_WIDTH * sizeof(uint32_t));
-    }
+    send_video(blank_frame);
+    return;
+  }
+  /* Checked before the deadline: the stopped machine's tick no longer moves,
+     so the field budget would grow and blank the picture. */
+  if (session_stopped) {
+    send_video(held_frame_valid ? held_frame : blank_frame);
     return;
   }
   {
@@ -444,19 +498,20 @@ void retro_run(void) {
   sinks.context = NULL;
   status = machine_advance_observed(active_machine, budget, NULL, NULL, &sinks,
                                     &stop);
+  note_field();
   if (status != MACHINE_STATUS_BUDGET || stop.tick != deadline) {
     log_first_stop(machine_status_name(status), machine_stage_name(stop.stage),
                    stop.tick);
   }
-  if (video_callback != NULL) {
-    if (status == MACHINE_STATUS_BUDGET && stop.tick == deadline &&
-        frame_sent_this_run && pending_frame_valid) {
-      video_callback(pending_frame, MACHINE_FRAME_WIDTH, MACHINE_FRAME_HEIGHT,
-                     (size_t)MACHINE_FRAME_WIDTH * sizeof(uint32_t));
-    } else {
-      video_callback(blank_frame, MACHINE_FRAME_WIDTH, MACHINE_FRAME_HEIGHT,
-                     (size_t)MACHINE_FRAME_WIDTH * sizeof(uint32_t));
-    }
+  if (status != MACHINE_STATUS_BUDGET) {
+    session_stopped = 1;
+    log_video();
+    send_video(held_frame_valid ? held_frame : blank_frame);
+  } else if (stop.tick == deadline && frame_sent_this_run &&
+             pending_frame_valid) {
+    send_video(pending_frame);
+  } else {
+    send_video(blank_frame);
   }
   if (status == MACHINE_STATUS_BUDGET && stop.tick == deadline &&
       pending_frame_tick == PREVIEW_STARTUP_TICK &&
