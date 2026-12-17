@@ -1140,6 +1140,7 @@ static machine_status write_byte_at(machine *instance, uint32_t address,
 #define MACHINE_VDL_LINES UINT32_C(0x000001ff)
 #define MACHINE_VDL_WORDS_SHIFT 9U
 #define MACHINE_VDL_WORDS UINT32_C(0x0000003f)
+#define MACHINE_VDL_LOAD_PREVIOUS UINT32_C(0x00008000)
 #define MACHINE_VDL_LOAD_CURRENT UINT32_C(0x00010000)
 #define MACHINE_VDL_VIDEO_DMA UINT32_C(0x00200000)
 #define MACHINE_VDL_ALLOWED UINT32_C(0x0021ffff)
@@ -1231,7 +1232,8 @@ static machine_video_result walk_vdl(const machine *instance,
       return MACHINE_VIDEO_LINE_COUNT;
     }
     current = assemble_be32(&instance->vram[(size_t)offset + (size_t)4]);
-    if (assemble_be32(&instance->vram[(size_t)offset + (size_t)8]) != current) {
+    if ((control & MACHINE_VDL_LOAD_PREVIOUS) != UINT32_C(0) &&
+        assemble_be32(&instance->vram[(size_t)offset + (size_t)8]) != current) {
       return MACHINE_VIDEO_PREVIOUS_BUFFER;
     }
     if (!aligned_word(current)) {

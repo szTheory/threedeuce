@@ -849,6 +849,9 @@ static void test_stock_list_rules(void) {
              {picture, STOCK_PICTURE_CONTROL - UINT32_C(1)});
   STOCK_CASE("0 lines", MACHINE_VIDEO_LINE_COUNT,
              {picture, STOCK_PICTURE_CONTROL - UINT32_C(240)});
+  STOCK_CASE("previous word not loaded", MACHINE_VIDEO_DRAWN,
+             {picture, STOCK_PICTURE_CONTROL & ~STOCK_LOAD_PREVIOUS},
+             {previous, STOCK_BITMAP + UINT32_C(0x1000)});
   STOCK_CASE("previous buffer differs", MACHINE_VIDEO_PREVIOUS_BUFFER,
              {previous, STOCK_BITMAP + UINT32_C(0x1000)});
   STOCK_CASE("bitmap not word aligned", MACHINE_VIDEO_BITMAP_ALIGNMENT,
