@@ -845,6 +845,17 @@ stock_preview_control() {
     stock_setting "$stock_image"
     chmod 000 "$stock_image"
     stock_refused "$unreadable" 'unreadable image'
+    # Without the permission test the open itself fails, as privacy protection
+    # does after the test passed.
+    sed 's| && \[ -r "\$image" \]||' "$try_copy" > "$try_copy.open"
+    if cmp -s "$try_copy" "$try_copy.open"; then
+      stock_preview_fail 'readability test not found'
+    fi
+    cp "$try_copy" "$try_copy.kept"
+    cp "$try_copy.open" "$try_copy"
+    stock_refused "$unreadable" 'image that cannot be opened'
+    mv "$try_copy.kept" "$try_copy"
+    rm "$try_copy.open"
     chmod 600 "$stock_image"
   fi
   head -c 1048575 "$stock_image" > "$task_dir/stock images/short.bin"

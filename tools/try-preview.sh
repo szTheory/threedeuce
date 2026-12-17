@@ -116,6 +116,9 @@ if [ -n "$stock" ]; then
   esac
   [ -f "$image" ] && [ -r "$image" ] ||
     image_refused 'does not name a readable file.'
+  # The open can still fail, and the shell's own message would name the path.
+  ( : < "$image" ) 2> /dev/null ||
+    image_refused 'does not name a readable file.'
   size=$(wc -c < "$image" | tr -d ' ')
   [ "$size" = 1048576 ] || image_refused 'does not name a 1 MiB file.'
   # Everything written from here is private.
@@ -194,7 +197,8 @@ if ! cp "$image" "$copy" 2> /dev/null || ! chmod 600 "$copy" 2> /dev/null; then
   exit 1
 fi
 if [ -z "$owner" ]; then
-  stock_reserve < "$image"
+  # The digest is of the bytes that run.
+  stock_reserve < "$copy"
   run=$root/$stock_slot
 fi
 # No settings or history are saved, and an unfocused window keeps running.
