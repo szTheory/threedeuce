@@ -17,6 +17,9 @@
 #define MACHINE_MADAM_MSYSBITS_FIELDS UINT32_C(0x0000007f)
 /* The fitted FZ-1 map: 1 MiB + 1 MiB DRAM and 1 MiB VRAM. */
 #define MACHINE_MADAM_MSYSBITS_RESET UINT32_C(0x00000029)
+/* MADAM control. Only the two display enable bits are accepted. */
+#define MACHINE_MADAM_MCTL UINT32_C(0x03300008)
+#define MACHINE_MADAM_MCTL_FIELDS UINT32_C(0x00006000)
 #define MACHINE_MADAM_SLTIME UINT32_C(0x0330000c)
 #define MACHINE_MADAM_SLTIME_FIELDS UINT32_C(0x007fffff)
 #define MACHINE_MADAM_XBUS_ADDR UINT32_C(0x03300540)
@@ -34,11 +37,15 @@
 #define MACHINE_CLIO_AUDOUT_FIELDS UINT32_C(0xe00fffff)
 #define MACHINE_CLIO_CSTATBITS UINT32_C(0x03400028)
 #define MACHINE_CLIO_POWER_ON UINT32_C(0x00000001)
+#define MACHINE_CLIO_VCNT UINT32_C(0x03400034)
+#define MACHINE_CLIO_VCNT_FIELD_PARITY UINT32_C(0x00000800)
+#define MACHINE_FIELD_LINES UINT64_C(263)
 #define MACHINE_CLIO_IRQ UINT32_C(0x03400040)
 #define MACHINE_CLIO_IRQ_CLEAR UINT32_C(0x03400044)
 #define MACHINE_CLIO_ADBIO UINT32_C(0x03400084)
-#define MACHINE_CLIO_ADBIO_PAD0 UINT32_C(0x00000001)
-#define MACHINE_CLIO_ADBIO_DIR0 UINT32_C(0x00000010)
+/* Pins 0 and 1. Each direction bit sits four bits above its pin. */
+#define MACHINE_CLIO_ADBIO_PINS UINT32_C(0x00000003)
+#define MACHINE_CLIO_ADBIO_DIRS UINT32_C(0x00000030)
 #define MACHINE_CLIO_ADBCTL UINT32_C(0x03400088)
 #define MACHINE_XBUS_SELECT UINT32_C(0x03400500)
 #define MACHINE_XBUS_POLL UINT32_C(0x03400540)
@@ -85,10 +92,11 @@ struct machine {
   int latched_a;
   uint32_t vdl_start;
   uint32_t vdl_status;
-  /* MSYSBits selects the DRAM and VRAM map. SLTime is stored for readback
-     only and changes no timing. */
+  /* MSYSBits selects the DRAM and VRAM map. MCTL and SLTime are stored for
+     readback only and change no DMA, scanout or timing. */
   uint32_t madam_msysbits;
   uint32_t madam_sltime;
+  uint32_t madam_mctl;
   uint16_t dsp_nmem[512];
   uint16_t dsp_ei[128];
   uint64_t dsp_samples;
@@ -259,6 +267,7 @@ static void reset_device_state(machine *instance) {
   instance->vdl_status = UINT32_C(0);
   instance->madam_msysbits = MACHINE_MADAM_MSYSBITS_RESET;
   instance->madam_sltime = MACHINE_MADAM_SLTIME_FIELDS;
+  instance->madam_mctl = UINT32_C(0);
   (void)memset(instance->dsp_nmem, 0, sizeof(instance->dsp_nmem));
   (void)memset(instance->dsp_ei, 0, sizeof(instance->dsp_ei));
   instance->dsp_samples = UINT64_C(0);
@@ -351,6 +360,21 @@ static void emit_fetch(const machine *instance, machine_observer_fn observer,
   observer(context, &event);
 }
 
+/* The video line in bits 10:0 and the field parity in bit 11. It counts
+   attempted guest work only and is not hardware timing. Line 0 of field 0 at
+   reset is an assumption. Reducing by the numerator first cannot overflow,
+   and keeps the parity because the denominator is even. */
+static uint32_t video_line(uint64_t ticks) {
+  uint64_t phase = (ticks % MACHINE_FIELD_NUMERATOR) * MACHINE_FIELD_DENOM;
+  uint64_t field = phase / MACHINE_FIELD_NUMERATOR;
+  uint64_t line = (phase % MACHINE_FIELD_NUMERATOR) * MACHINE_FIELD_LINES /
+                  MACHINE_FIELD_NUMERATOR;
+  return (uint32_t)line |
+         ((field & UINT64_C(1)) != UINT64_C(0)
+              ? MACHINE_CLIO_VCNT_FIELD_PARITY
+              : UINT32_C(0));
+}
+
 static machine_status read_word_at(const machine *instance, uint32_t address,
                                    uint32_t *out_value) {
   uint32_t offset;
@@ -411,6 +435,10 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
     *out_value = instance->madam_msysbits;
     return MACHINE_STATUS_OK;
   }
+  if (address == MACHINE_MADAM_MCTL) {
+    *out_value = instance->madam_mctl;
+    return MACHINE_STATUS_OK;
+  }
   if (address == MACHINE_MADAM_SLTIME) {
     *out_value = instance->madam_sltime;
     return MACHINE_STATUS_OK;
@@ -423,15 +451,20 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
     *out_value = instance->clio_cstatbits;
     return MACHINE_STATUS_OK;
   }
+  if (address == MACHINE_CLIO_VCNT) {
+    *out_value = video_line(instance->ticks);
+    return MACHINE_STATUS_OK;
+  }
   if (address == MACHINE_CLIO_IRQ) {
     *out_value = instance->clio_irq_pending;
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_CLIO_ADBIO) {
-    /* Unconnected inputs are pulled low. Readback reports the pad level. */
-    *out_value = (instance->clio_adbio & MACHINE_CLIO_ADBIO_DIR0) != 0U
-                     ? instance->clio_adbio
-                     : UINT32_C(0);
+    /* Unconnected inputs are pulled low: a pin reads its level only when
+       it is an output. The direction bits read back. */
+    uint32_t latch = instance->clio_adbio;
+    *out_value = (latch & MACHINE_CLIO_ADBIO_DIRS) |
+                 (latch & (latch >> 4U) & MACHINE_CLIO_ADBIO_PINS);
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_CLIO_ADBCTL) {
@@ -514,6 +547,14 @@ static machine_status write_word_at(machine *instance, uint32_t address,
   }
   if (address == MACHINE_MADAM_MSYSBITS && valid_msysbits(value)) {
     instance->madam_msysbits = value;
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_MADAM_MCTL &&
+      (value & ~MACHINE_MADAM_MCTL_FIELDS) == 0U) {
+    instance->madam_mctl = value;
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);
@@ -605,7 +646,7 @@ static machine_status write_word_at(machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_CLIO_ADBIO &&
-      (value & ~(MACHINE_CLIO_ADBIO_PAD0 | MACHINE_CLIO_ADBIO_DIR0)) == 0U) {
+      (value & ~(MACHINE_CLIO_ADBIO_PINS | MACHINE_CLIO_ADBIO_DIRS)) == 0U) {
     instance->clio_adbio = value;
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,

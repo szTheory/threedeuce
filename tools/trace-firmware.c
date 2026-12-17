@@ -4,7 +4,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define TRACE_BUDGET UINT64_C(1000000)
+/* The boot stub's fixed delay loop alone is about 2.0 million instructions,
+   and the estimated total to the kernel entry is about 2.8 to 3.7 million.
+   The cap still bounds a stuck line poll to under 50 guest fields. */
+#define TRACE_BUDGET UINT64_C(10000000)
+/* Where the unpacked image starts, and the last word of its header. */
+#define TRACE_KERNEL_IMAGE UINT32_C(0x00010000)
+#define TRACE_KERNEL_HEADER_EXIT UINT32_C(0x0001000c)
 
 typedef struct trace_state {
   int first_fetch_seen;
@@ -12,6 +18,9 @@ typedef struct trace_state {
   int remap_seen;
   int post_remap_fetch_seen;
   int dram_entry_seen;
+  int kernel_image_seen;
+  int kernel_header_exit_seen;
+  int kernel_entry_pending;
   int data_fault_seen;
   uint32_t data_fault_address;
 } trace_state;
@@ -28,6 +37,36 @@ static const char *bus_name(machine_bus_status status) {
     return "read-only";
   default:
     return "unknown";
+  }
+}
+
+/* The entry is whatever DRAM fetch follows the header's last word, the first
+   time that word is fetched. Only addresses and ticks are printed. */
+static void trace_kernel(trace_state *state, const machine_event *event) {
+  int from_dram;
+  if (event->kind != MACHINE_EVENT_FETCH) {
+    return;
+  }
+  from_dram = event->bus_status == MACHINE_BUS_OK && event->fetch_from_dram;
+  if (state->kernel_entry_pending) {
+    state->kernel_entry_pending = 0;
+    if (from_dram) {
+      (void)printf("kernel-entry tick=%" PRIu64 " address=%08" PRIx32 "\n",
+                   event->tick, event->address);
+    }
+  }
+  if (!from_dram) {
+    return;
+  }
+  if (!state->kernel_image_seen && event->address == TRACE_KERNEL_IMAGE) {
+    state->kernel_image_seen = 1;
+    (void)printf("kernel-image tick=%" PRIu64 " address=%08" PRIx32 "\n",
+                 event->tick, event->address);
+  }
+  if (state->kernel_image_seen && !state->kernel_header_exit_seen &&
+      event->address == TRACE_KERNEL_HEADER_EXIT) {
+    state->kernel_header_exit_seen = 1;
+    state->kernel_entry_pending = 1;
   }
 }
 
@@ -74,6 +113,7 @@ static void trace_event(void *context, const machine_event *event) {
     (void)printf("dram-entry tick=%" PRIu64 " address=%08" PRIx32 "\n",
                  event->tick, event->address);
   }
+  trace_kernel(state, event);
   if ((event->kind == MACHINE_EVENT_READ ||
        event->kind == MACHINE_EVENT_WRITE) &&
       event->bus_status != MACHINE_BUS_OK) {

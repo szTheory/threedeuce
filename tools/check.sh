@@ -95,6 +95,8 @@ trace_smoke() {
       "$task_dir/kernel-$variant.bin"
   done
 
+  # This fixture runs on through zeroed DRAM, one word per tick from 0x100 at
+  # tick 7, so it also passes the image start and the header exit.
   positive_output=$("$task_dir/trace-firmware" "$task_dir/authored.bin")
   repeat_output=$("$task_dir/trace-firmware" "$task_dir/authored.bin")
   printf '%s\n' "$positive_output" > "$task_dir/positive.out"
@@ -105,6 +107,8 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=16327 address=00010000' \
+    'kernel-entry tick=16331 address=00010010' \
     'first-stop reason=fetch-unmapped stage=fetch tick=786375 address=00300000' \
     'guest-work attempted=786376' > "$task_dir/positive.expected"
   cmp "$task_dir/positive.expected" "$task_dir/positive.out"
