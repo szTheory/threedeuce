@@ -12,6 +12,8 @@
    header. */
 #define TRACE_KERNEL_IMAGE UINT32_C(0x00010000)
 #define TRACE_KERNEL_HEADER_EXIT UINT32_C(0x0001000c)
+/* Where the kernel's C code starts. */
+#define TRACE_KERNEL_C_ENTRY UINT32_C(0x00011928)
 
 typedef struct trace_state {
   int first_fetch_seen;
@@ -24,6 +26,8 @@ typedef struct trace_state {
   uint32_t kernel_header_next;
   int kernel_header_done;
   int kernel_entry_pending;
+  int kernel_entry_seen;
+  int kernel_c_entry_seen;
   int data_fault_seen;
   uint32_t data_fault_address;
 } trace_state;
@@ -56,12 +60,19 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
   if (state->kernel_entry_pending) {
     state->kernel_entry_pending = 0;
     if (from_dram) {
+      state->kernel_entry_seen = 1;
       (void)printf("kernel-entry tick=%" PRIu64 " address=%08" PRIx32 "\n",
                    event->tick, event->address);
     }
   }
   if (!from_dram) {
     return;
+  }
+  if (state->kernel_entry_seen && !state->kernel_c_entry_seen &&
+      event->address == TRACE_KERNEL_C_ENTRY) {
+    state->kernel_c_entry_seen = 1;
+    (void)printf("kernel-c-entry tick=%" PRIu64 " address=%08" PRIx32 "\n",
+                 event->tick, event->address);
   }
   if (event->address == TRACE_KERNEL_IMAGE) {
     if (!state->kernel_image_seen) {

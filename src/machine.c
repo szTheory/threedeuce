@@ -9,6 +9,23 @@
 #define MACHINE_CPSR_FLAGS UINT32_C(0xf0000000)
 #define MACHINE_CPSR_RESET_CONTROL UINT32_C(0x000000d3)
 #define MACHINE_PSR_DEFINED_BITS UINT32_C(0xf00000df)
+#define MACHINE_PSR_CONTROL UINT32_C(0x000000ff)
+#define MACHINE_PSR_MODE UINT32_C(0x0000001f)
+/* Bit 5 of the control byte is reserved. */
+#define MACHINE_PSR_RESERVED_CONTROL UINT32_C(0x00000020)
+#define MACHINE_PSR_MODE_USR UINT32_C(0x10)
+#define MACHINE_PSR_MODE_FIQ UINT32_C(0x11)
+#define MACHINE_PSR_MODE_IRQ UINT32_C(0x12)
+#define MACHINE_PSR_MODE_SVC UINT32_C(0x13)
+#define MACHINE_PSR_MODE_ABT UINT32_C(0x17)
+#define MACHINE_PSR_MODE_UND UINT32_C(0x1b)
+/* MSR field masks, instruction bits 19:16. */
+#define MACHINE_PSR_FIELD_CONTROL UINT32_C(0x1)
+#define MACHINE_PSR_FIELD_FLAGS UINT32_C(0x8)
+#define MACHINE_PSR_FIELD_BOTH UINT32_C(0x9)
+/* Register bank slots: usr, fiq, irq, svc, abt, und. */
+#define MACHINE_PSR_BANKS 6U
+#define MACHINE_PSR_BANK_FIQ 1U
 #define MACHINE_MADAM_REVISION UINT32_C(0x03300000)
 /* Green MADAM, so configuration lives in MSYSBits rather than MCTL. */
 #define MACHINE_MADAM_REVISION_VALUE UINT32_C(0x01020000)
@@ -95,6 +112,11 @@ struct machine {
   machine_mapping mapping;
   machine_stop terminal_stop;
   uint32_t cpsr_flags;
+  /* CPSR bits 7:0. registers[] is always the current mode's view; the banks
+     hold what the other modes see. r8 to r12 index 1 is the FIQ set. */
+  uint32_t cpsr_control;
+  uint32_t bank_sp_lr[MACHINE_PSR_BANKS][2];
+  uint32_t bank_r8_r12[2][5];
   uint32_t spsr_svc;
   int spsr_svc_written;
   uint32_t pbus_destination;
@@ -277,6 +299,9 @@ static void step_deadline(device_deadline *deadline, uint64_t numerator,
 
 static void reset_device_state(machine *instance) {
   instance->cpsr_flags = UINT32_C(0);
+  instance->cpsr_control = MACHINE_CPSR_RESET_CONTROL;
+  (void)memset(instance->bank_sp_lr, 0, sizeof(instance->bank_sp_lr));
+  (void)memset(instance->bank_r8_r12, 0, sizeof(instance->bank_r8_r12));
   instance->pbus_destination = UINT32_C(0);
   instance->pbus_destination_written = 0;
   instance->pbus_length = UINT32_C(0);
@@ -1662,6 +1687,86 @@ static machine_status execute_block_transfer(
   return MACHINE_STATUS_OK;
 }
 
+/* Returns whether mode is modelled, and writes its bank slot if it is. */
+static int mode_index(uint32_t mode, unsigned *out_index) {
+  switch (mode) {
+  case MACHINE_PSR_MODE_USR:
+    *out_index = 0U;
+    return 1;
+  case MACHINE_PSR_MODE_FIQ:
+    *out_index = MACHINE_PSR_BANK_FIQ;
+    return 1;
+  case MACHINE_PSR_MODE_IRQ:
+    *out_index = 2U;
+    return 1;
+  case MACHINE_PSR_MODE_SVC:
+    *out_index = 3U;
+    return 1;
+  case MACHINE_PSR_MODE_ABT:
+    *out_index = 4U;
+    return 1;
+  case MACHINE_PSR_MODE_UND:
+    *out_index = 5U;
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+/* The callers accept only modelled modes before reaching here. */
+static void switch_mode(machine *instance, uint32_t control) {
+  unsigned from;
+  unsigned to;
+  unsigned from_fiq;
+  unsigned to_fiq;
+  unsigned index;
+  if (!mode_index(instance->cpsr_control & MACHINE_PSR_MODE, &from) ||
+      !mode_index(control & MACHINE_PSR_MODE, &to)) {
+    return;
+  }
+  if (from != to) {
+    instance->bank_sp_lr[from][0] = instance->registers[13];
+    instance->bank_sp_lr[from][1] = instance->registers[14];
+    instance->registers[13] = instance->bank_sp_lr[to][0];
+    instance->registers[14] = instance->bank_sp_lr[to][1];
+  }
+  from_fiq = from == MACHINE_PSR_BANK_FIQ ? 1U : 0U;
+  to_fiq = to == MACHINE_PSR_BANK_FIQ ? 1U : 0U;
+  if (from_fiq != to_fiq) {
+    for (index = 0U; index < 5U; index += 1U) {
+      instance->bank_r8_r12[from_fiq][index] = instance->registers[8U + index];
+      instance->registers[8U + index] = instance->bank_r8_r12[to_fiq][index];
+    }
+  }
+  instance->cpsr_control = control & MACHINE_PSR_CONTROL;
+}
+
+/* MSR CPSR with a validated field value and source. Nothing changes unless
+   the whole write is accepted. */
+static machine_status write_cpsr(machine *instance, uint32_t field,
+                                 uint32_t value) {
+  unsigned index;
+  int user = (instance->cpsr_control & MACHINE_PSR_MODE) == MACHINE_PSR_MODE_USR;
+  int flags = field != MACHINE_PSR_FIELD_CONTROL;
+  /* ARM60 protects the control bits in user mode. */
+  int control = field != MACHINE_PSR_FIELD_FLAGS && !user;
+  if (field == MACHINE_PSR_FIELD_BOTH &&
+      (value & ~(MACHINE_PSR_DEFINED_BITS | MACHINE_PSR_CONTROL)) != 0U) {
+    return MACHINE_STATUS_UNSUPPORTED;
+  }
+  if (control && ((value & MACHINE_PSR_RESERVED_CONTROL) != 0U ||
+                  !mode_index(value & MACHINE_PSR_MODE, &index))) {
+    return MACHINE_STATUS_UNSUPPORTED;
+  }
+  if (flags) {
+    instance->cpsr_flags = value & MACHINE_CPSR_FLAGS;
+  }
+  if (control) {
+    switch_mode(instance, value);
+  }
+  return MACHINE_STATUS_OK;
+}
+
 static machine_status execute_instruction(machine *instance, uint32_t word,
                                           uint32_t instruction_address,
                                           uint64_t tick,
@@ -1672,6 +1777,7 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
   uint32_t condition = word >> 28U;
   unsigned destination;
   uint32_t result;
+  uint32_t field;
   *out_stage = MACHINE_STAGE_DECODE;
   if (condition == UINT32_C(0xf)) {
     return MACHINE_STATUS_UNSUPPORTED;
@@ -1685,9 +1791,9 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
   /* The PSR transfer forms overlap data processing and are matched first. */
   /* MOVS pc, lr restores the supervisor status and link address. */
   if ((word & UINT32_C(0x0fffffff)) == UINT32_C(0x01b0f00e)) {
-    if (!instance->spsr_svc_written ||
-        (instance->spsr_svc & ~MACHINE_CPSR_FLAGS) != MACHINE_CPSR_RESET_CONTROL ||
-        !aligned_word(instance->registers[14])) {
+    if ((instance->cpsr_control & MACHINE_PSR_MODE) != MACHINE_PSR_MODE_SVC ||
+        !instance->spsr_svc_written ||
+        (instance->spsr_svc & ~MACHINE_CPSR_FLAGS) != MACHINE_CPSR_RESET_CONTROL) {
       return MACHINE_STATUS_UNSUPPORTED;
     }
     instance->cpsr_flags = instance->spsr_svc & MACHINE_CPSR_FLAGS;
@@ -1695,25 +1801,47 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     return MACHINE_STATUS_OK;
   }
 
-  /* MSR PSR, Rm. Only the live CPSR must retain the modeled reset
-     mode and interrupt masks. SPSR stores a separate value. */
-  if ((word & UINT32_C(0x0fbffff0)) == UINT32_C(0x0129f000)) {
-    unsigned source = (unsigned)(word & UINT32_C(0xf));
-    if (source == 15U) {
+  /* MRS Rd, CPSR. */
+  if ((word & UINT32_C(0x0fbf0fff)) == UINT32_C(0x010f0000) &&
+      (word & UINT32_C(0x00400000)) == UINT32_C(0)) {
+    destination = (unsigned)((word >> 12U) & UINT32_C(0xf));
+    if (destination == 15U) {
       return MACHINE_STATUS_UNSUPPORTED;
     }
-    result = instance->registers[source];
+    instance->registers[destination] =
+        instance->cpsr_flags | instance->cpsr_control;
+    instance->pc = next_pc;
+    return MACHINE_STATUS_OK;
+  }
+
+  /* MSR, register or rotated immediate. Other field values fall through and
+     are refused as data processing. */
+  field = (word >> 16U) & UINT32_C(0xf);
+  if (((word & UINT32_C(0x0fb0fff0)) == UINT32_C(0x0120f000) ||
+       (word & UINT32_C(0x0fb0f000)) == UINT32_C(0x0320f000)) &&
+      (field == MACHINE_PSR_FIELD_CONTROL || field == MACHINE_PSR_FIELD_FLAGS ||
+       field == MACHINE_PSR_FIELD_BOTH)) {
+    int immediate = (word & UINT32_C(0x02000000)) != UINT32_C(0);
+    uint32_t scratch_carry = UINT32_C(0);
+    machine_status status;
+    if (!immediate && (word & UINT32_C(0xf)) == UINT32_C(15)) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    result = shifter_operand(instance, word, instruction_address, immediate,
+                             &scratch_carry);
     if ((word & UINT32_C(0x00400000)) != 0U) {
-      if ((result & ~MACHINE_PSR_DEFINED_BITS) != 0U) {
+      if ((instance->cpsr_control & MACHINE_PSR_MODE) != MACHINE_PSR_MODE_SVC ||
+          immediate || field != MACHINE_PSR_FIELD_BOTH ||
+          (result & ~MACHINE_PSR_DEFINED_BITS) != 0U) {
         return MACHINE_STATUS_UNSUPPORTED;
       }
       instance->spsr_svc = result;
       instance->spsr_svc_written = 1;
     } else {
-      if ((result & ~MACHINE_CPSR_FLAGS) != MACHINE_CPSR_RESET_CONTROL) {
-        return MACHINE_STATUS_UNSUPPORTED;
+      status = write_cpsr(instance, field, result);
+      if (status != MACHINE_STATUS_OK) {
+        return status;
       }
-      instance->cpsr_flags = result & MACHINE_CPSR_FLAGS;
     }
     instance->pc = next_pc;
     return MACHINE_STATUS_OK;
@@ -1722,7 +1850,8 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
   /* MRS Rd, SPSR. ARM60 leaves the saved status undefined at reset. */
   if ((word & UINT32_C(0x0fff0fff)) == UINT32_C(0x014f0000)) {
     destination = (unsigned)((word >> 12U) & UINT32_C(0xf));
-    if (destination == 15U || !instance->spsr_svc_written) {
+    if ((instance->cpsr_control & MACHINE_PSR_MODE) != MACHINE_PSR_MODE_SVC ||
+        destination == 15U || !instance->spsr_svc_written) {
       return MACHINE_STATUS_UNSUPPORTED;
     }
     instance->registers[destination] = instance->spsr_svc;
@@ -1892,24 +2021,18 @@ machine_status machine_advance_observed(machine *instance, uint64_t budget,
     uint64_t tick = instance->ticks;
     machine_status status;
     machine_stage stage = MACHINE_STAGE_FETCH;
-    if (!aligned_word(instruction_address)) {
-      status = MACHINE_STATUS_FETCH_UNALIGNED;
-      emit_fetch(instance, observer, observer_context, tick,
-                 instruction_address, UINT32_C(0), MACHINE_BUS_UNALIGNED);
+    status = read_word_at(instance, instruction_address, &instruction);
+    emit_fetch(instance, observer, observer_context, tick, instruction_address,
+               status == MACHINE_STATUS_OK ? instruction : UINT32_C(0),
+               status == MACHINE_STATUS_OK ? MACHINE_BUS_OK
+                                           : MACHINE_BUS_UNMAPPED);
+    if (status != MACHINE_STATUS_OK) {
+      status = MACHINE_STATUS_FETCH_UNMAPPED;
     } else {
-      status = read_word_at(instance, instruction_address, &instruction);
-      emit_fetch(instance, observer, observer_context, tick,
-                 instruction_address,
-                 status == MACHINE_STATUS_OK ? instruction : UINT32_C(0),
-                 status == MACHINE_STATUS_OK ? MACHINE_BUS_OK
-                                             : MACHINE_BUS_UNMAPPED);
-      if (status != MACHINE_STATUS_OK) {
-        status = MACHINE_STATUS_FETCH_UNMAPPED;
-      } else {
-        status = execute_instruction(instance, instruction,
-                                     instruction_address, tick, observer,
-                                     observer_context, &stage);
-      }
+      status = execute_instruction(instance, instruction, instruction_address,
+                                   tick, observer, observer_context, &stage);
+      /* Every PC write drops bits 1:0. */
+      instance->pc &= ~UINT32_C(3);
     }
     instance->ticks += UINT64_C(1);
     used += UINT64_C(1);
@@ -2019,8 +2142,6 @@ const char *machine_status_name(machine_status status) {
     return "unsupported";
   case MACHINE_STATUS_FETCH_UNMAPPED:
     return "fetch-unmapped";
-  case MACHINE_STATUS_FETCH_UNALIGNED:
-    return "fetch-unaligned";
   case MACHINE_STATUS_DATA_UNMAPPED:
     return "data-unmapped";
   case MACHINE_STATUS_DATA_UNALIGNED:
