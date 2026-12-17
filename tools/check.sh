@@ -660,6 +660,26 @@ try_preview_control() {
   }
   try_compiler try-no-core -shared
   try_compiler try-no-fixture tests/play_witness.c
+  # Run by a relative path with a decoy in CDPATH, then through relative and
+  # absolute symlinks.
+  mkdir -p "$task_dir/try-decoy/tools" "$task_dir/try links"
+  if ! (cd "$try_repo" && CDPATH="$task_dir/try-decoy" PATH="$try_bin:$PATH" \
+    THREEDEUCE_TEST_STUB="$try_stub" THREEDEUCE_TEST_ROOT="$try_root" \
+    THREEDEUCE_RETROARCH="$try_stub" CC="$cc" \
+    tools/try-preview.sh) > "$try_log" 2>&1 ||
+    [ "$(wc -l < "$try_log")" -ne 1 ]; then
+    try_fail 'CDPATH'
+  fi
+  ln -s ../try-repo/tools/try-preview.sh "$task_dir/try links/relative"
+  ln -s "$task_dir/try links/relative" "$task_dir/try links/absolute"
+  rm -f "$try_args"
+  if ! (cd "$task_dir" && PATH="$try_bin:$PATH" \
+    THREEDEUCE_TEST_STUB="$try_stub" THREEDEUCE_TEST_ROOT="$try_root" \
+    THREEDEUCE_RETROARCH="$try_stub" CC="$cc" \
+    "try links/absolute") > "$try_log" 2>&1 || [ ! -f "$try_args" ]; then
+    try_fail 'symlink'
+  fi
+
   # try_broken COMPILER MESSAGE: one line, with no path to this host.
   try_broken() {
     if THREEDEUCE_TEST_CC="$cc" try_run "$try_stub" "$1" ||

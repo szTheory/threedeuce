@@ -3,7 +3,17 @@
 # start RetroArch with them. Extra arguments go to RetroArch. No firmware.
 set -eu
 caller=$(pwd)
-cd "$(dirname "$0")/.."
+# Follow links to this file, so a symlink to it still finds the sources.
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case "$link" in
+    /*) self=$link ;;
+    *) self=$(dirname -- "$self")/$link ;;
+  esac
+done
+# An exported CDPATH would print the directory, or pick another one.
+CDPATH='' cd -- "$(dirname -- "$self")/.."
 
 # A set THREEDEUCE_RETROARCH is the only program tried.
 if [ -n "${THREEDEUCE_RETROARCH:-}" ]; then
