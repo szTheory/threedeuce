@@ -4,6 +4,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 /* The boot stub's fixed delay loop alone is about 2.0 million instructions,
    and the estimated total to the kernel entry is about 2.8 to 3.7 million.
    The cap still bounds a stuck line poll to under 50 guest fields. */
@@ -302,7 +307,12 @@ int main(int argc, char **argv) {
   machine_stop stop;
   trace_state trace = {0};
 
-  (void)setvbuf(stdout, NULL, _IOLBF, 0);
+  /* Unbuffered output keeps milestones when the host alarm fires; binary mode
+     keeps Windows from writing CRLF into them. */
+#ifdef _WIN32
+  (void)_setmode(_fileno(stdout), _O_BINARY);
+#endif
+  (void)setvbuf(stdout, NULL, _IONBF, (size_t)0);
 
   if (argc > 2) {
     (void)puts("usage-error");

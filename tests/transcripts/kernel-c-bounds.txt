@@ -1,0 +1,12 @@
+admission ok
+first-fetch tick=0 address=00000000 bus=ok
+permanent-rom-fetch tick=1 address=03000010
+low-remap tick=2 instruction=03000014 address=00000000
+post-remap-fetch tick=3 address=03000018
+kernel-image tick=7982 address=00010000 mode=13
+kernel-entry tick=7986 address=00010100 mode=13
+kernel-c-entry tick=7987 address=00011928 mode=13
+authored private-branch tick=7992 from=00011800 to=0001fffc
+authored private-branch tick=7993 from=0001fffc to=00010200
+first-stop reason=unsupported stage=decode tick=7993 address=00010200
+guest-work attempted=7994

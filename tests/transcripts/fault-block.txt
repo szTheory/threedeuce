@@ -1,0 +1,7 @@
+admission ok
+first-fetch tick=0 address=00000000 bus=ok
+permanent-rom-fetch tick=1 address=03000040
+data-fault address=03800000 access=write width=block
+authored private-value value=000000a5
+first-stop reason=data-unmapped stage=data-write tick=3 address=03000048
+guest-work attempted=4

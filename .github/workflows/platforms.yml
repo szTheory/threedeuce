@@ -16,6 +16,7 @@ permissions:
 jobs:
   changed:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       run: ${{ steps.decide.outputs.run }}
     steps:
@@ -42,6 +43,7 @@ jobs:
       matrix:
         os: [macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
     steps:
       - run: git config --global core.autocrlf false
         shell: bash
@@ -55,6 +57,7 @@ jobs:
     if: always()
     needs: [changed, platform]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - env:
           CHANGED: ${{ needs.changed.result }}

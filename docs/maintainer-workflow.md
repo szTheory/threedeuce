@@ -6,7 +6,9 @@ source checkout. Add the implementation's checks to this entry point when
 they become available.
 
 The hooks and CI reject reserved private paths in the source index and
-reachable history. Hooks can be bypassed. Require the `gate` check when
+reachable history. The history check also reads reachable commit messages and
+all local tag messages for home directory paths and private trace lines. Hooks
+can be bypassed. Require the `gate` check when
 configuring branch protection. Review staged content and package contents as
 well, since a path check cannot recognize private material copied to an
 ordinary source file or log. Use explicit package inputs.
@@ -21,6 +23,37 @@ to platform-specific code. Before publishing anything, the publishing workflow
 must call `Platforms`, list that job in `needs`, grant it `actions: read` and
 `contents: read`, and run `tools/check.sh` itself. `tools/check-ci-policy.sh`
 checks the `needs` and the gate run.
+
+Each hosted job is limited to 5 minutes of run time, which the same check
+enforces; observed job run times were 2 to 66 s. The preview ABI test and
+RetroArch startup have their own limits. On a slow or translated host, set
+`THREEDEUCE_TIMEOUT_SCALE` (1 to 10) to multiply both: set it in the shell, or
+in `.env` and run the preview script through `tools/with-env.sh`.
+
+Measured on 2026-12-17 on an arm64 macOS host with the linux/amd64 image
+translated, load average about 13, revision f86e56a with temporary timers and
+the authored fixture:
+
+| Step | Limit | Three runs |
+|------|-------|------------|
+| ABI test | 20 s | 0.29, 0.23, 0.33 s |
+| RetroArch startup | 45 s | 2.26, 2.19, 2.26 s |
+
+Each authored trace fixture has one transcript file in `tests/transcripts`.
+Edit it by hand; there is no option that writes it from tracer output.
+`Platforms` runs the transcripts on macOS and Windows.
+
+The public tree check also refuses a private firmware trace line, in the index
+and in reachable history, when it starts a line, after at most blanks, diff,
+quote or list marks, line numbers or `file:` prefixes. It does not catch a line
+pasted after other text or behind another prefix, such as a table bar, a comment
+mark, a backtick or `authored`. It does not decode UTF-16 (the default of
+Windows PowerShell redirection), skip a byte order mark or read file names.
+Review staged content all the same.
+
+The `pre-push` hook runs the history check on each pushed ref, before anything
+is published. CI runs it again on every pushed branch and tag, but only after
+publication: it detects a leak and does not prevent one.
 
 `tools/check.sh --rtf` prints how many times faster than guest time the core
 runs the authored fixture, with observers off. Record the figure with the

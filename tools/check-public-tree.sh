@@ -49,3 +49,33 @@ if [ -n "$leaked" ]; then
     printf '%s\n' 'Public Git contains an absolute home directory path.' >&2
     exit 1
 fi
+
+# A private trace line carries image content. Prose that only names a record
+# kind has no field, and authored transcripts carry their own prefix. A pasted
+# line may sit behind blanks, diff, quote or list marks, line numbers or file
+# names with a colon. Other prefixes are not matched.
+trace_pattern='^([[:space:]>+*-]|[0-9]+([.):-]|[[:space:]])|[^[:space:]:]+:)*private-[a-z]+ [a-z]+=[0-9A-Fa-f]'
+if [ "$mode" = --index ]; then
+    status=0
+    leaked=$(git grep --cached --text -lE "$trace_pattern") || status=$?
+    [ "$status" -le 1 ] || exit "$status"
+else
+    leaked=$(git log --full-history --text -m -1 --format=%H \
+      -G"$trace_pattern" "$revision")
+fi
+if [ -n "$leaked" ]; then
+    printf '%s\n' 'Public Git contains a private firmware trace line.' >&2
+    exit 1
+fi
+
+# Commit and tag messages are public too, and no diff shows them.
+if [ "$mode" = --history ]; then
+    tags=$(git for-each-ref --format='%(contents)' refs/tags)
+    for pattern in "$home_pattern" "$trace_pattern"; do
+        leaked=$(git log -E --grep="$pattern" -1 --format=%H "$revision")
+        if [ -n "$leaked" ] || printf '%s\n' "$tags" | grep -qE "$pattern"; then
+            printf '%s\n' 'A public Git message contains a home directory path or a private firmware trace line.' >&2
+            exit 1
+        fi
+    done
+fi

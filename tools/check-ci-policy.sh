@@ -10,6 +10,11 @@ violations() {
     [ -f "$file" ] || continue
     count=$((count + 1))
     body=$(sed 's/^[[:space:]]*#.*//' "$file")
+    # Every job that runs steps names its own limit, of at most five minutes.
+    # Any runs-on counts, so a layout whose limit is not matched is refused.
+    jobs=$(printf '%s\n' "$body" | grep -o 'runs-on:' | wc -l | tr -d ' ')
+    limits=$(printf '%s\n' "$body" | grep -c '^    timeout-minutes: [1-5]$' || true)
+    [ "$jobs" = "$limits" ] || echo "$file: job without a short time limit"
     if printf '%s\n' "$body" | grep -q 'pull_request' &&
       printf '%s\n' "$body" | grep -Eq '(macos|windows)-|workflows/platforms\.yml'; then
       echo "$file: macOS or Windows runner on a pull-request workflow"
@@ -48,6 +53,11 @@ plant call 'on: pull_request\njobs: {a: {uses: ./.github/workflows/platforms.yml
 plant no-platforms "on: push\n$release$gate" 'platform gate'
 plant no-linux "on: push\n$release$call" 'Linux gate'
 plant empty '' 'no workflows found'
+job='on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n'
+plant no-limit "$job" 'short time limit'
+plant long-limit "$job    timeout-minutes: 360\n" 'short time limit'
+plant flow-job 'on: push\njobs: {a: {runs-on: ubuntu-latest}}\n' 'short time limit'
+plant narrow-indent 'on: push\njobs:\n a:\n  runs-on: ubuntu-latest\n' 'short time limit'
 
 found=$(violations .github/workflows)
 if [ -n "$found" ]; then

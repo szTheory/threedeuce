@@ -1,9 +1,8 @@
 name: Public history
 
+# Every pushed branch and tag is public, with or without a pull request.
 on:
   push:
-    branches: [main]
-    tags: ["*"]
   pull_request:
 
 permissions:
@@ -12,11 +11,15 @@ permissions:
 jobs:
   private-paths:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           persist-credentials: false
+          # Without this, checkout replaces a pushed annotated tag with its
+          # commit, and the tag message is never scanned.
+          ref: ${{ github.ref_type == 'tag' && github.ref || '' }}
       - run: tools/check.sh
 
   # The one check that branch protection requires. Add new pull-request jobs
@@ -25,5 +28,6 @@ jobs:
     if: always()
     needs: [private-paths]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: test "${{ needs.private-paths.result }}" = success
