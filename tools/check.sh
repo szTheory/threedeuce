@@ -91,7 +91,7 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-sizing-wrong "$task_dir/sizing-wrong.bin"
   "$task_dir/boot_witness" --write-vram-entry "$task_dir/vram-entry.bin"
   for variant in entry other bypass vram rom twice calls skip skip-first \
-    skip-second stale; do
+    skip-second stale return; do
     "$task_dir/boot_witness" "--write-kernel-$variant" \
       "$task_dir/kernel-$variant.bin"
   done
@@ -306,6 +306,20 @@ trace_smoke() {
     'first-stop reason=unsupported stage=decode tick=7958 address=00010100' \
     'guest-work attempted=7959' > "$task_dir/kernel-rom.expected"
   cmp "$task_dir/kernel-rom.expected" "$task_dir/kernel-rom.out"
+
+  # Only the very next fetch can be the entry: a detour through VRAM that
+  # comes back to DRAM reports none.
+  "$task_dir/trace-firmware" "$task_dir/kernel-return.bin" > "$task_dir/kernel-return.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=7961 address=00010000' \
+    'first-stop reason=unsupported stage=decode tick=7966 address=00010100' \
+    'guest-work attempted=7967' > "$task_dir/kernel-return.expected"
+  cmp "$task_dir/kernel-return.expected" "$task_dir/kernel-return.out"
 
   # A header entered again and again reports once. Five instructions per pass
   # from tick 7954 leave the next fetch at 0x00010004 when the cap is reached.

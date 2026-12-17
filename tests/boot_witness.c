@@ -1531,7 +1531,8 @@ typedef enum kernel_variant {
   KERNEL_SKIP,
   KERNEL_SKIP_FIRST,
   KERNEL_SKIP_SECOND,
-  KERNEL_STALE
+  KERNEL_STALE,
+  KERNEL_RETURN
 } kernel_variant;
 
 typedef struct kernel_patch {
@@ -1669,6 +1670,14 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x00010204U, 0xe58a1000U}, /* STR r1, [r10]. */
         {0x00010208U, 0xe1a0f00aU}, /* MOV pc, r10. */
         {0x0001020cU, 0xea000001U}, /* B 0x0001000c, as stored at 0x10000. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
+  if (variant == KERNEL_RETURN) {
+    /* The last header word leaves DRAM, and VRAM jumps back into it. */
+    static const kernel_patch patches[] = {
+        {0x0001000cU, 0xe3a0f602U}, /* MOV pc, #0x00200000. */
+        {0x00200000U, 0xe28afc01U}, /* ADD pc, r10, #0x100. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -4334,6 +4343,10 @@ int main(int argc, char **argv) {
     return export_kernel_fixture(argv[2], KERNEL_STALE) ? EXIT_SUCCESS
                                                       : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-return") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_RETURN) ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE;
+  }
   if (argc != 1) {
     (void)fprintf(stderr,
                   "usage: boot_witness [--write-fixture PATH|--write-short PATH|"
@@ -4347,7 +4360,8 @@ int main(int argc, char **argv) {
                   "--write-kernel-twice PATH|--write-kernel-calls PATH|"
                   "--write-kernel-skip PATH|--write-kernel-skip-first PATH|"
                   "--write-kernel-skip-second PATH|"
-                  "--write-kernel-stale PATH]\n");
+                  "--write-kernel-stale PATH|"
+                  "--write-kernel-return PATH]\n");
     return EXIT_FAILURE;
   }
 
