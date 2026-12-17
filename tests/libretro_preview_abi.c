@@ -813,6 +813,16 @@ static int frame_is_kept(void) {
   return memcmp(kept_frame, last_frame, sizeof(kept_frame)) == 0;
 }
 
+static int audio_is_silent_from(size_t start) {
+  size_t index;
+  for (index = start; index < seen.audio_frames; index += (size_t)1) {
+    if (seen.left[index] != 0 || seen.right[index] != 0) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static int frame_is_blank(void) {
   size_t index;
   for (index = (size_t)0; index < sizeof(last_frame) / sizeof(last_frame[0]);
@@ -873,8 +883,8 @@ static void check_stock_admission(const char *fixture_path) {
 
 /* The guest ends in an unmapped write between fields 3 and 4. */
 static void check_stock_held_frame(void) {
-  /* The diagnostic's sound program with no input: every sample is silent, but
-     the running guest produces PCM, so its absence after the stop shows. */
+  /* The diagnostic's sound program with no input: the running guest produces
+     PCM, all of it silent. */
   static const stock_image_word sound[] = {
       {UINT32_C(0x03301800), UINT32_C(0x9bff8023)},
       {UINT32_C(0x03301804), UINT32_C(0x9bfe8022)},
@@ -906,7 +916,10 @@ static void check_stock_held_frame(void) {
   }
   REQUIRE(seen.frames == (size_t)7 && seen.input_polls == 7U,
           "a stopped session still sends video and polls input");
-  REQUIRE(seen.audio_frames == audio_at_stop, "no audio after the stop");
+  /* Three fields of 735.735 frames each. */
+  REQUIRE(seen.audio_frames == audio_at_stop + (size_t)2207 &&
+              audio_is_silent_from(audio_at_stop),
+          "only zero samples, at the field rate, after the stop");
   REQUIRE(log_count("THREEDEUCE_STOP reason=data-unmapped ") == (size_t)1,
           "guest stop logged once");
   REQUIRE(log_count("THREEDEUCE_VIDEO frames=3 last=drawn refusal=none\n") ==
@@ -980,6 +993,9 @@ static void check_stock_late_refusal(void) {
   api.run();
   api.run();
   REQUIRE(stock_picture_shown(), "picture before the list turns invalid");
+  /* This guest arms no sound program. */
+  REQUIRE(seen.audio_frames == (size_t)1471 && audio_is_silent_from((size_t)0),
+          "a running guest without sound gets silence at the field rate");
   keep_frame();
   api.run();
   REQUIRE(frame_is_blank() && log_count("THREEDEUCE_STOP ") == (size_t)0,

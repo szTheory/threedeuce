@@ -17,6 +17,8 @@
 #define PREVIEW_FIELD_REMAINDER \
   (PREVIEW_FIELD_NUMERATOR % PREVIEW_FIELD_RATE)
 #define PREVIEW_STARTUP_TICK UINT64_C(208542)
+/* Sample rate times 1001; over the field rate this is 735.735 per field. */
+#define PREVIEW_SILENCE_NUMERATOR (UINT64_C(44100) * UINT64_C(1001))
 
 _Static_assert(MACHINE_ROM_SIZE == PLAY_IMAGE_SIZE,
                "preview fixture size must match firmware admission");
@@ -39,6 +41,7 @@ static uint32_t pending_frame[MACHINE_FRAME_WIDTH * MACHINE_FRAME_HEIGHT];
 static int16_t audio_batch[PREVIEW_AUDIO_BATCH_FRAMES * (size_t)2];
 static size_t audio_batch_count;
 static int audio_batch_overflow;
+static uint64_t silence_remainder;
 static uint64_t field_floor_deadline;
 static uint64_t machine_tick_deadline;
 static uint64_t field_remainder;
@@ -64,6 +67,7 @@ static void reset_adapter_clock(void) {
 static void reset_adapter_session_flags(void) {
   audio_batch_count = (size_t)0;
   audio_batch_overflow = 0;
+  silence_remainder = UINT64_C(0);
   frame_sent_this_run = 0;
   pending_frame_valid = 0;
   pending_frame_tick = UINT64_C(0);
@@ -220,6 +224,16 @@ static int next_field_deadline(uint64_t *out_deadline) {
   return 1;
 }
 
+/* A frontend may pace itself by the audio it is given, so a field without
+   guest samples still carries its length in zeros. */
+static void fill_silence(void) {
+  silence_remainder += PREVIEW_SILENCE_NUMERATOR;
+  audio_batch_count = (size_t)(silence_remainder / PREVIEW_FIELD_RATE);
+  silence_remainder %= PREVIEW_FIELD_RATE;
+  (void)memset(audio_batch, 0,
+               audio_batch_count * (size_t)2 * sizeof(audio_batch[0]));
+}
+
 static void deliver_audio_batch(void) {
   size_t index;
   if (audio_batch_overflow) {
@@ -229,7 +243,7 @@ static void deliver_audio_batch(void) {
     return;
   }
   if (audio_batch_count == (size_t)0) {
-    return;
+    fill_silence();
   }
   if (audio_batch_callback != NULL) {
     size_t consumed = audio_batch_callback(audio_batch, audio_batch_count);
@@ -449,6 +463,9 @@ void retro_run(void) {
      so the field budget would grow and blank the picture. */
   if (session_stopped) {
     send_video(held_frame_valid ? held_frame : blank_frame);
+    audio_batch_count = (size_t)0;
+    audio_batch_overflow = 0;
+    deliver_audio_batch();
     return;
   }
   {
