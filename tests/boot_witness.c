@@ -1936,6 +1936,29 @@ static void test_register_banks(machine *instance, uint8_t *image) {
           "user mode has its own stack pointer and link register");
 }
 
+/* Entry from each privileged mode, each in its own run since user mode cannot
+   be left. FIQ is the one whose r8 to r12 differ from the user registers. */
+static void test_user_entry(machine *instance, uint8_t *image) {
+  size_t index;
+  unsigned number;
+  for (index = 0U; index < PRIVILEGED_MODES; index += 1U) {
+    program code;
+    int okay;
+    start_program(&code, image);
+    emit_seed(&code);
+    emit_mode(&code, privileged[index]);
+    emit_mode(&code, 0xd0U);
+    load_fixture(instance, image);
+    run_to(instance, code.at);
+    okay = reg(instance, 13U) == 0U && reg(instance, 14U) == 0U &&
+           reg(instance, 7U) == 0x77U;
+    for (number = 8U; number <= 12U; number += 1U) {
+      okay &= reg(instance, number) == 0x30U + number;
+    }
+    REQUIRE(okay, "user registers are separate on entry from every mode");
+  }
+}
+
 static void test_mode_lifetime(machine *instance, uint8_t *image) {
   machine *other = NULL;
   program code;
@@ -2159,6 +2182,23 @@ static void test_refused_status_forms(machine *instance, uint8_t *image) {
   for (bit = 4U; bit <= 11U; bit += 1U) {
     refuse_word(instance, image, 0xe129f001U | (1U << bit), 0x400000d2U);
     refuse_word(instance, image, 0xe169f001U | (1U << bit), 0x400000d2U);
+    /* MOVS pc, lr with a shifted operand is another form. */
+    refuse_word(instance, image, 0xe1b0f00eU | (1U << bit), 0x400000d2U);
+  }
+  /* The bits each encoding fixes: MSR 15:12, MRS 19:16 and 11:0. */
+  for (bit = 12U; bit <= 15U; bit += 1U) {
+    refuse_word(instance, image, 0xe129f001U & ~(1U << bit), 0x400000d2U);
+    refuse_word(instance, image, 0xe169f001U & ~(1U << bit), 0x400000d2U);
+    refuse_word(instance, image, 0xe329f0d3U & ~(1U << bit), 0U);
+    refuse_word(instance, image, 0xe369f0d3U & ~(1U << bit), 0U);
+  }
+  for (bit = 16U; bit <= 19U; bit += 1U) {
+    refuse_word(instance, image, 0xe10f0000U & ~(1U << bit), 0U);
+    refuse_word(instance, image, 0xe14f0000U & ~(1U << bit), 0U);
+  }
+  for (bit = 0U; bit <= 11U; bit += 1U) {
+    refuse_word(instance, image, 0xe10f0000U | (1U << bit), 0U);
+    refuse_word(instance, image, 0xe14f0000U | (1U << bit), 0U);
   }
   for (index = 0U; index < COUNT_OF(reserved); index += 1U) {
     refuse_word(instance, image, 0xe129f001U, reserved[index]);
@@ -2182,6 +2222,7 @@ static void test_processor_modes(void) {
     return;
   }
   test_register_banks(instance, image);
+  test_user_entry(instance, image);
   test_mode_lifetime(instance, image);
   test_status_forms(instance, image);
   test_user_status(instance, image);
@@ -2233,6 +2274,38 @@ static void test_saved_status_values(machine *instance, uint8_t *image) {
     run_to(instance, reads[2][index]);
     REQUIRE(reg(instance, 0U) == 0xf000001bU,
             "a control-only write keeps the saved flags");
+  }
+}
+
+/* The saved status forms the banked controls above do not write. */
+static void test_saved_status_forms(machine *instance, uint8_t *image) {
+  static const struct {
+    uint32_t source; /* Loaded into r1 before the word. */
+    uint32_t word;
+    uint32_t status;
+  } steps[] = {
+      {0U, 0xe369f0d7U, 0x000000d7U},          /* Immediate both, first. */
+      {0x9fffff3fU, 0xe168f001U, 0x900000d7U}, /* Register flags. */
+      {0U, 0xe361f092U, 0x90000092U},          /* Immediate control. */
+      {0U, 0xe369f0d1U, 0x000000d1U},          /* Immediate both, again. */
+  };
+  program code;
+  uint32_t checks[COUNT_OF(steps)];
+  size_t index;
+
+  start_program(&code, image);
+  emit_mode(&code, 0xd2U);
+  for (index = 0U; index < COUNT_OF(steps); index += 1U) {
+    emit_load(&code, 1U, steps[index].source);
+    (void)emit(&code, steps[index].word);
+    (void)emit(&code, UINT32_C(0xe14f0000)); /* MRS r0, SPSR. */
+    checks[index] = code.at;
+  }
+  load_fixture(instance, image);
+  for (index = 0U; index < COUNT_OF(steps); index += 1U) {
+    run_to(instance, checks[index]);
+    REQUIRE(reg(instance, 0U) == steps[index].status,
+            "a saved status write reads back");
   }
 }
 
@@ -2322,6 +2395,7 @@ static void test_saved_status_banks(void) {
     return;
   }
   test_saved_status_values(instance, image);
+  test_saved_status_forms(instance, image);
   test_unwritten_saved_status(instance, image);
   test_saved_status_restores(instance, image);
   free(image);
