@@ -39,6 +39,11 @@
 #define MACHINE_MADAM_MCTL_FIELDS UINT32_C(0x00006000)
 #define MACHINE_MADAM_SLTIME UINT32_C(0x0330000c)
 #define MACHINE_MADAM_SLTIME_FIELDS UINT32_C(0x007fffff)
+/* MADAM abort bits. Write-to-clear behaviour is unknown, so only zero is
+   accepted. */
+#define MACHINE_MADAM_ABORT_BITS UINT32_C(0x03300020)
+/* Device words that are stored and read back and do nothing else. */
+#define MACHINE_STORED_WORDS 1U
 #define MACHINE_MADAM_XBUS_ADDR UINT32_C(0x03300540)
 #define MACHINE_MADAM_XBUS_LENGTH UINT32_C(0x03300544)
 #define MACHINE_MADAM_PBUS_DEST UINT32_C(0x03300570)
@@ -134,6 +139,7 @@ struct machine {
   uint32_t madam_msysbits;
   uint32_t madam_sltime;
   uint32_t madam_mctl;
+  uint32_t stored_words[MACHINE_STORED_WORDS];
   /* Volatile. There is no persistence or save-memory export. */
   uint8_t nvram[MACHINE_NVRAM_SIZE];
   /* A copy of one VRAM page, taken when it was latched. */
@@ -317,6 +323,7 @@ static void reset_device_state(machine *instance) {
   instance->madam_msysbits = MACHINE_MADAM_MSYSBITS_RESET;
   instance->madam_sltime = MACHINE_MADAM_SLTIME_FIELDS;
   instance->madam_mctl = UINT32_C(0);
+  (void)memset(instance->stored_words, 0, sizeof(instance->stored_words));
   (void)memset(instance->nvram, 0, sizeof(instance->nvram));
   (void)memset(instance->sport_latch, 0, sizeof(instance->sport_latch));
   instance->sport_latched = 0;
@@ -450,9 +457,23 @@ static int sport_page(uint32_t address, uint32_t base, uint32_t *out_offset) {
   return 1;
 }
 
+/* Returns 1 for an added device word, with its storage slot and the bits a
+   write may set. */
+static int stored_word(uint32_t address, size_t *out_slot,
+                       uint32_t *out_writable) {
+  if (address == MACHINE_MADAM_ABORT_BITS) {
+    *out_slot = (size_t)0;
+    *out_writable = UINT32_C(0);
+    return 1;
+  }
+  return 0;
+}
+
 static machine_status read_word_at(const machine *instance, uint32_t address,
                                    uint32_t *out_value) {
   uint32_t offset;
+  size_t slot = (size_t)0;
+  uint32_t writable = UINT32_C(0);
   if (!aligned_word(address)) {
     return MACHINE_STATUS_DATA_UNALIGNED;
   }
@@ -554,6 +575,10 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
     *out_value = (uint32_t)instance->sector_result;
     return MACHINE_STATUS_OK;
   }
+  if (stored_word(address, &slot, &writable)) {
+    *out_value = instance->stored_words[slot];
+    return MACHINE_STATUS_OK;
+  }
   return MACHINE_STATUS_DATA_UNMAPPED;
 }
 
@@ -571,6 +596,8 @@ static machine_status write_word_at(machine *instance, uint32_t address,
                                     uint32_t instruction_address) {
   ram_location ram;
   uint32_t offset = UINT32_C(0);
+  size_t slot = (size_t)0;
+  uint32_t writable = UINT32_C(0);
   if (!aligned_word(address)) {
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_UNALIGNED,
@@ -800,6 +827,14 @@ static machine_status write_word_at(machine *instance, uint32_t address,
     instance->sector_result = instance->xbus_selected == UINT8_C(0)
                                   ? MACHINE_SECTOR_IDLE
                                   : MACHINE_SECTOR_REJECTED;
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  /* A value with a bit outside the mask falls through to the typed stop. */
+  if (stored_word(address, &slot, &writable) && (value & ~writable) == 0U) {
+    instance->stored_words[slot] = value;
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);
@@ -1325,6 +1360,34 @@ static uint32_t add_with_carry(uint32_t a, uint32_t b, uint32_t carry_in,
   return result;
 }
 
+/* MUL and MLA. The destination is bits 19:16 and the accumulate register
+   bits 15:12, unlike data processing. */
+static machine_status execute_multiply(machine *instance, uint32_t word,
+                                       uint32_t instruction_address) {
+  unsigned destination = (unsigned)((word >> 16U) & UINT32_C(15));
+  unsigned register_n = (unsigned)((word >> 12U) & UINT32_C(15));
+  unsigned register_s = (unsigned)((word >> 8U) & UINT32_C(15));
+  unsigned register_m = (unsigned)(word & UINT32_C(15));
+  int accumulate = (word & UINT32_C(0x00200000)) != UINT32_C(0);
+  int writes_flags = (word & UINT32_C(0x00100000)) != UINT32_C(0);
+  uint32_t addend;
+
+  /* R15 is not an operand or destination, and Rd equal to Rm gives no
+     usable result on hardware. */
+  if (writes_flags || destination == 15U || register_m == 15U ||
+      register_s == 15U || (accumulate && register_n == 15U) ||
+      destination == register_m) {
+    return MACHINE_STATUS_UNSUPPORTED;
+  }
+  addend = accumulate ? instance->registers[register_n] : UINT32_C(0);
+  instance->registers[destination] =
+      (uint32_t)((uint64_t)instance->registers[register_m] *
+                     instance->registers[register_s] +
+                 addend);
+  instance->pc = instruction_address + UINT32_C(4);
+  return MACHINE_STATUS_OK;
+}
+
 static machine_status execute_data_processing(machine *instance, uint32_t word,
                                               uint32_t instruction_address) {
   uint32_t next_pc = instruction_address + UINT32_C(4);
@@ -1348,7 +1411,10 @@ static machine_status execute_data_processing(machine *instance, uint32_t word,
 
   /* Bits 7 and 4 together are the multiply, swap and halfword space. */
   if (!immediate && (word & UINT32_C(0x90)) == UINT32_C(0x90)) {
-    return MACHINE_STATUS_UNSUPPORTED;
+    if ((word & UINT32_C(0x0fc000f0)) != UINT32_C(0x00000090)) {
+      return MACHINE_STATUS_UNSUPPORTED; /* Swap, halfword and long forms. */
+    }
+    return execute_multiply(instance, word, instruction_address);
   }
   if (!immediate && (word & UINT32_C(0x10)) != UINT32_C(0) &&
       (register_n == 15U || destination == 15U ||

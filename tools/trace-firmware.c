@@ -14,6 +14,8 @@
 #define TRACE_KERNEL_HEADER_EXIT UINT32_C(0x0001000c)
 /* Where the kernel's C code starts. */
 #define TRACE_KERNEL_C_ENTRY UINT32_C(0x00011928)
+/* Where the kernel creates the operator task. */
+#define TRACE_OPERATOR_CREATE UINT32_C(0x00011858)
 
 typedef struct trace_state {
   int first_fetch_seen;
@@ -28,6 +30,7 @@ typedef struct trace_state {
   int kernel_entry_pending;
   int kernel_entry_seen;
   int kernel_c_entry_seen;
+  int operator_create_seen;
   int data_fault_seen;
   uint32_t data_fault_address;
 } trace_state;
@@ -72,6 +75,12 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
       event->address == TRACE_KERNEL_C_ENTRY) {
     state->kernel_c_entry_seen = 1;
     (void)printf("kernel-c-entry tick=%" PRIu64 " address=%08" PRIx32 "\n",
+                 event->tick, event->address);
+  }
+  if (state->kernel_c_entry_seen && !state->operator_create_seen &&
+      event->address == TRACE_OPERATOR_CREATE) {
+    state->operator_create_seen = 1;
+    (void)printf("operator-create tick=%" PRIu64 " address=%08" PRIx32 "\n",
                  event->tick, event->address);
   }
   if (event->address == TRACE_KERNEL_IMAGE) {
