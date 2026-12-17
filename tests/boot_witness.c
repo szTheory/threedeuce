@@ -1578,7 +1578,8 @@ typedef enum kernel_variant {
   KERNEL_CREATE,
   KERNEL_CREATE_SKIP,
   KERNEL_CREATE_LOOP,
-  KERNEL_C_AWAY
+  KERNEL_C_AWAY,
+  KERNEL_C_BOUNDS
 } kernel_variant;
 
 typedef struct kernel_patch {
@@ -1812,6 +1813,22 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x00011900U, 0xe28a0c18U}, /* ADD r0, r10, #0x1800. */
         {0x00011904U, 0xea000008U}, /* B 0x0001192c. */
         {0x00011800U, 0xef000000U}, /* SWI. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
+  if (variant == KERNEL_C_BOUNDS) {
+    /* After the C entry, jumps just below and just past the branch range and
+       back, then to the last word of the range and on. */
+    static const kernel_patch patches[] = {
+        {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
+        {0x00010108U, 0x00011928U},
+        {0x00011928U, 0xeafff9b3U}, /* B 0x0000fffc. */
+        {0x0000fffcU, 0xea00063fU}, /* B 0x00011900. */
+        {0x00011900U, 0xea0039beU}, /* B 0x00020000. */
+        {0x00020000U, 0xeaffc5feU}, /* B 0x00011800. */
+        {0x00011800U, 0xea0039fdU}, /* B 0x0001fffc. */
+        {0x0001fffcU, 0xeaffc07fU}, /* B 0x00010200. */
+        {0x00010200U, 0xef000000U}, /* SWI. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -5748,6 +5765,10 @@ int main(int argc, char **argv) {
     return export_kernel_fixture(argv[2], KERNEL_C_AWAY) ? EXIT_SUCCESS
                                                          : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-c-bounds") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_C_BOUNDS) ? EXIT_SUCCESS
+                                                           : EXIT_FAILURE;
+  }
   if (argc != 1) {
     (void)fprintf(stderr,
                   "usage: boot_witness [--write-fixture PATH|--write-short PATH|"
@@ -5767,7 +5788,8 @@ int main(int argc, char **argv) {
                   "--write-kernel-create PATH|"
                   "--write-kernel-create-skip PATH|"
                   "--write-kernel-create-loop PATH|"
-                  "--write-kernel-c-away PATH|--write-fault-read PATH|"
+                  "--write-kernel-c-away PATH|--write-kernel-c-bounds PATH|"
+                  "--write-fault-read PATH|"
                   "--write-fault-byte PATH|--write-fault-block PATH]\n");
     return EXIT_FAILURE;
   }

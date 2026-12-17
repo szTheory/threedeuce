@@ -98,8 +98,8 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-fault-byte "$task_dir/fault-byte.bin"
   "$task_dir/boot_witness" --write-fault-block "$task_dir/fault-block.bin"
   for variant in entry other bypass vram rom twice calls skip skip-first \
-    skip-second stale return modes c-skip c-loop c-away create create-skip \
-    create-loop; do
+    skip-second stale return modes c-skip c-loop c-away c-bounds create \
+    create-skip create-loop; do
     "$task_dir/boot_witness" "--write-kernel-$variant" \
       "$task_dir/kernel-$variant.bin"
   done
@@ -470,6 +470,24 @@ trace_smoke() {
     'guest-work attempted=7991' > "$task_dir/kernel-c-away.expected"
   cmp "$task_dir/kernel-c-away.expected" "$task_dir/kernel-c-away.out"
 
+  # Jumps out of the branch range and back make no edge. Its last and first
+  # words outside are used, so each of the four bounds shows.
+  "$task_dir/trace-firmware" "$task_dir/kernel-c-bounds.bin" > "$task_dir/kernel-c-bounds.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=7982 address=00010000' \
+    'kernel-entry tick=7986 address=00010100' \
+    'kernel-c-entry tick=7987 address=00011928' \
+    'private-branch tick=7992 from=00011800 to=0001fffc' \
+    'private-branch tick=7993 from=0001fffc to=00010200' \
+    'first-stop reason=unsupported stage=decode tick=7993 address=00010200' \
+    'guest-work attempted=7994' > "$task_dir/kernel-c-bounds.expected"
+  cmp "$task_dir/kernel-c-bounds.expected" "$task_dir/kernel-c-bounds.out"
+
   # Multiply and a kernel device word on the way to operator task creation.
   "$task_dir/trace-firmware" "$task_dir/kernel-create.bin" > "$task_dir/kernel-create.out"
   "$task_dir/trace-firmware" "$task_dir/kernel-create.bin" > "$task_dir/kernel-create-repeat.out"
@@ -652,6 +670,20 @@ case "$mode" in
       analyze_source "$source"
     done
     trace_smoke
+    # The branch table is indexed by guest addresses, so its two controls also
+    # run under both sanitizers, against the transcripts just checked.
+    # shellcheck disable=SC2086
+    "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
+      -fsanitize=address,undefined src/machine.c tools/trace-firmware.c \
+      -o "$task_dir/trace-firmware-sanitized"
+    for variant in c-away c-bounds; do
+      ASAN_OPTIONS=halt_on_error=1 \
+        UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+        "$task_dir/trace-firmware-sanitized" "$task_dir/kernel-$variant.bin" \
+        > "$task_dir/kernel-$variant-sanitized.out"
+      cmp "$task_dir/kernel-$variant.expected" \
+        "$task_dir/kernel-$variant-sanitized.out"
+    done
     if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
       tools/check-libretro-preview.sh --abi-only
     fi
