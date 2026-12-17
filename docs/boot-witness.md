@@ -497,8 +497,9 @@ first refused word. After `kernel-c-entry`, `private-branch` gives the tick,
 source and target of the first non-sequential DRAM fetch made from each source
 address, where both are from `0x00010000` to below `0x00020000`. It follows any
 other line for the same fetch, and there are at most 16384 of them. The source
-is the previous DRAM fetch, so the line shows control flow without any
-instruction word.
+is the fetch just before, so the line shows control flow without any
+instruction word. A fetch from outside DRAM makes no line, and neither does the
+next DRAM fetch after it.
 
 A `kernel-image` line reports the first successful DRAM fetch of
 `0x00010000`, where the unpacked image starts. A `kernel-entry` line needs the

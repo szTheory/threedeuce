@@ -35,7 +35,7 @@ typedef struct trace_state {
   int kernel_entry_seen;
   int kernel_c_entry_seen;
   int operator_create_seen;
-  /* The last DRAM fetch from the C entry on. */
+  /* The last fetch from the C entry on, or 0 if it was not from DRAM. */
   uint32_t previous_fetch;
   unsigned char branch_seen[TRACE_BRANCH_SOURCES];
   int data_fault_seen;
@@ -115,6 +115,7 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
     }
   }
   if (!from_dram) {
+    state->previous_fetch = UINT32_C(0); /* Below the range: no edge. */
     return;
   }
   if (state->kernel_entry_seen && !state->kernel_c_entry_seen &&

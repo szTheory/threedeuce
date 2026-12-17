@@ -1577,7 +1577,8 @@ typedef enum kernel_variant {
   KERNEL_C_LOOP,
   KERNEL_CREATE,
   KERNEL_CREATE_SKIP,
-  KERNEL_CREATE_LOOP
+  KERNEL_CREATE_LOOP,
+  KERNEL_C_AWAY
 } kernel_variant;
 
 typedef struct kernel_patch {
@@ -1796,6 +1797,21 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x00010108U, 0x00011928U},
         {0x00011928U, 0xeaffffcaU}, /* B 0x00011858. */
         {0x00011858U, 0xeafffffeU}, /* B . */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
+  if (variant == KERNEL_C_AWAY) {
+    /* After the C entry one instruction leaves DRAM, VRAM returns somewhere
+       else, and the same instruction later branches within DRAM. */
+    static const kernel_patch patches[] = {
+        {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
+        {0x00010108U, 0x00011928U},
+        {0x00011928U, 0xe3a00602U}, /* MOV r0, #0x00200000. */
+        {0x0001192cU, 0xe1a0f000U}, /* MOV pc, r0. */
+        {0x00200000U, 0xe28afc19U}, /* ADD pc, r10, #0x1900. */
+        {0x00011900U, 0xe28a0c18U}, /* ADD r0, r10, #0x1800. */
+        {0x00011904U, 0xea000008U}, /* B 0x0001192c. */
+        {0x00011800U, 0xef000000U}, /* SWI. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -5728,6 +5744,10 @@ int main(int argc, char **argv) {
     return export_kernel_fixture(argv[2], KERNEL_C_LOOP) ? EXIT_SUCCESS
                                                       : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-c-away") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_C_AWAY) ? EXIT_SUCCESS
+                                                         : EXIT_FAILURE;
+  }
   if (argc != 1) {
     (void)fprintf(stderr,
                   "usage: boot_witness [--write-fixture PATH|--write-short PATH|"
@@ -5746,7 +5766,8 @@ int main(int argc, char **argv) {
                   "--write-kernel-c-skip PATH|--write-kernel-c-loop PATH|"
                   "--write-kernel-create PATH|"
                   "--write-kernel-create-skip PATH|"
-                  "--write-kernel-create-loop PATH|--write-fault-read PATH|"
+                  "--write-kernel-create-loop PATH|"
+                  "--write-kernel-c-away PATH|--write-fault-read PATH|"
                   "--write-fault-byte PATH|--write-fault-block PATH]\n");
     return EXIT_FAILURE;
   }

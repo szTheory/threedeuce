@@ -98,7 +98,7 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-fault-byte "$task_dir/fault-byte.bin"
   "$task_dir/boot_witness" --write-fault-block "$task_dir/fault-block.bin"
   for variant in entry other bypass vram rom twice calls skip skip-first \
-    skip-second stale return modes c-skip c-loop create create-skip \
+    skip-second stale return modes c-skip c-loop c-away create create-skip \
     create-loop; do
     "$task_dir/boot_witness" "--write-kernel-$variant" \
       "$task_dir/kernel-$variant.bin"
@@ -451,6 +451,24 @@ trace_smoke() {
     'first-stop reason=budget stage=budget tick=10000000 address=00011928' \
     'guest-work attempted=10000000' > "$task_dir/kernel-c-loop.expected"
   cmp "$task_dir/kernel-c-loop.expected" "$task_dir/kernel-c-loop.out"
+
+  # One instruction leaves DRAM, VRAM returns elsewhere, and it then branches
+  # within DRAM. The excursion makes no edge and hides no later one.
+  "$task_dir/trace-firmware" "$task_dir/kernel-c-away.bin" > "$task_dir/kernel-c-away.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=7979 address=00010000' \
+    'kernel-entry tick=7983 address=00010100' \
+    'kernel-c-entry tick=7984 address=00011928' \
+    'private-branch tick=7989 from=00011904 to=0001192c' \
+    'private-branch tick=7990 from=0001192c to=00011800' \
+    'first-stop reason=unsupported stage=decode tick=7990 address=00011800' \
+    'guest-work attempted=7991' > "$task_dir/kernel-c-away.expected"
+  cmp "$task_dir/kernel-c-away.expected" "$task_dir/kernel-c-away.out"
 
   # Multiply and a kernel device word on the way to operator task creation.
   "$task_dir/trace-firmware" "$task_dir/kernel-create.bin" > "$task_dir/kernel-create.out"
