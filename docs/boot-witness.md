@@ -78,7 +78,18 @@ Data processing covers all sixteen operations:
 - Refused: a register-specified shift naming R15 in any field; a destination
   of R15 with the S bit set; `TST`, `TEQ`, `CMP` and `CMN` with the S bit
   clear or a nonzero destination field; `MOV` and `MVN` with a nonzero first
-  operand field; and the multiply, swap and halfword encodings.
+  operand field; and the swap, halfword and long multiply encodings.
+
+Multiply covers `MUL` and `MLA`, with and without S:
+
+- The result is the low 32 bits of Rm times Rs, plus Rn for `MLA`.
+- Refused: R15 as destination or as an operand, and Rd equal to Rm, which
+  gives no usable result on hardware. `MUL` ignores its unused Rn field,
+  including a value of 15.
+- With the S bit set, N and Z follow the result. C and V are unchanged; the
+  data sheet calls C meaningless after a multiply.
+- Every form takes one tick. Hardware takes a data-dependent number of cycles,
+  so tick counts and video line progress are not cycle timing.
 
 Single data transfer covers word and byte `LDR` and `STR`:
 
@@ -260,10 +271,10 @@ unmeasured choice. Word writes, byte access and block stores are refused.
 ### MADAM control
 
 MCTL at `0x03300008` is a read/write word that resets to zero and accepts
-values with no bits outside bits 13 and 14 (`0x6000`), the display enables.
-The bits are stored for readback and have **no DMA or scanout effect**. The
-reset value of zero is an unmeasured choice. Other values and byte access are
-refused.
+values with no bits outside bits 13 and 14, the display enables, and bit 16,
+the fence enable (`0x16000`). The bits are stored for readback and have **no
+DMA, scanout or fence effect**. The reset value of zero is an unmeasured
+choice. Other values and byte access are refused.
 
 ### Horizontal delay
 
@@ -319,8 +330,8 @@ The model has these open limits:
 - Supplied-firmware traces exercise the devices above up to the unpacked
   kernel entry. That shows the guest accepts them, not that they match a board.
 - The store that triggers the remap is discarded.
-- Multiply, swap, software interrupt and `LDM`/`STM` with the S bit stop at
-  decode. No exception or interrupt is entered.
+- Swap, software interrupt and `LDM`/`STM` with the S bit stop at decode. No
+  exception or interrupt is entered.
 
 Other instruction encodings, unaligned
 data accesses, unsupported or unbacked addresses, and unsupported device
@@ -330,6 +341,55 @@ independent of the nominal 12.5 MHz clock and makes no cycle-timing claim.
 Budget exhaustion is resumable; guest faults retain their first stop until a
 successful load or reset. Event callbacks are synchronous and instance-local;
 they must not re-enter the same machine.
+
+## Devices used during kernel initialisation
+
+These are word registers. Each refusal stops with the existing typed bus
+status and changes no register, memory or device state. Byte access and block
+stores are refused for all of them. Cold reset and a load zero the stored ones.
+
+| Address | Register | Accepted write | Read | Reset |
+| --- | --- | --- | --- | --- |
+| `0x03300008` | MADAM control | bits 13, 14 and 16 | stored | 0 |
+| `0x03300020` | MADAM abort bits | 0 | 0 | 0 |
+| `0x03400000` | CLIO revision | none | `0x02020000` | fixed |
+| `0x03400004` | CSysBits | bits 23:0 | stored | 0 |
+| `0x0340000c` | Vertical interrupt line 1 | bits 10:0 | stored | 0 |
+| `0x03400048` / `0x0340004c` | Interrupt mask bank 0, set / clear | any | the mask, at both addresses | 0 |
+| `0x03400068` / `0x0340006c` | Interrupt mask bank 1, set / clear | any | the mask, at both addresses | 0 |
+| `0x03400100` to `0x0340017c` | Sixteen timer count and reload pairs | bits 15:0 | stored | 0 |
+| `0x03400200` / `0x03400204` | Timer control 0 to 7, set / clear | any | the control bits, at both addresses | 0 |
+| `0x03400208` / `0x0340020c` | Timer control 8 to 15, set / clear | any | the control bits, at both addresses | 0 |
+| `0x03400220` | Timer slack | bits 9:0 | stored | 0 |
+| `0x0340c004` | FMV card Uncle word | 0 | 0 | 0 |
+
+A write to a set address turns on the bits that are one in the value. A write
+to a clear address turns them off. The CLIO pending word at `0x03400040` and
+its clear at `0x03400044` behave as before.
+
+**No interrupt is delivered, timers do not count and nothing is protected.**
+The masks, timer words and fence enable are only stored. Real hardware would
+probably take vertical interrupts during this part of the boot.
+
+These are assumptions that no board measurement supports:
+
+- Every stored word above resets to zero.
+- The CLIO revision is `0x02020000` on an FZ-1.
+- `0x0340c004` reads zero. Whether real hardware aborts there is not known.
+- `0x03300020` needs zero writes only. Its write behavior is not known.
+- The field widths of CSysBits, the vertical interrupt line, the timer words
+  and the slack word. An over-wide value is refused where an emulator
+  truncates it.
+- A mask read returns only the stored bits, without the hardwired bit 31 that
+  an emulator adds to bank 0.
+- The fence enable bit can be stored with no fence effect.
+
+Register facts (addresses, widths and set and clear behavior) were read from
+[opera-libretro](https://github.com/libretro/opera-libretro)
+(`libopera/opera_clio.c`, FreeDO licence), and names from the
+[Portfolio OS headers](https://github.com/trapexit/portfolio_os) `clio.h`,
+`madam.h` and `inthard.h`. No code was copied. Whether this note is enough for
+any later distribution is an open owner question.
 
 ## Conditional supplied-firmware comparison
 
@@ -399,10 +459,12 @@ use this bounded procedure:
    budget is distinct from either host result. Line-buffered milestone output
    remains available if the host alarm fires. The trace includes only fetch,
    remap, successful post-remap fetch, DRAM entry, kernel image, entry and C
-   entry, faulting data address,
+   entry, operator creation, faulting data address with its direction and width,
    the memory configuration value after a DRAM entry, guest-work and first-stop fields; it
-   omits the local path, raw ROM words, and other registers. Keep the trace,
-   timing, and digest output files private.
+   omits the local path, raw ROM words, and other registers. Lines that start
+   with `private-` are the exception: they carry a refused write value and
+   branch edges. They stay in the private output and are never recorded.
+   Keep the trace, timing, and digest output files private.
 5. Preserve only the candidate identity, source and environment, local digest,
    authorized scope, sanitized milestone/stop tuples, the separate host
    elapsed result, and disposition in ignored local or external storage.
@@ -425,8 +487,18 @@ word came from DRAM. A fetch from the ROM overlay, or from VRAM when both DRAM
 sets are empty, prints no line. It reports a fetch: by itself it does not prove
 that the guest copied anything there or sized memory correctly. The authored
 sizing guest therefore also asserts its final MSYSBits value. A `data-fault`
-line gives the address of the last refused data access, just before a
+line gives the address of the last refused data access, its direction
+(`read` or `write`) and its width (`word`, `byte` or `block`), just before a
 `first-stop` in a data stage. Neither line carries instruction or data words.
+
+Two lines are private. After a `data-fault` line for a write,
+`private-value` gives the refused word or byte; for a block store it is the
+first refused word. After `kernel-c-entry`, `private-branch` gives the tick,
+source and target of the first non-sequential DRAM fetch made from each source
+address, where both are from `0x00010000` to below `0x00020000`. It follows any
+other line for the same fetch, and there are at most 16384 of them. The source
+is the previous DRAM fetch, so the line shows control flow without any
+instruction word.
 
 A `kernel-image` line reports the first successful DRAM fetch of
 `0x00010000`, where the unpacked image starts. A `kernel-entry` line needs the
@@ -449,6 +521,11 @@ A `kernel-c-entry` line reports the first successful DRAM fetch of
 `0x00011928` after a `kernel-entry` line. It prints at most once. It is an
 address report only: it does not show that the code there is the kernel's C
 code or that anything before it ran correctly.
+
+An `operator-create` line reports the first successful DRAM fetch of
+`0x00011858` after `kernel-c-entry`. It prints at most once. The address comes
+from static reading of where the kernel creates the operator task. The line is
+an address report: it does not show that a task was built.
 
 The first-stop tick is the zero-based attempted instruction where a guest
 fault occurs. `guest-work attempted` is the total attempt count, including a

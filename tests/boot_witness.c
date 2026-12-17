@@ -1575,7 +1575,9 @@ typedef enum kernel_variant {
   KERNEL_MODES,
   KERNEL_C_SKIP,
   KERNEL_C_LOOP,
-  KERNEL_CREATE
+  KERNEL_CREATE,
+  KERNEL_CREATE_SKIP,
+  KERNEL_CREATE_LOOP
 } kernel_variant;
 
 typedef struct kernel_patch {
@@ -1775,6 +1777,25 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x00011944U, 0xe5926020U}, /* LDR r6, [r2, #0x20]. */
         {0x00011948U, 0xeaffffc2U}, /* B 0x00011858. */
         {0x00011858U, 0xef000000U}, /* SWI. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
+  if (variant == KERNEL_CREATE_SKIP) {
+    /* The creation address is reached, but no C entry comes first. */
+    static const kernel_patch patches[] = {
+        {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
+        {0x00010108U, 0x00011858U},
+        {0x00011858U, 0xef000000U}, /* SWI. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
+  if (variant == KERNEL_CREATE_LOOP) {
+    /* After the C entry the creation address is fetched for ever. */
+    static const kernel_patch patches[] = {
+        {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
+        {0x00010108U, 0x00011928U},
+        {0x00011928U, 0xeaffffcaU}, /* B 0x00011858. */
+        {0x00011858U, 0xeafffffeU}, /* B . */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -5695,6 +5716,14 @@ int main(int argc, char **argv) {
     return export_kernel_fixture(argv[2], KERNEL_CREATE) ? EXIT_SUCCESS
                                                          : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-create-skip") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_CREATE_SKIP) ? EXIT_SUCCESS
+                                                              : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-create-loop") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_CREATE_LOOP) ? EXIT_SUCCESS
+                                                              : EXIT_FAILURE;
+  }
   if (argc == 3 && strcmp(argv[1], "--write-kernel-c-loop") == 0) {
     return export_kernel_fixture(argv[2], KERNEL_C_LOOP) ? EXIT_SUCCESS
                                                       : EXIT_FAILURE;
@@ -5715,7 +5744,9 @@ int main(int argc, char **argv) {
                   "--write-kernel-stale PATH|"
                   "--write-kernel-return PATH|--write-kernel-modes PATH|"
                   "--write-kernel-c-skip PATH|--write-kernel-c-loop PATH|"
-                  "--write-kernel-create PATH|--write-fault-read PATH|"
+                  "--write-kernel-create PATH|"
+                  "--write-kernel-create-skip PATH|"
+                  "--write-kernel-create-loop PATH|--write-fault-read PATH|"
                   "--write-fault-byte PATH|--write-fault-block PATH]\n");
     return EXIT_FAILURE;
   }

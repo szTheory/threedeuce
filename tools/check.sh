@@ -98,7 +98,8 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-fault-byte "$task_dir/fault-byte.bin"
   "$task_dir/boot_witness" --write-fault-block "$task_dir/fault-block.bin"
   for variant in entry other bypass vram rom twice calls skip skip-first \
-    skip-second stale return modes c-skip c-loop create; do
+    skip-second stale return modes c-skip c-loop create create-skip \
+    create-loop; do
     "$task_dir/boot_witness" "--write-kernel-$variant" \
       "$task_dir/kernel-$variant.bin"
   done
@@ -501,6 +502,36 @@ trace_smoke() {
     'first-stop reason=data-unmapped stage=data-write tick=3 address=03000048' \
     'guest-work attempted=4' > "$task_dir/fault-block.expected"
   cmp "$task_dir/fault-block.expected" "$task_dir/fault-block.out"
+
+  # The creation address counts only after a C entry, and only once.
+  "$task_dir/trace-firmware" "$task_dir/kernel-create-skip.bin" > "$task_dir/kernel-create-skip.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=7964 address=00010000' \
+    'kernel-entry tick=7968 address=00010100' \
+    'first-stop reason=unsupported stage=decode tick=7969 address=00011858' \
+    'guest-work attempted=7970' > "$task_dir/kernel-create-skip.expected"
+  cmp "$task_dir/kernel-create-skip.expected" "$task_dir/kernel-create-skip.out"
+  "$task_dir/trace-firmware" "$task_dir/kernel-create-loop.bin" > "$task_dir/kernel-create-loop.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=7967 address=00010000' \
+    'kernel-entry tick=7971 address=00010100' \
+    'kernel-c-entry tick=7972 address=00011928' \
+    'operator-create tick=7973 address=00011858' \
+    'private-branch tick=7973 from=00011928 to=00011858' \
+    'private-branch tick=7974 from=00011858 to=00011858' \
+    'first-stop reason=budget stage=budget tick=10000000 address=00011858' \
+    'guest-work attempted=10000000' > "$task_dir/kernel-create-loop.expected"
+  cmp "$task_dir/kernel-create-loop.expected" "$task_dir/kernel-create-loop.out"
 
   if negative_output=$("$task_dir/trace-firmware" "$task_dir/short.bin"); then
     echo "short trace input unexpectedly admitted" >&2
