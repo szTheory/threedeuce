@@ -1946,6 +1946,19 @@ static void test_mode_lifetime(machine *instance, uint8_t *image) {
     run_to(other, observed[index]);
     REQUIRE(bank_reads(other, index, 0), "two machines keep separate banks");
   }
+  {
+    program reader;
+    uint32_t read;
+    uint8_t *own = (uint8_t *)malloc(BOOT_IMAGE_SIZE);
+    REQUIRE(own != NULL, "second mode image allocation");
+    if (own != NULL) {
+      start_program(&reader, own);
+      read = emit(&reader, UINT32_C(0xe14f0000)); /* MRS r0, SPSR. */
+      load_fixture(other, own);
+      require_refused(other, read, UINT32_C(0xe14f0000));
+      free(own);
+    }
+  }
   machine_destroy(other);
 
   for (pass = 0; pass < 2; pass += 1) {
@@ -2251,7 +2264,7 @@ static void test_saved_status_restores(machine *instance, uint8_t *image) {
             "MOVS restores flags, masks and mode");
     REQUIRE(reg(instance, 13U) == (user ? 0U : 0x51U) &&
                 reg(instance, 14U) == (user ? 0U : 0x52U) &&
-                reg(instance, 8U) == (to == 0x11U ? 0x18U : 0U),
+                reg(instance, 8U) == (user ? 0U : 0x18U),
             "MOVS shows the destination mode's registers");
   }
 }

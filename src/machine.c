@@ -117,8 +117,10 @@ struct machine {
   uint32_t cpsr_control;
   uint32_t bank_sp_lr[MACHINE_PSR_BANKS][2];
   uint32_t bank_r8_r12[2][5];
-  uint32_t spsr_svc;
-  int spsr_svc_written;
+  /* One saved status per exception mode, by bank slot. User mode has none,
+     so slot 0 stays unused. ARM60 leaves them undefined at reset. */
+  uint32_t spsr[MACHINE_PSR_BANKS];
+  int spsr_written[MACHINE_PSR_BANKS];
   uint32_t pbus_destination;
   int pbus_destination_written;
   uint32_t pbus_length;
@@ -302,6 +304,8 @@ static void reset_device_state(machine *instance) {
   instance->cpsr_control = MACHINE_CPSR_RESET_CONTROL;
   (void)memset(instance->bank_sp_lr, 0, sizeof(instance->bank_sp_lr));
   (void)memset(instance->bank_r8_r12, 0, sizeof(instance->bank_r8_r12));
+  (void)memset(instance->spsr, 0, sizeof(instance->spsr));
+  (void)memset(instance->spsr_written, 0, sizeof(instance->spsr_written));
   instance->pbus_destination = UINT32_C(0);
   instance->pbus_destination_written = 0;
   instance->pbus_length = UINT32_C(0);
@@ -1741,21 +1745,33 @@ static void switch_mode(machine *instance, uint32_t control) {
   instance->cpsr_control = control & MACHINE_PSR_CONTROL;
 }
 
-/* MSR CPSR with a validated field value and source. Nothing changes unless
-   the whole write is accepted. */
-static machine_status write_cpsr(machine *instance, uint32_t field,
-                                 uint32_t value) {
+static int user_mode(const machine *instance) {
+  return (instance->cpsr_control & MACHINE_PSR_MODE) == MACHINE_PSR_MODE_USR;
+}
+
+/* The source rules CPSR and SPSR writes share: field both refuses reserved
+   bits above the control byte, and a written control byte must name a
+   modelled mode. */
+static int status_source_accepted(uint32_t field, uint32_t value,
+                                  int writes_control) {
   unsigned index;
-  int user = (instance->cpsr_control & MACHINE_PSR_MODE) == MACHINE_PSR_MODE_USR;
-  int flags = field != MACHINE_PSR_FIELD_CONTROL;
-  /* ARM60 protects the control bits in user mode. */
-  int control = field != MACHINE_PSR_FIELD_FLAGS && !user;
   if (field == MACHINE_PSR_FIELD_BOTH &&
       (value & ~(MACHINE_PSR_DEFINED_BITS | MACHINE_PSR_CONTROL)) != 0U) {
-    return MACHINE_STATUS_UNSUPPORTED;
+    return 0;
   }
-  if (control && ((value & MACHINE_PSR_RESERVED_CONTROL) != 0U ||
-                  !mode_index(value & MACHINE_PSR_MODE, &index))) {
+  return !writes_control ||
+         ((value & MACHINE_PSR_RESERVED_CONTROL) == 0U &&
+          mode_index(value & MACHINE_PSR_MODE, &index));
+}
+
+/* MSR CPSR with a validated field value. Nothing changes unless the whole
+   write is accepted. */
+static machine_status write_cpsr(machine *instance, uint32_t field,
+                                 uint32_t value) {
+  int flags = field != MACHINE_PSR_FIELD_CONTROL;
+  /* ARM60 protects the control bits in user mode. */
+  int control = field != MACHINE_PSR_FIELD_FLAGS && !user_mode(instance);
+  if (!status_source_accepted(field, value, control)) {
     return MACHINE_STATUS_UNSUPPORTED;
   }
   if (flags) {
@@ -1764,6 +1780,33 @@ static machine_status write_cpsr(machine *instance, uint32_t field,
   if (control) {
     switch_mode(instance, value);
   }
+  return MACHINE_STATUS_OK;
+}
+
+/* The current mode's saved status slot. User mode has none. */
+static int saved_status_slot(const machine *instance, unsigned *out_index) {
+  return !user_mode(instance) &&
+         mode_index(instance->cpsr_control & MACHINE_PSR_MODE, out_index);
+}
+
+/* MSR SPSR. A partial write needs an earlier full one. */
+static machine_status write_spsr(machine *instance, uint32_t field,
+                                 uint32_t value) {
+  unsigned slot;
+  uint32_t taken = MACHINE_CPSR_FLAGS | MACHINE_PSR_CONTROL;
+  if (field == MACHINE_PSR_FIELD_FLAGS) {
+    taken = MACHINE_CPSR_FLAGS;
+  } else if (field == MACHINE_PSR_FIELD_CONTROL) {
+    taken = MACHINE_PSR_CONTROL;
+  }
+  if (!saved_status_slot(instance, &slot) ||
+      (field != MACHINE_PSR_FIELD_BOTH && !instance->spsr_written[slot]) ||
+      !status_source_accepted(field, value,
+                              field != MACHINE_PSR_FIELD_FLAGS)) {
+    return MACHINE_STATUS_UNSUPPORTED;
+  }
+  instance->spsr[slot] = (instance->spsr[slot] & ~taken) | (value & taken);
+  instance->spsr_written[slot] = 1;
   return MACHINE_STATUS_OK;
 }
 
@@ -1789,15 +1832,19 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
   }
 
   /* The PSR transfer forms overlap data processing and are matched first. */
-  /* MOVS pc, lr restores the supervisor status and link address. */
+  /* MOVS pc, lr restores the saved status and branches to the link address
+     of the mode being left. */
   if ((word & UINT32_C(0x0fffffff)) == UINT32_C(0x01b0f00e)) {
-    if ((instance->cpsr_control & MACHINE_PSR_MODE) != MACHINE_PSR_MODE_SVC ||
-        !instance->spsr_svc_written ||
-        (instance->spsr_svc & ~MACHINE_CPSR_FLAGS) != MACHINE_CPSR_RESET_CONTROL) {
+    unsigned slot;
+    uint32_t saved;
+    if (!saved_status_slot(instance, &slot) || !instance->spsr_written[slot]) {
       return MACHINE_STATUS_UNSUPPORTED;
     }
-    instance->cpsr_flags = instance->spsr_svc & MACHINE_CPSR_FLAGS;
-    instance->pc = instance->registers[14];
+    saved = instance->spsr[slot];
+    next_pc = instance->registers[14];
+    instance->cpsr_flags = saved & MACHINE_CPSR_FLAGS;
+    switch_mode(instance, saved);
+    instance->pc = next_pc;
     return MACHINE_STATUS_OK;
   }
 
@@ -1829,32 +1876,25 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     }
     result = shifter_operand(instance, word, instruction_address, immediate,
                              &scratch_carry);
-    if ((word & UINT32_C(0x00400000)) != 0U) {
-      if ((instance->cpsr_control & MACHINE_PSR_MODE) != MACHINE_PSR_MODE_SVC ||
-          immediate || field != MACHINE_PSR_FIELD_BOTH ||
-          (result & ~MACHINE_PSR_DEFINED_BITS) != 0U) {
-        return MACHINE_STATUS_UNSUPPORTED;
-      }
-      instance->spsr_svc = result;
-      instance->spsr_svc_written = 1;
-    } else {
-      status = write_cpsr(instance, field, result);
-      if (status != MACHINE_STATUS_OK) {
-        return status;
-      }
+    status = (word & UINT32_C(0x00400000)) != 0U
+                 ? write_spsr(instance, field, result)
+                 : write_cpsr(instance, field, result);
+    if (status != MACHINE_STATUS_OK) {
+      return status;
     }
     instance->pc = next_pc;
     return MACHINE_STATUS_OK;
   }
 
-  /* MRS Rd, SPSR. ARM60 leaves the saved status undefined at reset. */
+  /* MRS Rd, SPSR. */
   if ((word & UINT32_C(0x0fff0fff)) == UINT32_C(0x014f0000)) {
+    unsigned slot;
     destination = (unsigned)((word >> 12U) & UINT32_C(0xf));
-    if ((instance->cpsr_control & MACHINE_PSR_MODE) != MACHINE_PSR_MODE_SVC ||
-        destination == 15U || !instance->spsr_svc_written) {
+    if (destination == 15U || !saved_status_slot(instance, &slot) ||
+        !instance->spsr_written[slot]) {
       return MACHINE_STATUS_UNSUPPORTED;
     }
-    instance->registers[destination] = instance->spsr_svc;
+    instance->registers[destination] = instance->spsr[slot];
     instance->pc = next_pc;
     return MACHINE_STATUS_OK;
   }
@@ -1969,8 +2009,6 @@ machine_status machine_reset(machine *instance) {
     return MACHINE_STATUS_INVALID;
   }
   (void)memset(instance->registers, 0, sizeof(instance->registers));
-  instance->spsr_svc = UINT32_C(0);
-  instance->spsr_svc_written = 0;
   (void)memset(instance->dram, 0, MACHINE_DRAM_SIZE);
   (void)memset(instance->vram, 0, MACHINE_VRAM_SIZE);
   (void)memset(instance->frame, 0,
