@@ -400,8 +400,8 @@ trace_smoke() {
 trace_stock_control() {
   stock_repo="$task_dir/stock-repo"
   mkdir -p "$stock_repo/tools" "$stock_repo/src" "$stock_repo/images"
-  cp tools/trace-stock.sh tools/with-env.sh tools/trace-firmware.c \
-    "$stock_repo/tools/"
+  cp tools/trace-stock.sh tools/stock-slot.sh tools/with-env.sh \
+    tools/trace-firmware.c "$stock_repo/tools/"
   cp src/machine.c src/machine.h "$stock_repo/src/"
   cp "$task_dir/fixture.bin" "$stock_repo/images/authored image.bin"
   git init -q "$stock_repo"
