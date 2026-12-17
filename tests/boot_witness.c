@@ -4101,6 +4101,8 @@ static void test_event_mode(void) {
   uint32_t end;
   size_t index;
   size_t reads = 0U;
+  size_t irq_writes = 0U;
+  size_t user_writes = 0U;
   int okay = 1;
 
   if (!open_fixture(&instance, &image)) {
@@ -4111,6 +4113,9 @@ static void test_event_mode(void) {
   emit_mode(&code, 0xd2U);
   irq = code.at;
   emit_load(&code, 3U, 0U);
+  emit_load(&code, 2U, 0x00200000U);
+  (void)emit(&code, UINT32_C(0xe5823000)); /* STR r3, [r2]. */
+  (void)emit(&code, UINT32_C(0xe8820018)); /* STMIA r2, {r3, r4}. */
   emit_load(&code, 1U, 0x10U);
   (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
   link = code.pool;
@@ -4119,6 +4124,10 @@ static void test_event_mode(void) {
   user = code.at;
   put_be32(image, link, user);
   emit_load(&code, 3U, 0U);
+  (void)emit(&code, UINT32_C(0xe5823000)); /* STR r3, [r2]. */
+  (void)emit(&code, UINT32_C(0xe8820018)); /* STMIA r2, {r3, r4}. */
+  emit_mov(&code, 0U, 0U);
+  (void)emit(&code, UINT32_C(0xe5800000)); /* STR r0, [r0]: remap, last. */
   end = code.at;
   load_fixture(instance, image);
   (void)memset(&log, 0, sizeof(log));
@@ -4131,10 +4140,20 @@ static void test_event_mode(void) {
     uint32_t at = event->instruction_address;
     okay &= event->mode == (at < irq ? 0x13U : at < user ? 0x12U : 0x10U);
     reads += event->kind == MACHINE_EVENT_READ ? 1U : 0U;
+    if (event->kind == MACHINE_EVENT_WRITE) {
+      irq_writes += event->mode == 0x12U ? 1U : 0U;
+      user_writes += event->mode == 0x10U ? 1U : 0U;
+    }
   }
-  REQUIRE(okay && reads == 5U &&
+  REQUIRE(okay && reads == 6U &&
               count_kind(&log, MACHINE_EVENT_FETCH) == end / 4U,
           "fetch and data events carry the processor mode");
+  /* A single store and a two-word block store in each mode, and in user mode
+     the remapping store. */
+  REQUIRE(irq_writes == 3U && user_writes == 4U &&
+              count_kind(&log, MACHINE_EVENT_MAPPING) == 1U &&
+              find_event(&log, MACHINE_EVENT_MAPPING, 0U)->mode == 0x10U,
+          "write and mapping events carry the processor mode");
   free(image);
   machine_destroy(instance);
 }
