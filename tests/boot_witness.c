@@ -6356,6 +6356,79 @@ static void test_clio_revision(machine *instance, uint8_t *image) {
           "the CLIO revision cannot be written");
 }
 
+/* One access after r4 takes a ROM word: nonzero if it stops as unmapped at
+   the stage and leaves r4 alone. */
+static int access_stops(machine *instance, uint8_t *image, guest_op attempt,
+                        machine_stage stage) {
+  guest_op ops[2] = {{OP_LDR(4), 0x03000000U, 0U}, {0U, 0U, 0U}};
+  machine_stop stop;
+  ops[1] = attempt;
+  build_access_image(image, ops, COUNT_OF(ops));
+  load_fixture(instance, image);
+  return machine_advance(instance, 7U, NULL, NULL, &stop) ==
+             MACHINE_STATUS_DATA_UNMAPPED &&
+         stop.stage == stage && reg(instance, 4U) == 0xe59ff000U;
+}
+
+/* The card ID word below the Uncle word reads zero and takes no write. */
+static void test_clio_uncle_id(machine *instance, uint8_t *image) {
+  static const guest_op read[] = {
+      {OP_LDR(4), 0x03000000U, 0U},
+      {OP_LDR(4), 0x0340c000U, 0U},
+  };
+  static const guest_op uncle_bits[] = {
+      {OP_STR, 0x0340c004U, 0U},
+      {OP_LDR(4), 0x03000000U, 0U},
+      {OP_LDR(4), 0x0340c004U, 0U},
+  };
+  run_ops(instance, image, read, COUNT_OF(read));
+  REQUIRE(reg(instance, 4U) == 0U,
+          "0x0340c000 reads zero over a nonzero register");
+  /* A stored word would refuse the nonzero value too, but not zero. */
+  REQUIRE(access_stops(instance, image, (guest_op){OP_STR, 0x0340c000U, 0U},
+                       MACHINE_STAGE_DATA_WRITE),
+          "0x0340c000 refuses a word write of zero");
+  REQUIRE(word_at(instance, 0x0340c000U) == 0U,
+          "0x0340c000 reads zero after a refused write of zero");
+  REQUIRE(access_stops(instance, image, (guest_op){OP_STR, 0x0340c000U, 5U},
+                       MACHINE_STAGE_DATA_WRITE),
+          "0x0340c000 refuses a word write of a nonzero value");
+  REQUIRE(word_at(instance, 0x0340c000U) == 0U,
+          "0x0340c000 reads zero after a refused nonzero write");
+  REQUIRE(access_stops(instance, image,
+                       (guest_op){OP_LDRB(4), 0x0340c000U, 0U},
+                       MACHINE_STAGE_DATA_READ),
+          "0x0340c000 refuses a byte read");
+  REQUIRE(access_stops(instance, image, (guest_op){OP_STRB, 0x0340c000U, 3U},
+                       MACHINE_STAGE_DATA_WRITE),
+          "0x0340c000 refuses a byte write");
+  REQUIRE(word_at(instance, 0x0340c000U) == 0U,
+          "0x0340c000 reads zero after a refused byte write");
+  REQUIRE(access_stops(instance, image, (guest_op){OP_STM3, 0x0340c000U, 0U},
+                       MACHINE_STAGE_DATA_WRITE),
+          "0x0340c000 refuses a block store");
+  REQUIRE(access_stops(instance, image,
+                       (guest_op){OP_LDR(4), 0x0340bffcU, 0U},
+                       MACHINE_STAGE_DATA_READ),
+          "0x0340bffc, below 0x0340c000, refuses a load");
+  REQUIRE(access_stops(instance, image, (guest_op){OP_STR, 0x0340bffcU, 0U},
+                       MACHINE_STAGE_DATA_WRITE),
+          "0x0340bffc, below 0x0340c000, refuses a store");
+  REQUIRE(access_stops(instance, image,
+                       (guest_op){OP_LDR(4), 0x0340c008U, 0U},
+                       MACHINE_STAGE_DATA_READ),
+          "0x0340c008, above 0x0340c000, refuses a load");
+  REQUIRE(access_stops(instance, image, (guest_op){OP_STR, 0x0340c008U, 0U},
+                       MACHINE_STAGE_DATA_WRITE),
+          "0x0340c008, above 0x0340c000, refuses a store");
+  run_ops(instance, image, uncle_bits, COUNT_OF(uncle_bits));
+  REQUIRE(reg(instance, 4U) == 0U,
+          "0x0340c004, beside 0x0340c000, takes zero and reads it");
+  load_fixture(instance, image);
+  REQUIRE(word_at(instance, 0x0340c000U) == 0U,
+          "0x0340c000 reads zero after another load");
+}
+
 /* Every one of the 32 bits, alone on top of the three accepted ones. */
 static void test_mctl_bits(machine *instance, uint8_t *image) {
   unsigned bit;
@@ -6591,6 +6664,7 @@ static void test_stored_registers(void) {
   test_stored_lifetime(instance, image);
   test_stored_refusals(instance, image);
   test_clio_revision(instance, image);
+  test_clio_uncle_id(instance, image);
   test_mctl_bits(instance, image);
   test_timer_holds(instance, image);
   free(image);
