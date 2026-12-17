@@ -78,7 +78,17 @@ Data processing covers all sixteen operations:
 - Refused: a register-specified shift naming R15 in any field; a destination
   of R15 with the S bit set; `TST`, `TEQ`, `CMP` and `CMN` with the S bit
   clear or a nonzero destination field; `MOV` and `MVN` with a nonzero first
-  operand field; and the swap, halfword and long multiply encodings.
+  operand field; and the halfword and long multiply encodings.
+
+Single data swap covers the word form of `SWP`, following section 4.9 of the
+data sheet:
+
+- The word at Rn is read, Rm is written there and Rd takes the old word. Rd may
+  be the same register as Rm or Rn.
+- Refused: the byte form and R15 as any operand. An unaligned address stops as
+  it does for other word accesses.
+- A failed read or write stops with its bus diagnostic and leaves Rd unchanged.
+- The data sheet locks the pair; the model has no other bus master to exclude.
 
 Multiply covers `MUL` and `MLA`, with and without S:
 
@@ -350,13 +360,13 @@ The model has these open limits:
   No board was measured. SLTime has no timing effect.
 - Reads of the high part of the low overlay are refused. In the SVF range only
   the SPORT accesses above and the two refresh reads are accepted.
-- Supplied-firmware traces continue past operator task creation to the operator
-  task's first software interrupt and its return to user mode, and stop on a
-  word read of a device address the machine does not map. That shows the
-  addresses were reached, not that the kernel handler or the operator task
-  works or that any device matches a board.
+- Supplied-firmware traces continue past operator task creation and the
+  operator task's first software interrupt to a user-mode fetch of the address
+  where the RAM device creation returns, and stop on a word write to a device address the machine does not
+  map. That shows the addresses were reached, not that the kernel handler, the
+  operator task or the RAM driver works or that any device matches a board.
 - The store that triggers the remap is discarded.
-- Swap, `STM` with the S bit (the user-bank store) and the refused S-bit forms
+- Byte swap, `STM` with the S bit (the user-bank store) and the refused S-bit forms
   of `LDM` stop at decode. Software interrupt is the only exception modelled:
   data abort and FIQ are not entered, a failed access stops the machine, and no
   hardware interrupt is delivered.
@@ -375,6 +385,8 @@ they must not re-enter the same machine.
 These are word registers. Each refusal stops with the existing typed bus
 status and changes no register, memory or device state. Byte access and block
 stores are refused for all of them. Cold reset and a load zero the stored ones.
+A block load and an instruction fetch read these words as a word load does, so
+a branch to `0x0340c000` runs two zero words and stops at `0x0340c008`.
 
 | Address | Register | Accepted write | Read | Reset |
 | --- | --- | --- | --- | --- |
@@ -391,6 +403,7 @@ stores are refused for all of them. Cold reset and a load zero the stored ones.
 | `0x03400200` / `0x03400204` | Timer control 0 to 7, set / clear | any | the control bits, at both addresses | 0 |
 | `0x03400208` / `0x0340020c` | Timer control 8 to 15, set / clear | any | the control bits, at both addresses | 0 |
 | `0x03400220` | Timer slack | bits 9:0 | stored | 0 |
+| `0x0340c000` | FMV card ID word | none | 0 | fixed |
 | `0x0340c004` | FMV card Uncle word | 0 | 0 | 0 |
 
 A write to a set address turns on the bits that are one in the value. A write
@@ -405,6 +418,8 @@ These are assumptions that no board measurement supports:
 
 - Every stored word above resets to zero.
 - The CLIO revision is `0x02020000` on an FZ-1.
+- `0x0340c000` reads zero: no expansion card fitted; no board measured; whether
+  real hardware aborts or returns another value is not known.
 - `0x0340c004` reads zero. Whether real hardware aborts there is not known.
 - `0x03300020` needs zero writes only. Its write behavior is not known.
 - The field widths of CSysBits, the vertical interrupt line, the timer words
@@ -492,13 +507,15 @@ use this bounded procedure:
    and LF on every host, so it remains if the host alarm fires. The trace includes only fetch,
    remap, successful post-remap fetch, DRAM entry, kernel image, entry and C
    entry, operator creation, operator entry and operator code in user mode,
-   software interrupt vector and return, the
+   software interrupt vector and return, the RAM
+   device return, the
    processor mode on the checkpoint lines, faulting data address with its
    direction and width,
    the memory configuration value after a DRAM entry, guest-work and first-stop fields; it
    omits the local path and other registers. Lines that start with `private-`
    carry what comes from the image or describes it: a refused write value,
-   branch edges and one refused instruction word. They stay in the private
+   branch edges, returns from supervisor to user mode and one refused
+   instruction word. They stay in the private
    output and are never recorded.
    Keep the trace, timing, and digest output files private.
 
@@ -555,7 +572,7 @@ line gives the address of the last refused data access, its direction
 (`read` or `write`) and its width (`word`, `byte` or `block`), just before a
 `first-stop` in a data stage. Neither line carries instruction or data words.
 
-Three lines are private. After a `data-fault` line for a write,
+Four lines are private. After a `data-fault` line for a write,
 `private-value` gives the refused word or byte; for a block store it is the
 first refused word. After `kernel-c-entry`, `private-branch` gives the tick,
 source and target of the first non-sequential DRAM fetch made from each source
@@ -566,7 +583,9 @@ instruction word. A fetch from outside DRAM makes no line, and neither does the
 next DRAM fetch after it. `private-instruction` comes just before a
 `first-stop` in the decode stage when the last fetch was in user mode, or in any
 mode after `operator-create`. It carries that one instruction word, which is
-never recorded.
+never recorded. After `swi-return`, `private-return` gives the tick and address
+of each user-mode DRAM fetch whose previous fetch was in supervisor mode, at
+most 256 of them. It follows any `ram-device-return` line for the same fetch.
 
 A `kernel-image` line reports the first successful DRAM fetch of
 `0x00010000`, where the unpacked image starts. A `kernel-entry` line needs the
@@ -596,7 +615,8 @@ from static reading of where the kernel creates the operator task. The line is
 an address report: it does not show that a task was built.
 
 The `kernel-image`, `kernel-entry`, `kernel-c-entry`, `operator-create`,
-`operator-entry`, `operator-code`, `swi-vector` and `swi-return` lines end with
+`operator-entry`, `operator-code`, `swi-vector`, `swi-return` and
+`ram-device-return` lines end with
 `mode=`, the processor mode
 of the fetch in hexadecimal (`13` is supervisor, `10` is user). An
 `operator-entry` line reports the first successful user-mode DRAM fetch of
@@ -616,6 +636,15 @@ fetch of `0x00020a30` after `swi-vector`. That address comes from static
 reading. Each line prints at most once, and a fetch that misses a condition
 does not use up the line. They report fetches only: they do not show that the
 kernel handler works or did the right thing.
+
+A `ram-device-return` line reports the first fetch of `0x000210f0` that meets
+all four conditions: a successful DRAM fetch, in user mode, after `swi-return`,
+whose previous fetch was in supervisor mode. The address comes from static
+reading of where the RAM device's `CreateItem` software interrupt returns. The
+line shows a user-mode fetch of that address straight after supervisor mode. It
+does not show that this call returned: any other return from supervisor mode to
+the address, or an `MSR` to user mode in the instruction before it, meets the
+same conditions. Nor does it show a valid item or a working driver.
 
 The first-stop tick is the zero-based attempted instruction where a guest
 fault occurs. `guest-work attempted` is the total attempt count, including a

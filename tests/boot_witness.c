@@ -1585,7 +1585,9 @@ typedef enum kernel_variant {
   KERNEL_OPERATOR_SKIP,
   KERNEL_OPERATOR_EARLY,
   KERNEL_OPERATOR_TWICE,
-  KERNEL_SWI
+  KERNEL_SWI,
+  KERNEL_RAM_DEVICE,
+  KERNEL_RAM_DEVICE_NONE
 } kernel_variant;
 
 typedef struct kernel_patch {
@@ -1982,6 +1984,120 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
+  if (variant == KERNEL_RAM_DEVICE) {
+    /* The KERNEL_SWI chain up to the user fetch of 0x00020a30 that prints
+       swi-return. Then, in user mode: put a nonzero value in r3, load the word
+       at 0x0340c000 into it and stop early unless it is zero. Then two software
+       interrupts from 0x000210ec, handled by a bare return, so that each one
+       returns to 0x000210f0. r6 counts the returns. */
+    static const kernel_patch patches[] = {
+        {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
+        {0x00010108U, 0x00011928U},
+        {0x00000008U, 0xe1a0f007U}, /* MOV pc, r7. */
+        {0x00000100U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x108. */
+        {0x00000104U, 0xea007ffdU}, /* B 0x00020100. */
+        {0x00000108U, 0xe1b0f00eU}, /* MOVS pc, lr. */
+        {0x00000200U, 0xe92d4f00U}, /* STMDB sp!, {r8-fp, lr}. */
+        {0x00000204U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x20c. */
+        {0x00000208U, 0xea008208U}, /* B 0x00020a30. */
+        {0x0000020cU, 0xe28e5010U}, /* ADD r5, lr, #0x10: the stop. */
+        {0x00000210U, 0xe8fd8f00U}, /* LDMIA sp!, {r8-fp, pc}^. */
+        {0x00011928U, 0xe3a0da13U}, /* MOV sp, #0x13000. */
+        {0x0001192cU, 0xe28f7000U}, /* ADD r7, pc, #0: 0x11934. */
+        {0x00011930U, 0xe3a0f008U}, /* MOV pc, #8. */
+        {0x00011934U, 0xe3a07c01U}, /* MOV r7, #0x100. */
+        {0x00011938U, 0xe3a01010U}, /* MOV r1, #0x10. */
+        {0x0001193cU, 0xe169f001U}, /* MSR SPSR, r1. */
+        {0x00011940U, 0xe3a0e802U}, /* MOV lr, #0x20000. */
+        {0x00011944U, 0xe1b0f00eU}, /* MOVS pc, lr. */
+        {0x00020000U, 0xef000000U}, /* SWI, handled at 0x100. */
+        {0x00020004U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x2000c. */
+        {0x00020008U, 0xea00003cU}, /* B 0x00020100. */
+        {0x0002000cU, 0xe28f7000U}, /* ADD r7, pc, #0: 0x20014. */
+        {0x00020010U, 0xe3a0f008U}, /* MOV pc, #8. */
+        {0x00020014U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x2001c. */
+        {0x00020018U, 0xea000284U}, /* B 0x00020a30. */
+        {0x0002001cU, 0xe3a07c02U}, /* MOV r7, #0x200. */
+        {0x00020020U, 0xea000280U}, /* B 0x00020a28. */
+        {0x00020100U, 0xe1a0f005U}, /* MOV pc, r5. */
+        {0x00020a28U, 0xe3a06000U}, /* MOV r6, #0. */
+        {0x00020a2cU, 0xef000000U}, /* SWI, handled at 0x200. */
+        {0x00020a30U, 0xe1a0f005U}, /* MOV pc, r5. */
+        {0x00020a40U, 0xe2882a0cU}, /* ADD r2, r8, #0xc000. */
+        {0x00020a44U, 0xe3a03055U}, /* MOV r3, #0x55. */
+        {0x00020a48U, 0xe5923000U}, /* LDR r3, [r2]: 0x0340c000. */
+        {0x00020a4cU, 0xe3530000U}, /* CMP r3, #0. */
+        {0x00020a50U, 0x1a0001a9U}, /* BNE 0x000210fc. */
+        {0x00020a54U, 0xe3a07c03U}, /* MOV r7, #0x300. */
+        {0x00020a58U, 0xea0001a3U}, /* B 0x000210ec. */
+        {0x00000300U, 0xe1b0f00eU}, /* MOVS pc, lr. */
+        {0x000210ecU, 0xef000000U}, /* SWI, handled at 0x300. */
+        {0x000210f0U, 0xe2866001U}, /* ADD r6, r6, #1. */
+        {0x000210f4U, 0xe3560002U}, /* CMP r6, #2. */
+        {0x000210f8U, 0x3afffffbU}, /* BCC 0x000210ec. */
+        {0x000210fcU, 0xee000000U}, /* Stop. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
+  if (variant == KERNEL_RAM_DEVICE_NONE) {
+    /* Three visits of 0x000210f0 that each miss one condition of the return
+       line. The word there jumps to r5.
+       a. before swi-return: user mode returns to it from a software interrupt;
+       b. after swi-return: the handler at 0x400 branches to it in supervisor
+          mode, then returns elsewhere;
+       c. after swi-return: a user-mode branch. */
+    static const kernel_patch patches[] = {
+        {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
+        {0x00010108U, 0x00011928U},
+        {0x00000008U, 0xe1a0f007U}, /* MOV pc, r7. */
+        {0x00000100U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x108. */
+        {0x00000104U, 0xea007ffdU}, /* B 0x00020100. */
+        {0x00000108U, 0xe1b0f00eU}, /* MOVS pc, lr. */
+        {0x00000200U, 0xe92d4f00U}, /* STMDB sp!, {r8-fp, lr}. */
+        {0x00000204U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x20c. */
+        {0x00000208U, 0xea008208U}, /* B 0x00020a30. */
+        {0x0000020cU, 0xe28e5010U}, /* ADD r5, lr, #0x10: the stop. */
+        {0x00000210U, 0xe8fd8f00U}, /* LDMIA sp!, {r8-fp, pc}^. */
+        {0x00011928U, 0xe3a0da13U}, /* MOV sp, #0x13000. */
+        {0x0001192cU, 0xe28f7000U}, /* ADD r7, pc, #0: 0x11934. */
+        {0x00011930U, 0xe3a0f008U}, /* MOV pc, #8. */
+        {0x00011934U, 0xe3a07c01U}, /* MOV r7, #0x100. */
+        {0x00011938U, 0xe3a01010U}, /* MOV r1, #0x10. */
+        {0x0001193cU, 0xe169f001U}, /* MSR SPSR, r1. */
+        {0x00011940U, 0xe3a0e802U}, /* MOV lr, #0x20000. */
+        {0x00011944U, 0xe1b0f00eU}, /* MOVS pc, lr. */
+        {0x00020000U, 0xef000000U}, /* SWI, handled at 0x100. */
+        {0x00020004U, 0xea0001fdU}, /* B 0x00020800. */
+        {0x00020800U, 0xe3a07c03U}, /* MOV r7, #0x300. */
+        {0x00020804U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x2080c. */
+        {0x00020808U, 0xea000237U}, /* B 0x000210ec: visit a. */
+        {0x0002080cU, 0xe3a05802U}, /* MOV r5, #0x20000. */
+        {0x00020810U, 0xe285500cU}, /* ADD r5, r5, #0xc. */
+        {0x00020814U, 0xeafffe39U}, /* B 0x00020100. */
+        {0x0002000cU, 0xe28f7000U}, /* ADD r7, pc, #0: 0x20014. */
+        {0x00020010U, 0xe3a0f008U}, /* MOV pc, #8. */
+        {0x00020014U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x2001c. */
+        {0x00020018U, 0xea000284U}, /* B 0x00020a30. */
+        {0x0002001cU, 0xe3a07c02U}, /* MOV r7, #0x200. */
+        {0x00020020U, 0xea000280U}, /* B 0x00020a28. */
+        {0x00020100U, 0xe1a0f005U}, /* MOV pc, r5. */
+        {0x00020a28U, 0xe3a06000U}, /* MOV r6, #0. */
+        {0x00020a2cU, 0xef000000U}, /* SWI, handled at 0x200. */
+        {0x00020a30U, 0xe1a0f005U}, /* MOV pc, r5. */
+        {0x00000300U, 0xe1b0f00eU}, /* MOVS pc, lr. */
+        {0x000210ecU, 0xef000000U}, /* SWI, handled at 0x300. */
+        {0x000210f0U, 0xe1a0f005U}, /* MOV pc, r5. */
+        {0x00020a40U, 0xe3a07b01U}, /* MOV r7, #0x400. */
+        {0x00020a44U, 0xef000000U}, /* SWI, handled at 0x400. */
+        {0x00020a48U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x20a50. */
+        {0x00020a4cU, 0xea0001a7U}, /* B 0x000210f0: visit c. */
+        {0x00020a50U, 0xee000000U}, /* Stop. */
+        {0x00000400U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x408. */
+        {0x00000404U, 0xea008339U}, /* B 0x000210f0: visit b. */
+        {0x00000408U, 0xe1b0f00eU}, /* MOVS pc, lr. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
   put_be32(image, 0xc0U, UINT32_C(0xe1a00000)); /* MOV r0, r0. */
   put_be32(image, 0xc4U, header_exit);
   put_be32(image, 0xc8U, UINT32_C(0x0001000c));
@@ -2077,17 +2193,61 @@ static void test_operator_path(void) {
   machine_destroy(instance);
 }
 
+/* The guest's own view of its mode changes, independent of the tracer: every
+   DRAM fetch in user mode that follows a supervisor fetch, and every DRAM
+   fetch of 0x000210f0 in user or supervisor mode. */
+#define RETURN_LOG 8U
+
+typedef struct return_log {
+  uint32_t last_mode;
+  size_t count;
+  uint64_t tick[RETURN_LOG];
+  uint32_t address[RETURN_LOG];
+  size_t ram_count;
+  uint64_t ram_tick[RETURN_LOG];
+  size_t svc_count;
+  uint64_t svc_tick[RETURN_LOG];
+  uint32_t svc_previous_mode[RETURN_LOG];
+} return_log;
+
+static void observe_returns(void *context, const machine_event *event) {
+  return_log *log = (return_log *)context;
+  if (event->kind != MACHINE_EVENT_FETCH) {
+    return;
+  }
+  if (event->fetch_from_dram && event->mode == 0x10U) {
+    if (log->last_mode == 0x13U && log->count < RETURN_LOG) {
+      log->tick[log->count] = event->tick;
+      log->address[log->count] = event->address;
+      log->count += 1U;
+    }
+    if (event->address == UINT32_C(0x000210f0) &&
+        log->ram_count < RETURN_LOG) {
+      log->ram_tick[log->ram_count] = event->tick;
+      log->ram_count += 1U;
+    }
+  }
+  if (event->fetch_from_dram && event->mode == 0x13U &&
+      event->address == UINT32_C(0x000210f0) && log->svc_count < RETURN_LOG) {
+    log->svc_tick[log->svc_count] = event->tick;
+    log->svc_previous_mode[log->svc_count] = log->last_mode;
+    log->svc_count += 1U;
+  }
+  log->last_mode = event->mode;
+}
+
 static void test_software_interrupt_path(void) {
   machine *instance;
   uint8_t *image;
   machine_stop stop;
+  return_log log = {0};
 
   if (!open_fixture(&instance, &image)) {
     return;
   }
   build_kernel_image(image, KERNEL_SWI);
   load_fixture(instance, image);
-  REQUIRE(machine_advance(instance, 10000U, NULL, NULL, &stop) ==
+  REQUIRE(machine_advance(instance, 10000U, observe_returns, &log, &stop) ==
                   MACHINE_STATUS_UNSUPPORTED &&
               stop.stage == MACHINE_STAGE_DECODE && stop.tick == 8119U &&
               stop.cpu_address == UINT32_C(0x00020a4c),
@@ -2103,6 +2263,72 @@ static void test_software_interrupt_path(void) {
                   UINT32_C(0x03400000) &&
               word_at(instance, UINT32_C(0x00012ffc)) == UINT32_C(0x00020a30),
           "the handler pushed the shared register and its link");
+  /* Three returns up to swi-return, then the second one to 0x00020a30. */
+  REQUIRE(log.count == 4U && log.tick[0] == 8077U && log.tick[1] == 8083U &&
+              log.tick[2] == 8103U && log.tick[3] == 8115U &&
+              log.address[3] == UINT32_C(0x00020a30),
+          "the interrupt guest returns once more after swi-return");
+  free(image);
+  machine_destroy(instance);
+}
+
+static void test_ram_device_path(void) {
+  machine *instance;
+  uint8_t *image;
+  machine_stop stop;
+  return_log log = {0};
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  build_kernel_image(image, KERNEL_RAM_DEVICE);
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 10000U, observe_returns, &log, &stop) ==
+                  MACHINE_STATUS_UNSUPPORTED &&
+              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 8150U &&
+              stop.cpu_address == UINT32_C(0x000210fc),
+          "the RAM device guest reaches its stop word");
+  REQUIRE(reg(instance, 3U) == 0U, "the word at 0x0340c000 reads zero");
+  REQUIRE(reg(instance, 6U) == 2U, "the RAM device guest returns twice");
+  REQUIRE(log.ram_count == 2U && log.ram_tick[0] == 8141U &&
+              log.ram_tick[1] == 8147U,
+          "user mode fetches 0x000210f0 twice");
+  REQUIRE(log.count == 5U && log.tick[2] == 8130U && log.tick[3] == 8141U &&
+              log.address[3] == UINT32_C(0x000210f0) && log.tick[4] == 8147U &&
+              log.address[4] == UINT32_C(0x000210f0),
+          "both returns after swi-return go to 0x000210f0");
+  free(image);
+  machine_destroy(instance);
+}
+
+static void test_ram_device_none_path(void) {
+  machine *instance;
+  uint8_t *image;
+  machine_stop stop;
+  return_log log = {0};
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  build_kernel_image(image, KERNEL_RAM_DEVICE_NONE);
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 10000U, observe_returns, &log, &stop) ==
+                  MACHINE_STATUS_UNSUPPORTED &&
+              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 8159U &&
+              stop.cpu_address == UINT32_C(0x00020a50),
+          "the near-miss guest reaches its stop word");
+  REQUIRE(log.ram_count == 2U && log.ram_tick[0] == 8126U &&
+              log.ram_tick[1] == 8158U,
+          "user mode fetches 0x000210f0 before swi-return and by a branch");
+  /* Only the user-mode condition keeps this visit from printing the line. */
+  REQUIRE(log.svc_count == 1U && log.svc_tick[0] == 8154U &&
+              log.svc_previous_mode[0] == 0x13U,
+          "supervisor mode fetches 0x000210f0 once, after supervisor mode");
+  REQUIRE(log.count == 5U && log.tick[2] == 8126U &&
+              log.address[2] == UINT32_C(0x000210f0) && log.tick[3] == 8148U &&
+              log.tick[4] == 8156U &&
+              log.address[4] == UINT32_C(0x00020a48),
+          "one return follows swi-return and goes elsewhere");
   free(image);
   machine_destroy(instance);
 }
@@ -3196,7 +3422,7 @@ static void test_pc_writes_and_refusals(machine *instance, uint8_t *image) {
       0xe080f211U, 0xe08f4211U, 0xe080421fU, 0xe0804f11U, /* R15 shifts. */
       0xe1b0f001U, 0xe25ef004U, 0xe3b0f000U, /* S with Rd of 15. */
       0xe1004001U, 0xe3204001U, 0xe1404001U, 0xe1604001U, /* S clear. */
-      0xe0040294U, 0xe1004091U, 0xe1d040b0U, 0xe0004ff1U, /* Bits 7 and 4. */
+      0xe0040294U, 0xe1404091U, 0xe1d040b0U, 0xe0004ff1U, /* Bits 7 and 4. */
       0xe1104001U, 0xe1304001U, 0xe1504001U, 0xe1704001U, /* Compare Rd. */
       0xe3504001U,
       0xe1a14001U, 0xe1e14001U, 0xe3a14001U, /* Move with Rn. */
@@ -3334,7 +3560,7 @@ static void test_refused_multiplies(machine *instance, uint8_t *image) {
       0xe024f291U, 0xe034f291U, /* MLA with Rn of 15. */
       0xe0840291U, 0xe0940291U, /* Long multiply. */
       0xe0440291U, 0xe0540291U, /* Bit 22. */
-      0xe1004091U,              /* Swap. */
+      0xe1404091U,              /* Byte swap. */
       0xe00402b1U, 0xe00402d1U, 0xe00402f1U, /* Halfword spaces. */
   };
   size_t index;
@@ -3360,6 +3586,143 @@ static void test_multiply(void) {
   }
   test_multiply_results(instance, image);
   test_refused_multiplies(instance, image);
+  free(image);
+  machine_destroy(instance);
+}
+
+/* Word SWP with Rn=r0, or r2 where the row says so. r1 holds the value to
+   store and SWAP_OLD is at SWAP_AT before the swap. */
+#define SWAP_AT UINT32_C(0x00200100)
+#define SWAP_OLD UINT32_C(0x11223344)
+#define SWAP_NEW UINT32_C(0xaabbccdd)
+
+static void build_swap(program *code, uint8_t *image, uint32_t address,
+                       uint32_t flags) {
+  start_program(code, image);
+  emit_load(code, 0U, SWAP_AT);
+  emit_load(code, 1U, SWAP_OLD);
+  (void)emit(code, UINT32_C(0xe5801000)); /* STR r1, [r0]. */
+  emit_load(code, 0U, address);
+  emit_load(code, 2U, address);
+  emit_load(code, 1U, SWAP_NEW);
+  emit_mov(code, 4U, 0x5aU);
+  emit_load(code, 5U, flags);
+  (void)emit(code, UINT32_C(0xe128f005)); /* MSR CPSR_f, r5. */
+}
+
+static void test_swap_results(machine *instance, uint8_t *image) {
+  static const struct {
+    uint32_t word;
+    unsigned destination;
+    uint32_t stored;
+  } rows[] = {
+      {0xe1004091U, 4U, SWAP_NEW}, /* Distinct registers. */
+      {0xe1022091U, 2U, SWAP_NEW}, /* Rd is the base. */
+      {0xe1001091U, 1U, SWAP_NEW}, /* Rd is the source. */
+      {0xe1004090U, 4U, SWAP_AT},  /* Rm is the base. */
+  };
+  size_t index;
+  for (index = 0U; index < COUNT_OF(rows); index += 1U) {
+    program code;
+    uint32_t expected[5];
+    machine_stop stop;
+    event_log log;
+    unsigned number;
+    int okay;
+    build_swap(&code, image, SWAP_AT, 0xf0000000U);
+    (void)emit(&code, rows[index].word);
+    load_fixture(instance, image);
+    run_to(instance, code.at - 4U);
+    for (number = 0U; number < 5U; number += 1U) {
+      expected[number] = reg(instance, number);
+    }
+    expected[rows[index].destination] = SWAP_OLD;
+    (void)memset(&log, 0, sizeof(log));
+    okay = machine_advance(instance, 1U, observe, &log, &stop) ==
+               MACHINE_STATUS_BUDGET &&
+           stop.cpu_address == code.at &&
+           count_kind(&log, MACHINE_EVENT_READ) == 1U &&
+           count_kind(&log, MACHINE_EVENT_WRITE) == 1U &&
+           word_at(instance, SWAP_AT) == rows[index].stored;
+    for (number = 0U; number < 5U; number += 1U) {
+      okay &= reg(instance, number) == expected[number];
+    }
+    if (!okay) {
+      (void)fprintf(stderr, "swap word %08x\n", (unsigned)rows[index].word);
+      REQUIRE(0, "a word swap exchanges a register with memory");
+    }
+  }
+}
+
+static void test_refused_swaps(machine *instance, uint8_t *image) {
+  static const uint32_t refused[] = {
+      0xe1404091U,              /* Byte swap. */
+      0xe100f091U,              /* Rd of 15. */
+      0xe100409fU,              /* Rm of 15. */
+      0xe10f4091U,              /* Rn of 15. */
+      0xe1004191U,              /* Bits 11:8 set. */
+      0xe1104091U, 0xe1204091U, /* Bits 20 and 21. */
+  };
+  static const struct {
+    uint32_t address;
+    machine_status status;
+    machine_stage stage;
+  } failed[] = {
+      {0x00700000U, MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_READ},
+      {SWAP_AT + 2U, MACHINE_STATUS_DATA_UNALIGNED, MACHINE_STAGE_DATA_READ},
+      {0x03000000U, MACHINE_STATUS_READ_ONLY, MACHINE_STAGE_DATA_WRITE},
+      /* The assumed zero word reads but takes no write. */
+      {0x0340c000U, MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_WRITE},
+  };
+  program code;
+  machine_stop stop;
+  event_log log;
+  size_t index;
+  for (index = 0U; index < COUNT_OF(refused); index += 1U) {
+    build_swap(&code, image, SWAP_AT, 0U);
+    (void)emit(&code, refused[index]);
+    load_fixture(instance, image);
+    require_refused(instance, code.at - 4U, refused[index]);
+    REQUIRE(word_at(instance, SWAP_AT) == SWAP_OLD,
+            "a refused swap word stores nothing");
+  }
+  for (index = 0U; index < COUNT_OF(failed); index += 1U) {
+    build_swap(&code, image, failed[index].address, 0U);
+    (void)emit(&code, UINT32_C(0xe1004091));
+    load_fixture(instance, image);
+    run_to(instance, code.at - 4U);
+    if (machine_advance(instance, 1U, NULL, NULL, &stop) !=
+            failed[index].status ||
+        stop.stage != failed[index].stage || reg(instance, 4U) != 0x5aU ||
+        reg(instance, 15U) != code.at - 4U ||
+        word_at(instance, SWAP_AT) != SWAP_OLD) {
+      (void)fprintf(stderr, "swap address %08x\n",
+                    (unsigned)failed[index].address);
+      REQUIRE(0, "a failed swap has its typed stop and changes nothing");
+    }
+  }
+  build_swap(&code, image, SWAP_AT, 0U);
+  (void)emit(&code, UINT32_C(0x01004091)); /* SWPEQ with Z clear. */
+  load_fixture(instance, image);
+  run_to(instance, code.at - 4U);
+  (void)memset(&log, 0, sizeof(log));
+  REQUIRE(machine_advance(instance, 1U, observe, &log, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              count_kind(&log, MACHINE_EVENT_READ) == 0U &&
+              count_kind(&log, MACHINE_EVENT_WRITE) == 0U &&
+              reg(instance, 4U) == 0x5aU &&
+              word_at(instance, SWAP_AT) == SWAP_OLD,
+          "a skipped swap touches no bus");
+}
+
+static void test_swap(void) {
+  machine *instance;
+  uint8_t *image;
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  test_swap_results(instance, image);
+  test_refused_swaps(instance, image);
   free(image);
   machine_destroy(instance);
 }
@@ -5557,6 +5920,7 @@ static void test_memory_configuration(void) {
 #define OP_FILL UINT32_C(0xffffffff)
 #define OP_STM3 UINT32_C(0xe8820038) /* STMIA r2, {r3-r5}. */
 #define OP_LDM3 UINT32_C(0xe8920038) /* LDMIA r2, {r3-r5}. */
+#define OP_LDM2 UINT32_C(0xe8920018) /* LDMIA r2, {r3, r4}. */
 #define OP_JUMP UINT32_C(0xe1a0f002) /* MOV pc, r2. */
 #define SESSION_BUDGET UINT64_C(100000)
 #define HDELAY UINT32_C(0x03400080)
@@ -6191,7 +6555,7 @@ static void test_stored_refusals(machine *instance, uint8_t *image) {
   static const uint32_t neighbours[] = {
       0x0330001cU, 0x03300024U, 0x03400008U, 0x03400050U, 0x03400060U,
       0x03400064U, 0x03400070U, 0x034000fcU, 0x03400180U, 0x03400210U,
-      0x03400224U, 0x0340c000U, 0x0340c008U,
+      0x03400224U, 0x0340bffcU, 0x0340c008U,
   };
   static const uint32_t singles[] = {
       0x03300020U, 0x03400000U, 0x03400004U,
@@ -6239,6 +6603,88 @@ static void test_clio_revision(machine *instance, uint8_t *image) {
                      MACHINE_STAGE_DATA_WRITE);
   REQUIRE(word_at(instance, 0x03400000U) == 0x02020000U,
           "the CLIO revision cannot be written");
+}
+
+/* One access after r4 takes a ROM word: nonzero if it stops as unmapped at
+   the stage and leaves r4 alone. */
+static int access_stops(machine *instance, uint8_t *image, guest_op attempt,
+                        machine_stage stage) {
+  guest_op ops[2] = {{OP_LDR(4), 0x03000000U, 0U}, {0U, 0U, 0U}};
+  machine_stop stop;
+  ops[1] = attempt;
+  build_access_image(image, ops, COUNT_OF(ops));
+  load_fixture(instance, image);
+  return machine_advance(instance, 7U, NULL, NULL, &stop) ==
+             MACHINE_STATUS_DATA_UNMAPPED &&
+         stop.stage == stage && reg(instance, 4U) == 0xe59ff000U;
+}
+
+/* The card ID word below the Uncle word reads zero and takes no write. */
+static void test_clio_uncle_id(machine *instance, uint8_t *image) {
+  static const guest_op read[] = {
+      {OP_LDR(4), 0x03000000U, 0U},
+      {OP_LDR(4), 0x0340c000U, 0U},
+  };
+  static const guest_op block[] = {
+      {OP_LDR(4), 0x03000000U, 0U},
+      {OP_LDM2, 0x0340c000U, 0x55U},
+  };
+  static const guest_op branch[] = {{OP_JUMP, 0x0340c000U, 0U}};
+  machine_stop stop;
+  static const guest_op uncle_bits[] = {
+      {OP_STR, 0x0340c004U, 0U},
+      {OP_LDR(4), 0x03000000U, 0U},
+      {OP_LDR(4), 0x0340c004U, 0U},
+  };
+  run_ops(instance, image, read, COUNT_OF(read));
+  REQUIRE(reg(instance, 4U) == 0U,
+          "0x0340c000 reads zero over a nonzero register");
+  /* A stored word would refuse the nonzero value too, but not zero. */
+  REQUIRE(access_stops(instance, image, (guest_op){OP_STR, 0x0340c000U, 0U},
+                       MACHINE_STAGE_DATA_WRITE),
+          "0x0340c000 refuses a word write of zero");
+  REQUIRE(access_stops(instance, image, (guest_op){OP_STR, 0x0340c000U, 5U},
+                       MACHINE_STAGE_DATA_WRITE),
+          "0x0340c000 refuses a word write of a nonzero value");
+  REQUIRE(access_stops(instance, image,
+                       (guest_op){OP_LDRB(4), 0x0340c000U, 0U},
+                       MACHINE_STAGE_DATA_READ),
+          "0x0340c000 refuses a byte read");
+  REQUIRE(access_stops(instance, image, (guest_op){OP_STRB, 0x0340c000U, 3U},
+                       MACHINE_STAGE_DATA_WRITE),
+          "0x0340c000 refuses a byte write");
+  REQUIRE(access_stops(instance, image, (guest_op){OP_STM3, 0x0340c000U, 0U},
+                       MACHINE_STAGE_DATA_WRITE),
+          "0x0340c000 refuses a block store");
+  run_ops(instance, image, block, COUNT_OF(block));
+  REQUIRE(reg(instance, 3U) == 0U && reg(instance, 4U) == 0U,
+          "a block load reads zero from 0x0340c000 and 0x0340c004");
+  /* Device words are fetched like any word: two zero words run, and the
+     fetch past them stops. */
+  build_access_image(image, branch, COUNT_OF(branch));
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 16U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_FETCH_UNMAPPED &&
+              stop.stage == MACHINE_STAGE_FETCH && stop.tick == 6U &&
+              stop.cpu_address == UINT32_C(0x0340c008),
+          "a branch to 0x0340c000 runs on and stops at 0x0340c008");
+  REQUIRE(access_stops(instance, image,
+                       (guest_op){OP_LDR(4), 0x0340bffcU, 0U},
+                       MACHINE_STAGE_DATA_READ),
+          "0x0340bffc, below 0x0340c000, refuses a load");
+  REQUIRE(access_stops(instance, image, (guest_op){OP_STR, 0x0340bffcU, 0U},
+                       MACHINE_STAGE_DATA_WRITE),
+          "0x0340bffc, below 0x0340c000, refuses a store");
+  REQUIRE(access_stops(instance, image,
+                       (guest_op){OP_LDR(4), 0x0340c008U, 0U},
+                       MACHINE_STAGE_DATA_READ),
+          "0x0340c008, above 0x0340c000, refuses a load");
+  REQUIRE(access_stops(instance, image, (guest_op){OP_STR, 0x0340c008U, 0U},
+                       MACHINE_STAGE_DATA_WRITE),
+          "0x0340c008, above 0x0340c000, refuses a store");
+  run_ops(instance, image, uncle_bits, COUNT_OF(uncle_bits));
+  REQUIRE(reg(instance, 4U) == 0U,
+          "0x0340c004, beside 0x0340c000, takes zero and reads it");
 }
 
 /* Every one of the 32 bits, alone on top of the three accepted ones. */
@@ -6476,6 +6922,7 @@ static void test_stored_registers(void) {
   test_stored_lifetime(instance, image);
   test_stored_refusals(instance, image);
   test_clio_revision(instance, image);
+  test_clio_uncle_id(instance, image);
   test_mctl_bits(instance, image);
   test_timer_holds(instance, image);
   free(image);
@@ -7083,6 +7530,15 @@ int main(int argc, char **argv) {
     return export_kernel_fixture(argv[2], KERNEL_SWI) ? EXIT_SUCCESS
                                                       : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-ram-device") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_RAM_DEVICE) ? EXIT_SUCCESS
+                                                             : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-ram-device-none") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_RAM_DEVICE_NONE)
+               ? EXIT_SUCCESS
+               : EXIT_FAILURE;
+  }
   if (argc == 3 && strcmp(argv[1], "--write-kernel-c-bounds") == 0) {
     return export_kernel_fixture(argv[2], KERNEL_C_BOUNDS) ? EXIT_SUCCESS
                                                            : EXIT_FAILURE;
@@ -7112,6 +7568,8 @@ int main(int argc, char **argv) {
                   "--write-kernel-operator-skip PATH|"
                   "--write-kernel-operator-early PATH|"
                   "--write-kernel-swi PATH|"
+                  "--write-kernel-ram-device PATH|"
+                  "--write-kernel-ram-device-none PATH|"
                   "--write-fault-read PATH|"
                   "--write-fault-byte PATH|--write-fault-block PATH]\n");
     return EXIT_FAILURE;
@@ -7165,6 +7623,8 @@ int main(int argc, char **argv) {
   test_kernel_create_path();
   test_operator_path();
   test_software_interrupt_path();
+  test_ram_device_path();
+  test_ram_device_none_path();
   test_user_bank_load();
   test_software_interrupt();
   test_event_mode();
@@ -7175,6 +7635,7 @@ int main(int argc, char **argv) {
   test_condition_field();
   test_data_processing();
   test_multiply();
+  test_swap();
   test_single_transfer();
   test_dram_entry_guest();
   test_block_transfer();

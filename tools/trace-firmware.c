@@ -31,6 +31,11 @@
 #define TRACE_SWI_VECTOR UINT32_C(0x00000008)
 #define TRACE_SWI_RETURN UINT32_C(0x00020a30)
 #define TRACE_SUPERVISOR_MODE UINT32_C(0x13)
+/* Where the RAM device's software interrupt returns. The address is from static
+   reading and is unobserved. */
+#define TRACE_RAM_DEVICE_RETURN UINT32_C(0x000210f0)
+/* How many returns from supervisor to user mode after swi-return are listed. */
+#define TRACE_PRIVATE_RETURN_LIMIT 256U
 /* Branch edges are kept for the first 64 KiB of the unpacked image, one per
    source word. */
 #define TRACE_BRANCH_END (TRACE_KERNEL_IMAGE + UINT32_C(0x00010000))
@@ -54,6 +59,8 @@ typedef struct trace_state {
   int operator_code_seen;
   int swi_vector_seen;
   int swi_return_seen;
+  int ram_return_seen;
+  unsigned private_returns;
   uint32_t last_fetch_value;
   uint32_t last_fetch_mode;
   /* The last fetch from the C entry on, or 0 if it was not from DRAM. */
@@ -123,6 +130,7 @@ static void trace_branch(trace_state *state, const machine_event *event) {
 static void trace_kernel(trace_state *state, const machine_event *event) {
   int from_dram;
   int c_entry_before = state->kernel_c_entry_seen;
+  int swi_return_before = state->swi_return_seen;
   if (event->kind != MACHINE_EVENT_FETCH) {
     return;
   }
@@ -187,6 +195,28 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
     (void)printf("swi-return tick=%" PRIu64 " address=%08" PRIx32
                  " mode=%02" PRIx32 "\n",
                  event->tick, event->address, event->mode);
+  }
+  /* last_fetch_mode still holds the previous fetch here. The line means a
+     user-mode fetch of the address straight after supervisor mode, no more: it
+     does not show which call, if any, returned there, or with what value. A
+     supervisor MSR that falls through into user mode meets it too. */
+  if (swi_return_before && !state->ram_return_seen &&
+      event->mode == TRACE_USER_MODE &&
+      state->last_fetch_mode == TRACE_SUPERVISOR_MODE &&
+      event->address == TRACE_RAM_DEVICE_RETURN) {
+    state->ram_return_seen = 1;
+    (void)printf("ram-device-return tick=%" PRIu64 " address=%08" PRIx32
+                 " mode=%02" PRIx32 "\n",
+                 event->tick, event->address, event->mode);
+  }
+  /* Where the other returns go, so that a wrong static address shows its
+     replacement. The line is private: it describes the image's code. */
+  if (swi_return_before && event->mode == TRACE_USER_MODE &&
+      state->last_fetch_mode == TRACE_SUPERVISOR_MODE &&
+      state->private_returns < TRACE_PRIVATE_RETURN_LIMIT) {
+    state->private_returns += 1U;
+    (void)printf("private-return tick=%" PRIu64 " address=%08" PRIx32 "\n",
+                 event->tick, event->address);
   }
   if (event->address == TRACE_KERNEL_IMAGE) {
     if (!state->kernel_image_seen) {
