@@ -1105,6 +1105,21 @@ case "$mode" in
     ASAN_OPTIONS=halt_on_error=1 \
       UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
       "$task_dir/sector_witness-sanitized"
+    # The preview core and its ABI test, for the held frame, silence and
+    # admission paths that only the adapter has.
+    # shellcheck disable=SC2086
+    "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
+      -fsanitize=address,undefined -fPIC -shared src/machine.c \
+      src/libretro_preview.c -o "$task_dir/preview-sanitized.so"
+    # shellcheck disable=SC2086
+    "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
+      -fsanitize=address,undefined tests/libretro_preview_abi.c -ldl \
+      -o "$task_dir/preview-abi-sanitized"
+    "$task_dir/play_witness" --write-fixture "$task_dir/preview.td3diag"
+    ASAN_OPTIONS=halt_on_error=1 \
+      UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+      "$task_dir/preview-abi-sanitized" "$task_dir/preview-sanitized.so" \
+      "$task_dir/preview.td3diag"
 
     # Static analysis runs on the core and all host-side consumers. Analyzer
     # reports are confined to the task-owned temporary directory.
