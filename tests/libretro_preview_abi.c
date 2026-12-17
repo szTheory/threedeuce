@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "../fixtures/stock_image.h"
 #include "../third_party/libretro/libretro.h"
 
 #include <dlfcn.h>
@@ -96,6 +97,8 @@ static int reject_pixel_format;
 static int controller_pressed;
 static int input_polled;
 static int return_short_audio_batch;
+static uint32_t last_frame[(size_t)EXPECTED_FRAME_WIDTH *
+                          (size_t)EXPECTED_FRAME_HEIGHT];
 static char captured_logs[8192];
 static size_t captured_logs_length;
 
@@ -185,6 +188,7 @@ static void RETRO_CALLCONV video_refresh(const void *data, unsigned width,
     seen.black_right[frame_index] = row0[(size_t)32] & UINT32_C(0x00ffffff);
     seen.black_below[frame_index] = row1[0] & UINT32_C(0x00ffffff);
   }
+  (void)memcpy(last_frame, data, sizeof(last_frame));
   seen.frame_audio_totals[frame_index] = seen.audio_frames;
   seen.frames += (size_t)1;
 }
@@ -714,6 +718,87 @@ static void check_short_batch_consumption(const char *fixture_path) {
   api.unload_game();
 }
 
+static uint8_t *build_stock(const stock_image_options *options) {
+  uint8_t *bytes = (uint8_t *)malloc(STOCK_IMAGE_SIZE);
+  if (bytes != NULL) {
+    stock_image_build(bytes, STOCK_IMAGE_SIZE, options);
+  }
+  return bytes;
+}
+
+/* setting is the opt-in variable's value, or NULL to leave it unset. */
+static bool load_bytes(const uint8_t *bytes, size_t size, const char *setting) {
+  struct retro_game_info game;
+  bool loaded;
+  game.path = NULL;
+  game.data = bytes;
+  game.size = size;
+  game.meta = NULL;
+  if (setting != NULL && setenv("THREEDEUCE_PREVIEW_STOCK", setting, 1) != 0) {
+    return false;
+  }
+  loaded = api.load_game(&game);
+  (void)unsetenv("THREEDEUCE_PREVIEW_STOCK");
+  return loaded;
+}
+
+/* The authored stock-form picture, by its five marked pixels and one colour
+   everywhere else. */
+static int stock_picture_shown(void) {
+  static const struct {
+    size_t x;
+    size_t y;
+    uint32_t colour;
+  } marks[] = {{0U, 0U, UINT32_C(0xff17f524)},
+               {1U, 0U, UINT32_C(0xff2ce645)},
+               {0U, 1U, UINT32_C(0xff41d766)},
+               {0U, 2U, UINT32_C(0xff56c887)},
+               {319U, 239U, UINT32_C(0xffe96942)}};
+  size_t x;
+  size_t y;
+  size_t mark;
+  for (y = (size_t)0; y < (size_t)EXPECTED_FRAME_HEIGHT; y += (size_t)1) {
+    for (x = (size_t)0; x < (size_t)EXPECTED_FRAME_WIDTH; x += (size_t)1) {
+      uint32_t expected = UINT32_C(0xff10ff03);
+      for (mark = (size_t)0; mark < sizeof(marks) / sizeof(marks[0]);
+           mark += (size_t)1) {
+        if (marks[mark].x == x && marks[mark].y == y) {
+          expected = marks[mark].colour;
+        }
+      }
+      if (last_frame[y * (size_t)EXPECTED_FRAME_WIDTH + x] != expected) {
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static void check_stock_form(void) {
+  stock_image_options options = stock_image_default_options();
+  uint8_t *bytes = build_stock(&options);
+  if (bytes == NULL) {
+    REQUIRE(0, "stock-form guest allocation");
+    return;
+  }
+  api.unload_game();
+  captured_logs_length = (size_t)0;
+  captured_logs[0] = '\0';
+  REQUIRE(!load_bytes(bytes, STOCK_IMAGE_SIZE, NULL),
+          "1 MiB content refused without the opt-in");
+  REQUIRE(strstr(captured_logs, "THREEDEUCE_ADMISSION invalid-length") != NULL,
+          "1 MiB refusal without the opt-in names the length");
+  REQUIRE(load_bytes(bytes, STOCK_IMAGE_SIZE, "1"),
+          "1 MiB content admitted with the opt-in");
+  clear_observations();
+  api.run();
+  REQUIRE(seen.frames == (size_t)1 && seen.bad_video == 0U &&
+              stock_picture_shown(),
+          "stock-form list draws the authored picture");
+  api.unload_game();
+  (void)free(bytes);
+}
+
 int main(int argc, char **argv) {
   void *module;
   int active_session_ready;
@@ -730,6 +815,10 @@ int main(int argc, char **argv) {
     (void)dlclose(module);
     return 1;
   }
+  if (unsetenv("THREEDEUCE_PREVIEW_STOCK") != 0) {
+    (void)fprintf(stderr, "environment could not be cleared\n");
+    return 1;
+  }
   api.set_environment(environment);
   api.set_video(video_refresh);
   api.set_audio(audio_sample);
@@ -744,6 +833,7 @@ int main(int argc, char **argv) {
   check_withheld_input_negative_control(argv[2]);
   check_replay_lifecycle(argv[2]);
   check_short_batch_consumption(argv[2]);
+  check_stock_form();
   api.deinit();
   REQUIRE(dlclose(module) == 0, "module unloads cleanly");
   (void)active_session_ready;

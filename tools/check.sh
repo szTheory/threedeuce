@@ -550,7 +550,8 @@ try_preview_control() {
   mkdir -p "$try_repo/tools" "$try_repo/src" "$try_repo/fixtures" \
     "$try_repo/tests" "$try_repo/third_party/libretro"
   for file in tools/check.sh src/machine.c src/machine.h \
-    src/libretro_preview.c fixtures/play_image.h tests/play_witness.c \
+    src/libretro_preview.c fixtures/play_image.h fixtures/stock_image.h \
+    tests/play_witness.c \
     third_party/libretro/libretro.h; do
     cp "$file" "$try_repo/$file"
   done

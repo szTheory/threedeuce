@@ -469,7 +469,8 @@ PY
   else
     git archive HEAD | tar -x -C "$source_dir"
     for relative_path in src/machine.c src/machine.h src/libretro_preview.c \
-      fixtures/play_image.h tests/play_witness.c third_party/libretro/libretro.h \
+      fixtures/play_image.h fixtures/stock_image.h tests/play_witness.c \
+      third_party/libretro/libretro.h \
       packaging/threedeuce_libretro.info docs/libretro-preview.md \
       tools/check-libretro-preview.sh tests/libretro_preview_abi.c tools/check.sh; do
       [ -f "$repo_root/$relative_path" ] || fail "Required source input is missing: $relative_path"
