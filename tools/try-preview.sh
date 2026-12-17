@@ -2,6 +2,7 @@
 # Build the preview core and the authored diagnostic into ignored .local/try and
 # start RetroArch with them. Extra arguments go to RetroArch. No firmware.
 set -eu
+caller=$(pwd)
 cd "$(dirname "$0")/.."
 
 # A set THREEDEUCE_RETROARCH is the only program tried.
@@ -14,7 +15,14 @@ else
 fi
 program=
 case "$set_of_programs" in
-  override) program=$THREEDEUCE_RETROARCH ;;
+  override)
+    # Relative to where the command was run; a bare name is the file there,
+    # never a search of PATH.
+    case "$THREEDEUCE_RETROARCH" in
+      /*) program=$THREEDEUCE_RETROARCH ;;
+      *) program=$caller/$THREEDEUCE_RETROARCH ;;
+    esac
+    ;;
   applications)
     for base in '' "${HOME:-}"; do
       program=$base/Applications/RetroArch.app/Contents/MacOS/RetroArch
@@ -28,11 +36,6 @@ if [ ! -f "$program" ] || [ ! -x "$program" ]; then
   echo "RetroArch was not found. Install RetroArch for macOS in an Applications folder, or set THREEDEUCE_RETROARCH to its program." >&2
   exit 1
 fi
-# A bare name means the file here, never a search of PATH.
-case "$program" in
-  */*) ;;
-  *) program=./$program ;;
-esac
 
 extension=so
 if [ "$(uname -s)" = Darwin ]; then
@@ -47,4 +50,6 @@ mkdir -p .local/try
 tools/check.sh --write-play-fixture "$content"
 
 echo "Starting the authored preview. Hold RetroPad A (keyboard X by default) to turn the mark red with a short sound."
+# Relative paths among the extra arguments mean what they meant to the caller.
+cd "$caller"
 exec "$program" "$@" -L "$core" "$content"

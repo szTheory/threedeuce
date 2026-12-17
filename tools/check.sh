@@ -569,7 +569,8 @@ try_preview_control() {
   chmod +x "$try_repo/tools/try-preview.sh"
   # The stub must expand its own variables.
   # shellcheck disable=SC2016
-  printf '%s\n' '#!/bin/sh' 'printf '\''%s\n'\'' "$@" > "$0.args"' > "$try_stub"
+  printf '%s\n' '#!/bin/sh' 'printf '\''%s\n'\'' "$@" > "$0.args"' \
+    'pwd -P > "$0.cwd"' > "$try_stub"
   chmod +x "$try_stub"
   # Harmless stand-ins for anything a regression might find on PATH, and for an
   # installed RetroArch.
@@ -580,13 +581,18 @@ try_preview_control() {
   [ -e "$try_bin/RetroArch" ] || cp "$try_bin/retroarch" "$try_bin/RetroArch"
   cp "$try_bin/retroarch" "$try_bin/open"
   cp "$try_bin/retroarch" "$try_root/$try_app"
-  # try_run PROGRAM COMPILER [ARGUMENT...], from outside the copy.
+  # The directory the launch cases run from, outside the copy.
+  try_cwd="$task_dir/try caller"
+  mkdir -p "$try_cwd"
+  cp "$try_bin/retroarch" "$try_cwd/chosen-program"
+  cp "$try_bin/retroarch" "$try_bin/chosen-program"
+  # try_run PROGRAM COMPILER [ARGUMENT...], from that directory.
   try_run() {
     try_program=$1
     try_compiler=$2
     shift 2
     rm -f "$try_args"
-    (cd "$task_dir" && PATH="$try_bin:$PATH" HOME="$try_home" \
+    (cd "$try_cwd" && PATH="$try_bin:$PATH" HOME="$try_home" \
       THREEDEUCE_TEST_STUB="$try_stub" THREEDEUCE_TEST_ROOT="$try_root" \
       THREEDEUCE_RETROARCH="$try_program" CC="$try_compiler" \
       "$try_repo/tools/try-preview.sh" "$@") > "$try_log" 2>&1
@@ -603,7 +609,8 @@ try_preview_control() {
     try_fail 'missing program'
   fi
 
-  try_run "$try_stub" "$cc" --max-frames 1 || try_fail 'launch'
+  # A bare override names the file in the caller's directory, not one on PATH.
+  try_run chosen-program "$cc" --max-frames 1 || try_fail 'launch'
   extension=so
   if [ "$(uname -s)" = Darwin ]; then
     extension=dylib
@@ -614,9 +621,15 @@ try_preview_control() {
     read -r selected && read -r first && read -r second && read -r third &&
       read -r core_argument && read -r content_argument && ! read -r _
   } < "$try_args" || try_fail 'argument count'
-  if [ "$selected" != "$try_stub" ] ||
-    [ "$first $second $third" != '--max-frames 1 -L' ]; then
+  case "$selected" in
+    /*/"try caller/chosen-program") ;;
+    *) try_fail 'relative override' ;;
+  esac
+  if [ "$first $second $third" != '--max-frames 1 -L' ]; then
     try_fail 'arguments'
+  fi
+  if [ "$(cat "$try_stub.cwd")" != "$(cd "$try_cwd" && pwd -P)" ]; then
+    try_fail 'working directory'
   fi
   case "$core_argument" in
     /*/.local/try/"${core##*/}") ;;

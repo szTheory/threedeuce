@@ -16,7 +16,8 @@ tools/try-preview.sh
 You should see a black screen with a blue 32x1 mark at the top left. Holding
 RetroPad A (keyboard X by default) turns the mark red and plays a short stereo
 sound. To use a RetroArch installed elsewhere, set `THREEDEUCE_RETROARCH` to its
-program. Extra arguments go to RetroArch.
+program. Extra arguments go to RetroArch. Relative paths, in the variable or
+the arguments, start from the directory you run the command in.
 
 The build output stays in the ignored `.local/try` directory. This runs the
 authored diagnostic only and never reads firmware.
