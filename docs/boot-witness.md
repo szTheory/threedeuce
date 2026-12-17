@@ -130,7 +130,9 @@ Block data transfer covers `LDM` and `STM`:
   saved status, or whose saved status names an unmodelled mode; R15 as base;
   an empty list; and writeback with the base in the list. No guest can create
   a saved status with an unmodelled mode, so that one refusal is untested; the
-  owner waived a direct control.
+  owner waived a direct control. An unwritten saved status is zero after reset,
+  which names an unmodelled mode, so the written check on a return is not
+  controlled on its own either: both checks refuse that case.
 - Partial transfers fail closed, which is a modeling choice. A load commits
   registers only after every word was read. A store classifies every word
   before the first write, so a failing word leaves memory, registers and the

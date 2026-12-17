@@ -1858,6 +1858,8 @@ static machine_status execute_block_transfer(
   if (returns) {
     unsigned slot;
     unsigned target;
+    /* An unwritten status is zero after reset, which the mode test below also
+       refuses, so no guest can control the written test on its own. */
     if (!saved_status_slot(instance, &slot) || !instance->spsr_written[slot]) {
       return MACHINE_STATUS_UNSUPPORTED;
     }
