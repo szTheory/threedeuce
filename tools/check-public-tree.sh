@@ -17,7 +17,8 @@ case "${1:-}" in
     *) printf '%s\n' "Usage: $0 --index | --history <commit>" >&2; exit 2 ;;
 esac
 
-set -- "$@" ':(top,icase).planning' ':(top,icase).local' ':(top,icase).gsd'
+set -- "$@" ':(top,icase).planning' ':(top,icase).local' ':(top,icase).gsd' \
+    ':(top,icase).env'
 mode=$1
 shift
 if [ "$mode" = --index ]; then
@@ -28,7 +29,7 @@ else
 fi
 
 if [ -n "$blocked" ]; then
-    printf '%s\n' 'Public Git contains a reserved private path (.planning, .local or .gsd).' >&2
+    printf '%s\n' 'Public Git contains a reserved private path (.planning, .local, .gsd or .env).' >&2
     exit 1
 fi
 

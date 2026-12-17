@@ -88,14 +88,39 @@ checker_controls() {
     echo "static analysis passed a planted finding" >&2
     exit 1
   fi
+  env_repo="$task_dir/planted-env"
+  mkdir -p "$env_repo/tools"
+  cp tools/with-env.sh "$env_repo/tools/"
+  # The planted command substitution must stay literal text.
+  printf '%s\n' 'THREEDEUCE_CONTROL=$(exit 9)' 'THREEDEUCE_KEPT=file' \
+    'THREEDEUCE_KEPT=file-again' 'THREEDEUCE_LAST=' 'THREEDEUCE_LAST=last' \
+    'OTHER_CONTROL=leaked' > "$env_repo/.env"
+  printf 'THREEDEUCE_CRLF="crlf"\r\n' >> "$env_repo/.env"
+  # Single quotes, a name that is not an identifier and no final newline.
+  printf '%s\n%s' 'THREEDEUCE_BAD NAME=x' "THREEDEUCE_END='a b'" \
+    >> "$env_repo/.env"
+  # shellcheck disable=SC2016
+  if ! env -u THREEDEUCE_CONTROL -u THREEDEUCE_LAST -u THREEDEUCE_CRLF \
+    -u THREEDEUCE_END -u OTHER_CONTROL THREEDEUCE_KEPT=shell \
+    "$env_repo/tools/with-env.sh" sh -c \
+    '[ "$THREEDEUCE_CONTROL" = "\$(exit 9)" ] && [ "$THREEDEUCE_KEPT" = shell ] &&
+     [ "$THREEDEUCE_LAST" = last ] && [ "$THREEDEUCE_CRLF" = crlf ] &&
+     [ "$THREEDEUCE_END" = "a b" ] && [ -z "${OTHER_CONTROL+set}" ]'; then
+    echo ".env loader control failed" >&2
+    exit 1
+  fi
   checker=$(pwd)/tools/check-public-tree.sh
-  for planted in private-path home-path; do
+  for planted in private-path env-file home-path; do
     repo="$task_dir/planted-$planted"
     git init -q "$repo"
     case "$planted" in
       private-path)
         expected='reserved private path'
         mkdir "$repo/.planning" && echo x > "$repo/.planning/x"
+        ;;
+      env-file)
+        expected='reserved private path'
+        echo x > "$repo/.env"
         ;;
       home-path)
         expected='home directory path'
@@ -138,7 +163,7 @@ trace_smoke() {
   for variant in entry other bypass vram rom twice calls skip skip-first \
     skip-second stale return modes c-skip c-loop c-away c-bounds create \
     create-skip create-loop operator operator-svc operator-skip \
-    operator-early operator-twice; do
+    operator-early operator-twice swi; do
     "$task_dir/boot_witness" "--write-kernel-$variant" \
       "$task_dir/kernel-$variant.bin"
   done
@@ -541,7 +566,7 @@ trace_smoke() {
     'kernel-c-entry tick=7996 address=00011928 mode=13' \
     'operator-create tick=8005 address=00011858 mode=13' \
     'private-branch tick=8005 from=00011948 to=00011858' \
-    'private-instruction value=ef000000' \
+    'private-instruction value=ee000000' \
     'first-stop reason=unsupported stage=decode tick=8005 address=00011858' \
     'guest-work attempted=8006' > "$task_dir/kernel-create.expected"
   cmp "$task_dir/kernel-create.expected" "$task_dir/kernel-create.out"
@@ -566,7 +591,7 @@ trace_smoke() {
     'private-branch tick=8014 from=0001185c to=0001192c' \
     'operator-entry tick=8024 address=00020000 mode=10' \
     'operator-code tick=8025 address=00020100 mode=10' \
-    'private-instruction value=ef000000' \
+    'private-instruction value=ee000000' \
     'first-stop reason=unsupported stage=decode tick=8025 address=00020100' \
     'guest-work attempted=8026' > "$task_dir/kernel-operator.expected"
   cmp "$task_dir/kernel-operator.expected" "$task_dir/kernel-operator.out"
@@ -597,7 +622,7 @@ trace_smoke() {
     'kernel-image tick=7979 address=00010000 mode=13' \
     'kernel-entry tick=7983 address=00010100 mode=13' \
     'kernel-c-entry tick=7984 address=00011928 mode=13' \
-    'private-instruction value=ef000000' \
+    'private-instruction value=ee000000' \
     'first-stop reason=unsupported stage=decode tick=7989 address=00020100' \
     'guest-work attempted=7990' > "$task_dir/kernel-operator-skip.expected"
   cmp "$task_dir/kernel-operator-skip.expected" "$task_dir/kernel-operator-skip.out"
@@ -613,7 +638,7 @@ trace_smoke() {
     'post-remap-fetch tick=3 address=03000018' \
     'kernel-image tick=7970 address=00010000 mode=13' \
     'kernel-entry tick=7974 address=00010100 mode=13' \
-    'private-instruction value=ef000000' \
+    'private-instruction value=ee000000' \
     'first-stop reason=unsupported stage=decode tick=7978 address=00020000' \
     'guest-work attempted=7979' > "$task_dir/kernel-operator-early.expected"
   cmp "$task_dir/kernel-operator-early.expected" "$task_dir/kernel-operator-early.out"
@@ -632,10 +657,38 @@ trace_smoke() {
     'kernel-c-entry tick=7996 address=00011928 mode=13' \
     'operator-entry tick=8001 address=00020000 mode=10' \
     'operator-code tick=8002 address=00020100 mode=10' \
-    'private-instruction value=ef000000' \
+    'private-instruction value=ee000000' \
     'first-stop reason=unsupported stage=decode tick=8009 address=0002010c' \
     'guest-work attempted=8010' > "$task_dir/kernel-operator-twice.expected"
   cmp "$task_dir/kernel-operator-twice.expected" "$task_dir/kernel-operator-twice.out"
+
+  # Operator code, a software interrupt and its return. The guest first makes
+  # the visits that must print nothing: 0x08 from kernel code before any user
+  # code, 0x00020100 in supervisor mode before the user fetch of it, 0x08 in
+  # user mode, 0x00020a30 in user mode before the interrupt, and 0x00020a30 in
+  # supervisor mode after it. Each line prints once, the vector in supervisor
+  # mode and then the return in user mode, although the guest interrupts and
+  # returns there a second time, as the stop past that pass shows.
+  "$task_dir/trace-firmware" "$task_dir/kernel-swi.bin" > "$task_dir/kernel-swi.out"
+  "$task_dir/trace-firmware" "$task_dir/kernel-swi.bin" > "$task_dir/kernel-swi-repeat.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=8063 address=00010000 mode=13' \
+    'kernel-entry tick=8067 address=00010100 mode=13' \
+    'kernel-c-entry tick=8068 address=00011928 mode=13' \
+    'operator-entry tick=8077 address=00020000 mode=10' \
+    'operator-code tick=8085 address=00020100 mode=10' \
+    'swi-vector tick=8096 address=00000008 mode=13' \
+    'swi-return tick=8103 address=00020a30 mode=10' \
+    'private-instruction value=ee000000' \
+    'first-stop reason=unsupported stage=decode tick=8119 address=00020a4c' \
+    'guest-work attempted=8120' > "$task_dir/kernel-swi.expected"
+  cmp "$task_dir/kernel-swi.expected" "$task_dir/kernel-swi.out"
+  cmp "$task_dir/kernel-swi.expected" "$task_dir/kernel-swi-repeat.out"
 
   # One refused access each: the width is observed, and only a write keeps
   # its value, on a private line.
@@ -718,6 +771,48 @@ trace_smoke() {
   echo "boot trace smoke: pass"
 }
 
+# The stock runner takes its image from .env alone, here an authored one in a
+# throwaway copy of the files it needs, and never from this checkout's .env.
+trace_stock_control() {
+  stock_repo="$task_dir/stock-repo"
+  mkdir -p "$stock_repo/tools" "$stock_repo/src" "$stock_repo/images"
+  cp tools/trace-stock.sh tools/with-env.sh tools/trace-firmware.c \
+    "$stock_repo/tools/"
+  cp src/machine.c src/machine.h "$stock_repo/src/"
+  cp "$task_dir/authored.bin" "$stock_repo/images/authored image.bin"
+  stock_run() {
+    (cd "$task_dir" && env -u THREEDEUCE_FZ1_IMAGE CC="$cc" \
+      "$stock_repo/tools/trace-stock.sh") > "$task_dir/stock.log" 2>&1
+  }
+
+  # A relative path, resolved against the copy, not the working directory.
+  printf '%s\n' 'THREEDEUCE_FZ1_IMAGE="images/authored image.bin"' \
+    > "$stock_repo/.env"
+  if ! stock_run ||
+    ! cmp "$task_dir/positive.expected" "$stock_repo"/.local/trace.*/trace.out ||
+    grep -q 'authored image' "$task_dir/stock.log" ||
+    [ -n "$(find "$stock_repo/.local" -perm -040 -o -perm -004)" ]; then
+    echo "stock runner control failed" >&2
+    exit 1
+  fi
+  stock_refuses() {
+    printf 'THREEDEUCE_FZ1_IMAGE=%s\n' "$1" > "$stock_repo/.env"
+    if stock_run || ! grep -q "^THREEDEUCE_FZ1_IMAGE $2" "$task_dir/stock.log" ||
+      grep -q 'image\.bin' "$task_dir/stock.log"; then
+      echo "stock runner accepted or named a bad image setting" >&2
+      exit 1
+    fi
+  }
+  stock_refuses '' 'is not set'
+  stock_refuses 'images/missing image.bin' 'does not name'
+  # The superuser reads a file whatever its permissions.
+  if [ "$(id -u)" -ne 0 ]; then
+    chmod 000 "$stock_repo/images/authored image.bin"
+    stock_refuses 'images/authored image.bin' 'does not name'
+  fi
+  echo "stock runner control: pass"
+}
+
 case "$mode" in
   --platform)
     # The portable subset for hosts that pull requests do not cover. Windows
@@ -753,6 +848,7 @@ case "$mode" in
     ;;
   --boot-trace-check)
     trace_smoke
+    trace_stock_control
     ;;
   --play-quick)
     compile_play
@@ -831,6 +927,7 @@ case "$mode" in
       analyze_source "$source"
     done
     trace_smoke
+    trace_stock_control
     # The branch table is indexed by guest addresses, so its two controls also
     # run under both sanitizers, against the transcripts just checked.
     # shellcheck disable=SC2086
