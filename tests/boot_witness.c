@@ -3519,6 +3519,555 @@ static void test_memory_configuration(void) {
   machine_destroy(instance);
 }
 
+/* HDelay, byte-wide NVRAM and the SPORT page operations. A session is an
+   access guest that may also call a fill routine, which writes 512 counting
+   words from the operation's address. */
+#define OP_FILL UINT32_C(0xffffffff)
+#define OP_STM3 UINT32_C(0xe8820038) /* STMIA r2, {r3-r5}. */
+#define OP_LDM3 UINT32_C(0xe8920038) /* LDMIA r2, {r3-r5}. */
+#define OP_JUMP UINT32_C(0xe1a0f002) /* MOV pc, r2. */
+#define SESSION_BUDGET UINT64_C(100000)
+#define HDELAY UINT32_C(0x03400080)
+#define NVRAM_BASE UINT32_C(0x03140000)
+#define NVRAM_LAST UINT32_C(0x0315fffc)
+#define NVRAM_WORDS 32768U
+#define SPORT_LATCH(page) (UINT32_C(0x03200000) + (uint32_t)(page) * 4U)
+#define SPORT_COLOR UINT32_C(0x03202000)
+#define SPORT_FLASH(page) (UINT32_C(0x03204000) + (uint32_t)(page) * 4U)
+#define SPORT_ALL UINT32_C(0xffffffff)
+#define PAGE(number) (UINT32_C(0x00200000) + (uint32_t)(number) * 2048U)
+#define LATCH(page) {OP_LDR(4), SPORT_LATCH(page), 0U}
+#define COPY(page) {OP_STR, SPORT_LATCH(page), SPORT_ALL}
+#define COLOR(value) {OP_STR, SPORT_COLOR, (value)}
+#define FLASH(page) {OP_STR, SPORT_FLASH(page), SPORT_ALL}
+
+static void build_session_image(uint8_t *image, const guest_op *ops,
+                                size_t count) {
+  static const uint32_t fill[] = {
+      0xe3a05c02U, /* 0x800 MOV r5, #512. */
+      0xe4823004U, /* STR r3, [r2], #4. */
+      0xe2833001U, /* ADD r3, r3, #1. */
+      0xe2555001U, /* SUBS r5, r5, #1. */
+      0x1afffffbU, /* BNE 0x804. */
+      0xe1a0f00eU, /* MOV pc, lr. */
+  };
+  size_t index;
+  build_access_image(image, ops, count);
+  for (index = 0U; index < COUNT_OF(fill); index += 1U) {
+    put_be32(image, 0x800U + index * 4U, fill[index]);
+  }
+  for (index = 0U; index < count; index += 1U) {
+    uint32_t at = 0x48U + (uint32_t)index * 12U;
+    if (ops[index].word == OP_FILL) {
+      put_be32(image, at, UINT32_C(0xeb000000) | ((0x800U - (at + 8U)) / 4U));
+    }
+  }
+}
+
+/* Loads and runs a session. A session that completes spins at its end. */
+static machine_status run_session(machine *instance, uint8_t *image,
+                                  const guest_op *ops, size_t count,
+                                  machine_stop *stop) {
+  build_session_image(image, ops, count);
+  load_fixture(instance, image);
+  return machine_advance(instance, SESSION_BUDGET, NULL, NULL, stop);
+}
+
+static int session_done(const machine_stop *stop, size_t count) {
+  return stop->reason == MACHINE_STATUS_BUDGET &&
+         stop->cpu_address == UINT32_C(0x03000040) + (uint32_t)count * 12U;
+}
+
+static void run_to_end(machine *instance, uint8_t *image, const guest_op *ops,
+                       size_t count, const char *label) {
+  machine_stop stop;
+  (void)run_session(instance, image, ops, count, &stop);
+  REQUIRE(session_done(&stop, count), label);
+}
+
+static int page_holds(const machine *instance, uint32_t base, uint32_t first,
+                      uint32_t step) {
+  uint32_t index;
+  for (index = 0U; index < 512U; index += 1U) {
+    if (word_at(instance, base + index * 4U) != first + index * step) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* Seeds the state a refused access could damage, attempts it in the same
+   session, and checks the stop, the registers and every inspectable seed. */
+static void expect_refused(machine *instance, uint8_t *image,
+                           const guest_op *seeds, size_t count,
+                           guest_op attempt, machine_status status,
+                           machine_stage stage, const char *label) {
+  guest_op ops[16];
+  machine_stop stop;
+  uint32_t at = UINT32_C(0x03000048) + (uint32_t)count * 12U;
+  size_t index;
+  int okay;
+  (void)memcpy(ops, seeds, count * sizeof(seeds[0]));
+  ops[count] = attempt;
+  okay = run_session(instance, image, ops, count + 1U, &stop) == status &&
+         stop.stage == stage && stop.cpu_address == at &&
+         reg(instance, 2U) == attempt.address &&
+         reg(instance, 3U) == attempt.value && reg(instance, 4U) == 0U &&
+         reg(instance, 5U) == 0U;
+  for (index = 0U; index < count; index += 1U) {
+    uint32_t address = seeds[index].address;
+    int nvram = address >= NVRAM_BASE && address <= NVRAM_LAST;
+    if (seeds[index].word == OP_FILL) {
+      okay &= page_holds(instance, address, seeds[index].value, 1U);
+    } else if (seeds[index].word == OP_STR &&
+               (nvram || (address >= PAGE(0) && address < PAGE(512)))) {
+      okay &= word_at(instance, address) ==
+              (nvram ? seeds[index].value & 0xffU : seeds[index].value);
+    }
+  }
+  if (!okay) {
+    (void)fprintf(stderr, "attempt %08x at %08x\n", (unsigned)attempt.word,
+                  (unsigned)attempt.address);
+    REQUIRE(0, label);
+  }
+}
+
+static void test_hdelay(machine *instance, uint8_t *image) {
+  static const guest_op accepted[] = {
+      {OP_STR, HDELAY, 0x00U}, {OP_STR, HDELAY, 0xc6U},
+      {OP_STR, HDELAY, 0xffU}, REMAP,
+      {OP_STR, HDELAY, 0x00U}, {OP_STR, HDELAY, 0xffU},
+  };
+  static const guest_op refused[] = {
+      {OP_STR, HDELAY, 0x100U},
+      {OP_STR, HDELAY, 0x800000c6U},
+      {OP_LDR(4), HDELAY, 0U},
+      {OP_LDRB(4), HDELAY, 0U},
+      {OP_STRB, HDELAY, 0U},
+  };
+  size_t index;
+  run_to_end(instance, image, accepted, COUNT_OF(accepted),
+             "HDelay accepts a byte value before and after the remap");
+  for (index = 0U; index < COUNT_OF(refused); index += 1U) {
+    int load = refused[index].word != OP_STR && refused[index].word != OP_STRB;
+    expect_refused(instance, image, NULL, 0U, refused[index],
+                   MACHINE_STATUS_DATA_UNMAPPED,
+                   load ? MACHINE_STAGE_DATA_READ : MACHINE_STAGE_DATA_WRITE,
+                   "HDelay refuses wide values, loads and byte access");
+  }
+}
+
+static void test_nvram_access(machine *instance, uint8_t *image) {
+  static const guest_op words[] = {
+      {OP_STR, NVRAM_BASE, 0x12345678U},
+      {OP_STR, NVRAM_BASE + 4U, 0x000000abU},
+      {OP_STR, NVRAM_LAST, 0xffffff9cU},
+      {OP_LDR(4), NVRAM_BASE, 0U},
+      {OP_LDR(6), NVRAM_BASE + 4U, 0U},
+      {OP_LDR(7), NVRAM_LAST, 0U},
+      REMAP,
+      {OP_STR, NVRAM_BASE + 8U, 0xaabbccddU},
+      {OP_LDR(8), NVRAM_BASE + 8U, 0U},
+      {OP_LDR(9), NVRAM_BASE, 0U},
+      {0xe8820004U, NVRAM_BASE + 12U, 0U}, /* STMIA r2, {r2}. */
+      {0xe8920400U, NVRAM_BASE + 8U, 0U},  /* LDMIA r2, {r10}. */
+  };
+  /* STMIA r0, {r1-r8} then LDMIA r0, {r7-r14}. */
+  static const uint32_t blocks[2] = {0xe88001feU, 0xe8907f80U};
+  static const guest_op seeds[] = {
+      {OP_STR, NVRAM_BASE, 0x11U},
+      {OP_STR, NVRAM_BASE + 4U, 0x22U},
+      {OP_STR, NVRAM_LAST - 4U, 0x33U},
+      {OP_STR, NVRAM_LAST, 0x44U},
+  };
+  static const struct {
+    guest_op attempt;
+    machine_status status;
+    machine_stage stage;
+  } refused[] = {
+      {{OP_LDR(4), NVRAM_BASE - 4U, 0U},
+       MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_READ},
+      {{OP_STR, NVRAM_BASE - 4U, 0x55U},
+       MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_WRITE},
+      {{OP_LDR(4), NVRAM_LAST + 4U, 0U},
+       MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_READ},
+      {{OP_STR, NVRAM_LAST + 4U, 0x55U},
+       MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_WRITE},
+      {{OP_LDRB(4), NVRAM_BASE, 0U},
+       MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_READ},
+      {{OP_LDRB(4), NVRAM_BASE + 3U, 0U},
+       MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_READ},
+      {{OP_STRB, NVRAM_BASE, 0x55U},
+       MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_WRITE},
+      {{OP_STRB, NVRAM_BASE + 3U, 0x55U},
+       MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_WRITE},
+      {{OP_LDR(4), NVRAM_BASE + 2U, 0U},
+       MACHINE_STATUS_DATA_UNALIGNED, MACHINE_STAGE_DATA_READ},
+      {{OP_STR, NVRAM_BASE + 1U, 0x55U},
+       MACHINE_STATUS_DATA_UNALIGNED, MACHINE_STAGE_DATA_WRITE},
+      /* Three registers that run past the end, or start before it. */
+      {{OP_STM3, NVRAM_LAST - 4U, 0x55U},
+       MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_WRITE},
+      {{OP_LDM3, NVRAM_LAST - 4U, 0x55U},
+       MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_READ},
+      {{OP_STM3, NVRAM_BASE - 4U, 0x55U},
+       MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_WRITE},
+  };
+  uint32_t init[15] = {0};
+  machine_stop stop;
+  uint32_t number;
+  size_t index;
+
+  run_to_end(instance, image, words, COUNT_OF(words),
+             "NVRAM word access succeeds before and after the remap");
+  REQUIRE(reg(instance, 4U) == 0x78U && reg(instance, 6U) == 0xabU &&
+              reg(instance, 7U) == 0x9cU && reg(instance, 8U) == 0xddU &&
+              reg(instance, 9U) == 0x78U && reg(instance, 10U) == 0xddU,
+          "an NVRAM word load returns the stored low byte");
+  REQUIRE(word_at(instance, NVRAM_BASE) == 0x78U &&
+              word_at(instance, NVRAM_BASE + 4U) == 0xabU &&
+              word_at(instance, NVRAM_BASE + 12U) == 0x0cU &&
+              word_at(instance, NVRAM_LAST) == 0x9cU,
+          "adjacent, first and last NVRAM words hold their own bytes");
+
+  init[0] = NVRAM_BASE + 0x100U;
+  for (number = 1U; number <= 8U; number += 1U) {
+    init[number] = 0x1000U * number + 0xc0U + number;
+  }
+  REQUIRE(run_block(instance, image, init, blocks, 2U, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET,
+          "eight-register NVRAM block transfers succeed");
+  for (number = 0U; number < 8U; number += 1U) {
+    REQUIRE(reg(instance, 7U + number) == 0xc1U + number &&
+                word_at(instance, NVRAM_BASE + 0x100U + number * 4U) ==
+                    0xc1U + number,
+            "an NVRAM block round trip keeps the low bytes");
+  }
+
+  for (index = 0U; index < COUNT_OF(refused); index += 1U) {
+    expect_refused(instance, image, seeds, COUNT_OF(seeds),
+                   refused[index].attempt, refused[index].status,
+                   refused[index].stage,
+                   "a refused NVRAM access changes nothing");
+  }
+}
+
+/* The expected byte after the fill loop stores a mix of the word number. */
+static uint32_t nvram_pattern(uint32_t index) {
+  uint32_t number = (NVRAM_BASE >> 2U) + index;
+  return (number ^ (number >> 8U)) & 0xffU;
+}
+
+static void test_nvram_lifetime(machine *instance, uint8_t *image) {
+  machine *other = NULL;
+  machine_stop stop;
+  uint32_t index;
+  int written = 1;
+  int cleared = 1;
+  int apart = 1;
+
+  (void)memset(image, 0, BOOT_IMAGE_SIZE);
+  put_be32(image, 0x00U, UINT32_C(0xe59f0038)); /* LDR r0, =first word. */
+  put_be32(image, 0x04U, UINT32_C(0xe59f2038)); /* LDR r2, =end. */
+  put_be32(image, 0x08U, UINT32_C(0xe1a01120)); /* MOV r1, r0, LSR #2. */
+  put_be32(image, 0x0cU, UINT32_C(0xe0211421)); /* EOR r1, r1, r1, LSR #8. */
+  put_be32(image, 0x10U, UINT32_C(0xe4801004)); /* STR r1, [r0], #4. */
+  put_be32(image, 0x14U, UINT32_C(0xe1500002)); /* CMP r0, r2. */
+  put_be32(image, 0x18U, UINT32_C(0x1afffffa)); /* BNE 0x08. */
+  put_be32(image, 0x1cU, UINT32_C(0xeafffffe)); /* B . */
+  put_be32(image, 0x40U, NVRAM_BASE);
+  put_be32(image, 0x44U, NVRAM_LAST + 4U);
+
+  REQUIRE(machine_create(&other) == MACHINE_STATUS_OK, "second NVRAM machine");
+  if (other == NULL) {
+    return;
+  }
+  load_fixture(instance, image);
+  load_fixture(other, image);
+  REQUIRE(machine_advance(instance, 2U + 5U * NVRAM_WORDS, NULL, NULL,
+                          &stop) == MACHINE_STATUS_BUDGET &&
+              stop.cpu_address == UINT32_C(0x1c),
+          "the guest writes every NVRAM word");
+  for (index = 0U; index < NVRAM_WORDS; index += 1U) {
+    written &= word_at(instance, NVRAM_BASE + index * 4U) ==
+               nvram_pattern(index);
+    apart &= word_at(other, NVRAM_BASE + index * 4U) == 0U;
+  }
+  REQUIRE(written, "every NVRAM word holds its own byte");
+  REQUIRE(apart, "NVRAM is not shared between instances");
+  REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK, "NVRAM reset");
+  for (index = 0U; index < NVRAM_WORDS; index += 1U) {
+    cleared &= word_at(instance, NVRAM_BASE + index * 4U) == 0U;
+  }
+  REQUIRE(cleared, "a reset clears every NVRAM word");
+  machine_destroy(other);
+}
+
+static void test_sport_copy(machine *instance, uint8_t *image) {
+  /* Latch page 3, change it, then copy the latch to pages 9 and 20. */
+  static const guest_op latch[] = {
+      {OP_FILL, PAGE(3), 0xa1000000U},
+      {OP_STR, PAGE(9) - 4U, 0x11111111U},
+      {OP_STR, PAGE(10), 0x22222222U},
+      {OP_LDR(4), PAGE(3), 0U},
+      LATCH(3),
+      {OP_FILL, PAGE(3), 0x55000000U},
+      COPY(9),
+      COPY(20),
+  };
+  static const guest_op edges[] = {
+      {OP_FILL, PAGE(0), 0xc2000000U},
+      LATCH(0),
+      COPY(511),
+      {OP_FILL, PAGE(511) - 2048U, 0x77000000U},
+      LATCH(510),
+      COPY(0),
+      REMAP,
+      LATCH(511),
+      COPY(1),
+  };
+  static const guest_op flash[] = {
+      {OP_STR, PAGE(5) - 4U, 0x33333333U},
+      {OP_STR, PAGE(6), 0x44444444U},
+      COLOR(0x12345678U),
+      FLASH(5),
+      FLASH(0),
+      REMAP,
+      FLASH(511),
+  };
+  /* VRAM moves to 0x00800000; page numbers still count from its start. */
+  static const guest_op moved[] = {
+      SET_MSYSBITS(0x52U),
+      REMAP,
+      {OP_FILL, 0x00800000U + 3U * 2048U, 0xd3000000U},
+      LATCH(3),
+      COPY(9),
+      COLOR(0xfedcba98U),
+      FLASH(11),
+  };
+
+  run_to_end(instance, image, latch, COUNT_OF(latch), "SPORT latch and copy");
+  REQUIRE(reg(instance, 4U) == 0U, "a SPORT page load returns zero");
+  REQUIRE(page_holds(instance, PAGE(9), 0xa1000000U, 1U) &&
+              page_holds(instance, PAGE(20), 0xa1000000U, 1U),
+          "copies hold the page as it was when latched");
+  REQUIRE(page_holds(instance, PAGE(3), 0x55000000U, 1U) &&
+              word_at(instance, PAGE(9) - 4U) == 0x11111111U &&
+              word_at(instance, PAGE(10)) == 0x22222222U,
+          "a page copy stays inside its destination");
+
+  run_to_end(instance, image, edges, COUNT_OF(edges), "SPORT edge pages");
+  REQUIRE(page_holds(instance, PAGE(0), 0x77000000U, 1U) &&
+              page_holds(instance, PAGE(511), 0xc2000000U, 1U) &&
+              page_holds(instance, PAGE(1), 0xc2000000U, 1U),
+          "pages 0 and 511 work as source and destination");
+
+  run_to_end(instance, image, flash, COUNT_OF(flash), "SPORT color flash");
+  REQUIRE(page_holds(instance, PAGE(5), 0x12345678U, 0U) &&
+              page_holds(instance, PAGE(0), 0x12345678U, 0U) &&
+              page_holds(instance, PAGE(511), 0x12345678U, 0U),
+          "a flash fills its page with the color");
+  REQUIRE(word_at(instance, PAGE(5) - 4U) == 0x33333333U &&
+              word_at(instance, PAGE(6)) == 0x44444444U &&
+              word_at(instance, PAGE(1)) == 0U &&
+              word_at(instance, PAGE(511) - 4U) == 0U,
+          "a flash fills exactly one page");
+
+  run_to_end(instance, image, moved, COUNT_OF(moved), "SPORT under 0x52");
+  REQUIRE(page_holds(instance, 0x00800000U + 9U * 2048U, 0xd3000000U, 1U) &&
+              page_holds(instance, 0x00800000U + 11U * 2048U, 0xfedcba98U, 0U),
+          "SPORT pages do not depend on MSYSBits");
+}
+
+static void test_sport_refusals(machine *instance, uint8_t *image) {
+  static const guest_op bare[] = {
+      {OP_FILL, PAGE(2), 0x0a000000U},
+      {OP_FILL, PAGE(7), 0x0b000000U},
+  };
+  static const guest_op ready[] = {
+      {OP_FILL, PAGE(2), 0x0a000000U},
+      {OP_FILL, PAGE(7), 0x0b000000U},
+      {OP_STR, PAGE(0), 0x0c000000U},
+      {OP_LDR(6), SPORT_LATCH(2), 0U},
+      COLOR(0x5a5a5a5aU),
+  };
+  static const struct {
+    guest_op attempt;
+    machine_status status;
+    machine_stage stage;
+  } refused[] = {
+#define REFUSED_LOAD(word, address)                                           \
+  {{(word), (address), 0U}, MACHINE_STATUS_DATA_UNMAPPED,                     \
+   MACHINE_STAGE_DATA_READ}
+#define REFUSED_STORE(word, address, value)                                   \
+  {{(word), (address), (value)}, MACHINE_STATUS_DATA_UNMAPPED,                \
+   MACHINE_STAGE_DATA_WRITE}
+      REFUSED_STORE(OP_STR, SPORT_LATCH(7), 0U),
+      REFUSED_STORE(OP_STR, SPORT_LATCH(7), 0xffff0000U),
+      REFUSED_STORE(OP_STR, SPORT_FLASH(7), 0U),
+      REFUSED_STORE(OP_STR, SPORT_FLASH(7), 0x0000ffffU),
+      REFUSED_LOAD(OP_LDR(4), SPORT_LATCH(512)),
+      REFUSED_STORE(OP_STR, SPORT_LATCH(512), SPORT_ALL),
+      REFUSED_STORE(OP_STR, SPORT_COLOR + 4U, SPORT_ALL),
+      REFUSED_STORE(OP_STR, SPORT_FLASH(512), SPORT_ALL),
+      REFUSED_LOAD(OP_LDR(4), SPORT_COLOR),
+      REFUSED_LOAD(OP_LDR(4), SPORT_FLASH(7)),
+      REFUSED_LOAD(OP_LDRB(4), SPORT_LATCH(7)),
+      REFUSED_STORE(OP_STRB, SPORT_LATCH(7), 0xffU),
+      REFUSED_STORE(OP_STRB, SPORT_COLOR, 0xffU),
+      REFUSED_STORE(OP_STRB, SPORT_FLASH(7), 0xffU),
+      REFUSED_LOAD(OP_LDM3, SPORT_LATCH(7)),
+      REFUSED_STORE(OP_STM3, SPORT_LATCH(7), SPORT_ALL),
+      REFUSED_STORE(OP_STM3, SPORT_COLOR, SPORT_ALL),
+      REFUSED_STORE(OP_STM3, SPORT_FLASH(7), SPORT_ALL),
+      {{OP_LDR(4), SPORT_LATCH(7) + 2U, 0U}, MACHINE_STATUS_DATA_UNALIGNED,
+       MACHINE_STAGE_DATA_READ},
+      {{OP_JUMP, SPORT_LATCH(7), 0U}, MACHINE_STATUS_FETCH_UNMAPPED,
+       MACHINE_STAGE_FETCH},
+  };
+  static const guest_op copy = COPY(7);
+  static const guest_op flash = FLASH(7);
+  size_t index;
+
+  expect_refused(instance, image, bare, COUNT_OF(bare), copy,
+                 MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_WRITE,
+                 "a copy before any latch is refused");
+  expect_refused(instance, image, bare, COUNT_OF(bare), flash,
+                 MACHINE_STATUS_DATA_UNMAPPED, MACHINE_STAGE_DATA_WRITE,
+                 "a flash before any color is refused");
+  for (index = 0U; index < COUNT_OF(refused); index += 1U) {
+    guest_op attempt = refused[index].attempt;
+    machine_stop stop;
+    if (refused[index].stage == MACHINE_STAGE_FETCH) {
+      guest_op ops[6];
+      (void)memcpy(ops, ready, sizeof(ready));
+      ops[5] = attempt;
+      REQUIRE(run_session(instance, image, ops, 6U, &stop) ==
+                      MACHINE_STATUS_FETCH_UNMAPPED &&
+                  stop.stage == MACHINE_STAGE_FETCH &&
+                  stop.cpu_address == attempt.address &&
+                  page_holds(instance, PAGE(7), 0x0b000000U, 1U),
+              "a fetch from the latch range is unmapped");
+      continue;
+    }
+    expect_refused(instance, image, ready, COUNT_OF(ready), attempt,
+                   refused[index].status, refused[index].stage,
+                   "a refused SPORT access changes nothing");
+  }
+}
+
+/* The latch and color belong to one instance and are lost on reset. */
+static void test_sport_lifetime(machine *instance, uint8_t *image) {
+  static const guest_op mine[] = {
+      {OP_STR, PAGE(2), 0x0a0a0a0aU},
+      LATCH(2),
+      COLOR(0x0c0c0c0cU),
+      COPY(9),
+      FLASH(11),
+  };
+  static const guest_op theirs[] = {
+      {OP_STR, PAGE(2), 0x0b0b0b0bU},
+      LATCH(2),
+      COLOR(0x0d0d0d0dU),
+  };
+  static const guest_op copy[] = {COPY(9)};
+  static const guest_op flash[] = {FLASH(9)};
+  static const guest_op peek[] = {
+      {OP_STR, PAGE(2), 0xaaaa0002U},
+      {OP_STR, PAGE(3), 0xbbbb0003U},
+      LATCH(2),
+      COPY(9),
+  };
+  machine *other = NULL;
+  uint8_t *second = (uint8_t *)calloc(BOOT_IMAGE_SIZE, (size_t)1);
+  machine_stop stop;
+  uint32_t value;
+
+  REQUIRE(second != NULL && machine_create(&other) == MACHINE_STATUS_OK,
+          "second SPORT machine");
+  if (second == NULL || other == NULL) {
+    free(second);
+    machine_destroy(other);
+    return;
+  }
+
+  /* Both load before either runs, so a shared latch or color would show. */
+  build_session_image(image, mine, COUNT_OF(mine));
+  build_session_image(second, theirs, COUNT_OF(theirs));
+  load_fixture(instance, image);
+  load_fixture(other, second);
+  REQUIRE(machine_advance(instance, 10U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              machine_advance(other, 10U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              machine_advance(instance, 6U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              word_at(instance, PAGE(9)) == 0x0a0a0a0aU &&
+              word_at(instance, PAGE(11)) == 0x0c0c0c0cU,
+          "the latch and color are not shared between instances");
+
+  /* The other machine is loaded before this one latches anything. */
+  build_session_image(image, theirs, COUNT_OF(theirs));
+  load_fixture(instance, image);
+  build_session_image(second, copy, COUNT_OF(copy));
+  load_fixture(other, second);
+  REQUIRE(machine_advance(instance, 10U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              machine_advance(other, 4U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_DATA_UNMAPPED,
+          "another instance's latch does not permit a copy");
+  build_session_image(image, theirs, COUNT_OF(theirs));
+  load_fixture(instance, image);
+  build_session_image(second, flash, COUNT_OF(flash));
+  load_fixture(other, second);
+  REQUIRE(machine_advance(instance, 10U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              machine_advance(other, 4U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_DATA_UNMAPPED,
+          "another instance's color does not permit a flash");
+
+  run_to_end(instance, image, theirs, COUNT_OF(theirs), "latch and color set");
+  REQUIRE(run_session(instance, image, copy, 1U, &stop) ==
+              MACHINE_STATUS_DATA_UNMAPPED,
+          "a reset forgets the latch");
+  run_to_end(instance, image, theirs, COUNT_OF(theirs), "latch and color set");
+  REQUIRE(run_session(instance, image, flash, 1U, &stop) ==
+              MACHINE_STATUS_DATA_UNMAPPED,
+          "a reset forgets the color");
+
+  /* Inspection is pure: it neither reads nor reloads the latch. */
+  build_session_image(image, peek, COUNT_OF(peek));
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 10U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET,
+          "latch page 2");
+  REQUIRE(machine_inspect_word(instance, SPORT_LATCH(3), &value) ==
+              MACHINE_STATUS_DATA_UNMAPPED,
+          "inspecting the latch range is unmapped");
+  REQUIRE(machine_advance(instance, 3U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              word_at(instance, PAGE(9)) == 0xaaaa0002U,
+          "inspection leaves the latch as it was");
+  free(second);
+  machine_destroy(other);
+}
+
+static void test_stub_devices(void) {
+  machine *instance;
+  uint8_t *image;
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  test_hdelay(instance, image);
+  test_nvram_access(instance, image);
+  test_nvram_lifetime(instance, image);
+  test_sport_copy(instance, image);
+  test_sport_refusals(instance, image);
+  test_sport_lifetime(instance, image);
+  free(image);
+  machine_destroy(instance);
+}
+
 #define SWEEP_SEED UINT32_C(0x2545f491)
 #define SWEEP_RANDOM_CASES 2048U
 #define SWEEP_FORCED_CASES 256U
@@ -3757,6 +4306,7 @@ int main(int argc, char **argv) {
   test_dram_entry_guest();
   test_block_transfer();
   test_memory_configuration();
+  test_stub_devices();
   test_decoder_sweep();
   if (failures != 0U) {
     (void)fprintf(stderr, "boot witness: %u assertion(s) failed\n", failures);
