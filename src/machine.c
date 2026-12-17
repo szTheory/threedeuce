@@ -34,16 +34,35 @@
 #define MACHINE_MADAM_MSYSBITS_FIELDS UINT32_C(0x0000007f)
 /* The fitted FZ-1 map: 1 MiB + 1 MiB DRAM and 1 MiB VRAM. */
 #define MACHINE_MADAM_MSYSBITS_RESET UINT32_C(0x00000029)
-/* MADAM control. Only the two display enable bits are accepted. */
+/* MADAM control. Bits 13 and 14 enable the display and bit 16 the fences.
+   Bit 16 is stored only and no fence is enforced. */
 #define MACHINE_MADAM_MCTL UINT32_C(0x03300008)
-#define MACHINE_MADAM_MCTL_FIELDS UINT32_C(0x00006000)
+#define MACHINE_MADAM_MCTL_FIELDS UINT32_C(0x00016000)
 #define MACHINE_MADAM_SLTIME UINT32_C(0x0330000c)
 #define MACHINE_MADAM_SLTIME_FIELDS UINT32_C(0x007fffff)
 /* MADAM abort bits. Write-to-clear behaviour is unknown, so only zero is
    accepted. */
 #define MACHINE_MADAM_ABORT_BITS UINT32_C(0x03300020)
-/* Device words that are stored and read back and do nothing else. */
-#define MACHINE_STORED_WORDS 1U
+/* Device words that are stored and read back and do nothing else. Their zero
+   reset value, their field widths, the quiet Uncle word and the CLIO revision
+   are assumptions. */
+#define MACHINE_CLIO_REVISION UINT32_C(0x03400000)
+#define MACHINE_CLIO_REVISION_VALUE UINT32_C(0x02020000)
+#define MACHINE_CLIO_CSYSBITS UINT32_C(0x03400004)
+#define MACHINE_CLIO_CSYSBITS_FIELDS UINT32_C(0x00ffffff)
+#define MACHINE_CLIO_VINT1 UINT32_C(0x0340000c)
+#define MACHINE_CLIO_VINT1_FIELDS UINT32_C(0x000007ff)
+/* Sixteen count and reload pairs. */
+#define MACHINE_CLIO_TIMERS UINT32_C(0x03400100)
+#define MACHINE_CLIO_TIMER_WORDS 32U
+#define MACHINE_CLIO_TIMER_FIELDS UINT32_C(0x0000ffff)
+#define MACHINE_CLIO_SLACK UINT32_C(0x03400220)
+#define MACHINE_CLIO_SLACK_FIELDS UINT32_C(0x000003ff)
+/* The FMV card's Uncle word. No card is fitted, so only zero is accepted. */
+#define MACHINE_CLIO_UNCLE_BITS UINT32_C(0x0340c004)
+#define MACHINE_STORED_SINGLE_WORDS 5U
+#define MACHINE_STORED_WORDS                                                   \
+  (MACHINE_STORED_SINGLE_WORDS + MACHINE_CLIO_TIMER_WORDS)
 #define MACHINE_MADAM_XBUS_ADDR UINT32_C(0x03300540)
 #define MACHINE_MADAM_XBUS_LENGTH UINT32_C(0x03300544)
 #define MACHINE_MADAM_PBUS_DEST UINT32_C(0x03300570)
@@ -461,9 +480,29 @@ static int sport_page(uint32_t address, uint32_t base, uint32_t *out_offset) {
    write may set. */
 static int stored_word(uint32_t address, size_t *out_slot,
                        uint32_t *out_writable) {
-  if (address == MACHINE_MADAM_ABORT_BITS) {
-    *out_slot = (size_t)0;
-    *out_writable = UINT32_C(0);
+  static const struct {
+    uint32_t address;
+    uint32_t writable;
+  } singles[MACHINE_STORED_SINGLE_WORDS] = {
+      {MACHINE_MADAM_ABORT_BITS, UINT32_C(0)},
+      {MACHINE_CLIO_CSYSBITS, MACHINE_CLIO_CSYSBITS_FIELDS},
+      {MACHINE_CLIO_VINT1, MACHINE_CLIO_VINT1_FIELDS},
+      {MACHINE_CLIO_SLACK, MACHINE_CLIO_SLACK_FIELDS},
+      {MACHINE_CLIO_UNCLE_BITS, UINT32_C(0)},
+  };
+  size_t index;
+  for (index = 0U; index < MACHINE_STORED_SINGLE_WORDS; index += 1U) {
+    if (address == singles[index].address) {
+      *out_slot = index;
+      *out_writable = singles[index].writable;
+      return 1;
+    }
+  }
+  if (contained_word(address, MACHINE_CLIO_TIMERS,
+                     MACHINE_CLIO_TIMER_WORDS * UINT32_C(4))) {
+    *out_slot = (size_t)MACHINE_STORED_SINGLE_WORDS +
+                (size_t)((address - MACHINE_CLIO_TIMERS) / UINT32_C(4));
+    *out_writable = MACHINE_CLIO_TIMER_FIELDS;
     return 1;
   }
   return 0;
@@ -541,6 +580,10 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
   }
   if (address == MACHINE_MADAM_SLTIME) {
     *out_value = instance->madam_sltime;
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_CLIO_REVISION) {
+    *out_value = MACHINE_CLIO_REVISION_VALUE;
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_CLIO_AUDOUT) {
