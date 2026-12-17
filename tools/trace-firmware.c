@@ -16,6 +16,11 @@
 #define TRACE_KERNEL_C_ENTRY UINT32_C(0x00011928)
 /* Where the kernel creates the operator task. */
 #define TRACE_OPERATOR_CREATE UINT32_C(0x00011858)
+/* The operator task's entry and the code it unpacks, from static reading. They
+   count only when fetched in user mode. */
+#define TRACE_OPERATOR_ENTRY UINT32_C(0x00020000)
+#define TRACE_OPERATOR_CODE UINT32_C(0x00020100)
+#define TRACE_USER_MODE UINT32_C(0x10)
 /* Branch edges are kept for the first 64 KiB of the unpacked image, one per
    source word. */
 #define TRACE_BRANCH_END (TRACE_KERNEL_IMAGE + UINT32_C(0x00010000))
@@ -35,6 +40,10 @@ typedef struct trace_state {
   int kernel_entry_seen;
   int kernel_c_entry_seen;
   int operator_create_seen;
+  int operator_entry_seen;
+  int operator_code_seen;
+  uint32_t last_fetch_value;
+  uint32_t last_fetch_mode;
   /* The last fetch from the C entry on, or 0 if it was not from DRAM. */
   uint32_t previous_fetch;
   unsigned char branch_seen[TRACE_BRANCH_SOURCES];
@@ -110,8 +119,9 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
     state->kernel_entry_pending = 0;
     if (from_dram) {
       state->kernel_entry_seen = 1;
-      (void)printf("kernel-entry tick=%" PRIu64 " address=%08" PRIx32 "\n",
-                   event->tick, event->address);
+      (void)printf("kernel-entry tick=%" PRIu64 " address=%08" PRIx32
+                   " mode=%02" PRIx32 "\n",
+                   event->tick, event->address, event->mode);
     }
   }
   if (!from_dram) {
@@ -121,20 +131,39 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
   if (state->kernel_entry_seen && !state->kernel_c_entry_seen &&
       event->address == TRACE_KERNEL_C_ENTRY) {
     state->kernel_c_entry_seen = 1;
-    (void)printf("kernel-c-entry tick=%" PRIu64 " address=%08" PRIx32 "\n",
-                 event->tick, event->address);
+    (void)printf("kernel-c-entry tick=%" PRIu64 " address=%08" PRIx32
+                 " mode=%02" PRIx32 "\n",
+                 event->tick, event->address, event->mode);
   }
   if (state->kernel_c_entry_seen && !state->operator_create_seen &&
       event->address == TRACE_OPERATOR_CREATE) {
     state->operator_create_seen = 1;
-    (void)printf("operator-create tick=%" PRIu64 " address=%08" PRIx32 "\n",
-                 event->tick, event->address);
+    (void)printf("operator-create tick=%" PRIu64 " address=%08" PRIx32
+                 " mode=%02" PRIx32 "\n",
+                 event->tick, event->address, event->mode);
+  }
+  if (state->kernel_c_entry_seen && !state->operator_entry_seen &&
+      event->address == TRACE_OPERATOR_ENTRY &&
+      event->mode == TRACE_USER_MODE) {
+    state->operator_entry_seen = 1;
+    (void)printf("operator-entry tick=%" PRIu64 " address=%08" PRIx32
+                 " mode=%02" PRIx32 "\n",
+                 event->tick, event->address, event->mode);
+  }
+  if (state->operator_entry_seen && !state->operator_code_seen &&
+      event->address == TRACE_OPERATOR_CODE &&
+      event->mode == TRACE_USER_MODE) {
+    state->operator_code_seen = 1;
+    (void)printf("operator-code tick=%" PRIu64 " address=%08" PRIx32
+                 " mode=%02" PRIx32 "\n",
+                 event->tick, event->address, event->mode);
   }
   if (event->address == TRACE_KERNEL_IMAGE) {
     if (!state->kernel_image_seen) {
       state->kernel_image_seen = 1;
-      (void)printf("kernel-image tick=%" PRIu64 " address=%08" PRIx32 "\n",
-                   event->tick, event->address);
+      (void)printf("kernel-image tick=%" PRIu64 " address=%08" PRIx32
+                   " mode=%02" PRIx32 "\n",
+                   event->tick, event->address, event->mode);
     }
     state->kernel_header_next = TRACE_KERNEL_IMAGE + 4U;
   } else if (!state->kernel_header_done && state->kernel_header_next != 0U &&
@@ -198,6 +227,10 @@ static void trace_event(void *context, const machine_event *event) {
                  event->tick, event->address);
   }
   trace_kernel(state, event);
+  if (event->kind == MACHINE_EVENT_FETCH) {
+    state->last_fetch_value = event->value;
+    state->last_fetch_mode = event->mode;
+  }
   if ((event->kind == MACHINE_EVENT_READ ||
        event->kind == MACHINE_EVENT_WRITE) &&
       event->bus_status != MACHINE_BUS_OK) {
@@ -298,6 +331,13 @@ int main(int argc, char **argv) {
       (void)printf("private-value value=%08" PRIx32 "\n",
                    trace.data_fault_value);
     }
+  }
+  /* The refused word comes from the image, so it stays private. */
+  if (stop.stage == MACHINE_STAGE_DECODE &&
+      (trace.last_fetch_mode == TRACE_USER_MODE ||
+       trace.operator_create_seen)) {
+    (void)printf("private-instruction value=%08" PRIx32 "\n",
+                 trace.last_fetch_value);
   }
   (void)printf("first-stop reason=%s stage=%s tick=%" PRIu64
                " address=%08" PRIx32 "\n",

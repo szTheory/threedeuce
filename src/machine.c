@@ -60,7 +60,12 @@
 #define MACHINE_CLIO_SLACK_FIELDS UINT32_C(0x000003ff)
 /* The FMV card's Uncle word. No card is fitted, so only zero is accepted. */
 #define MACHINE_CLIO_UNCLE_BITS UINT32_C(0x0340c004)
-#define MACHINE_STORED_SINGLE_WORDS 5U
+/* Stored and read back only: no memory protection is enforced. */
+#define MACHINE_MADAM_FENCE_0L UINT32_C(0x03300218)
+#define MACHINE_MADAM_FENCE_0R UINT32_C(0x0330021c)
+#define MACHINE_MADAM_FENCE_1L UINT32_C(0x03300238)
+#define MACHINE_MADAM_FENCE_1R UINT32_C(0x0330023c)
+#define MACHINE_STORED_SINGLE_WORDS 9U
 #define MACHINE_STORED_WORDS                                                   \
   (MACHINE_STORED_SINGLE_WORDS + MACHINE_CLIO_TIMER_WORDS)
 #define MACHINE_MADAM_XBUS_ADDR UINT32_C(0x03300540)
@@ -431,6 +436,7 @@ static void emit_access(machine_observer_fn observer, void *context,
   event.mapping_after = after;
   event.fetch_from_dram = 0;
   event.access = bus_status == MACHINE_BUS_OK ? MACHINE_ACCESS_NONE : width;
+  event.mode = UINT32_C(0); /* Set by tag_mode. */
   observer(context, &event);
 }
 
@@ -465,6 +471,7 @@ static void emit_fetch(const machine *instance, machine_observer_fn observer,
       bus_status == MACHINE_BUS_OK &&
       cpu_ram(instance, instance->mapping, address).region == RAM_DRAM;
   event.access = MACHINE_ACCESS_NONE;
+  event.mode = UINT32_C(0); /* Set by tag_mode. */
   observer(context, &event);
 }
 
@@ -517,6 +524,10 @@ static int stored_word(uint32_t address, size_t *out_slot,
       {MACHINE_CLIO_VINT1, MACHINE_CLIO_VINT1_FIELDS},
       {MACHINE_CLIO_SLACK, MACHINE_CLIO_SLACK_FIELDS},
       {MACHINE_CLIO_UNCLE_BITS, UINT32_C(0)},
+      {MACHINE_MADAM_FENCE_0L, UINT32_C(0xffffffff)},
+      {MACHINE_MADAM_FENCE_0R, UINT32_C(0xffffffff)},
+      {MACHINE_MADAM_FENCE_1L, UINT32_C(0xffffffff)},
+      {MACHINE_MADAM_FENCE_1R, UINT32_C(0xffffffff)},
   };
   size_t index;
   for (index = 0U; index < MACHINE_STORED_SINGLE_WORDS; index += 1U) {
@@ -1761,6 +1772,51 @@ static machine_bus_status failed_bus_status(machine_status status) {
                                             : MACHINE_BUS_UNMAPPED;
 }
 
+/* Returns whether mode is modelled, and writes its bank slot if it is. */
+static int mode_index(uint32_t mode, unsigned *out_index) {
+  switch (mode) {
+  case MACHINE_PSR_MODE_USR:
+    *out_index = 0U;
+    return 1;
+  case MACHINE_PSR_MODE_FIQ:
+    *out_index = MACHINE_PSR_BANK_FIQ;
+    return 1;
+  case MACHINE_PSR_MODE_IRQ:
+    *out_index = 2U;
+    return 1;
+  case MACHINE_PSR_MODE_SVC:
+    *out_index = 3U;
+    return 1;
+  case MACHINE_PSR_MODE_ABT:
+    *out_index = 4U;
+    return 1;
+  case MACHINE_PSR_MODE_UND:
+    *out_index = 5U;
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+static int user_mode(const machine *instance) {
+  return (instance->cpsr_control & MACHINE_PSR_MODE) == MACHINE_PSR_MODE_USR;
+}
+
+/* The user bank's copy of a register, for a privileged mode. number is 0 to
+   14: r13 and r14 are banked in slot 0, and r8 to r12 are banked away only
+   while in FIQ. */
+static uint32_t *user_register(machine *instance, unsigned number) {
+  unsigned slot = 0U;
+  (void)mode_index(instance->cpsr_control & MACHINE_PSR_MODE, &slot);
+  if (number == 13U || number == 14U) {
+    return &instance->bank_sp_lr[0][number - 13U];
+  }
+  if (slot == MACHINE_PSR_BANK_FIQ && number >= 8U && number <= 12U) {
+    return &instance->bank_r8_r12[0][number - 8U];
+  }
+  return &instance->registers[number];
+}
+
 /* LDM and STM. Loads commit registers only after every word was read, and
    stores classify every target before the first write. */
 static machine_status execute_block_transfer(
@@ -1783,8 +1839,13 @@ static machine_status execute_block_transfer(
   uint32_t index;
   unsigned number;
 
-  if (psr != 0U || register_n == 15U || list == UINT32_C(0) ||
-      (writeback != 0U && (list & (UINT32_C(1) << register_n)) != 0U)) {
+  /* The S bit is accepted only as a privileged load into the user bank:
+     no R15 in the list and no writeback. */
+  if (register_n == 15U || list == UINT32_C(0) ||
+      (writeback != 0U && (list & (UINT32_C(1) << register_n)) != 0U) ||
+      (psr != 0U &&
+       (load == 0U || writeback != 0U ||
+        (list & UINT32_C(0x8000)) != 0U || user_mode(instance)))) {
     return MACHINE_STATUS_UNSUPPORTED;
   }
   for (number = 0U; number < 16U; number += 1U) {
@@ -1836,6 +1897,8 @@ static machine_status execute_block_transfer(
     for (index = UINT32_C(0); index < count; index += UINT32_C(1)) {
       if (registers[index] == 15U) {
         next_pc = values[index];
+      } else if (psr != 0U) {
+        *user_register(instance, registers[index]) = values[index];
       } else {
         instance->registers[registers[index]] = values[index];
       }
@@ -1871,32 +1934,6 @@ static machine_status execute_block_transfer(
   return MACHINE_STATUS_OK;
 }
 
-/* Returns whether mode is modelled, and writes its bank slot if it is. */
-static int mode_index(uint32_t mode, unsigned *out_index) {
-  switch (mode) {
-  case MACHINE_PSR_MODE_USR:
-    *out_index = 0U;
-    return 1;
-  case MACHINE_PSR_MODE_FIQ:
-    *out_index = MACHINE_PSR_BANK_FIQ;
-    return 1;
-  case MACHINE_PSR_MODE_IRQ:
-    *out_index = 2U;
-    return 1;
-  case MACHINE_PSR_MODE_SVC:
-    *out_index = 3U;
-    return 1;
-  case MACHINE_PSR_MODE_ABT:
-    *out_index = 4U;
-    return 1;
-  case MACHINE_PSR_MODE_UND:
-    *out_index = 5U;
-    return 1;
-  default:
-    return 0;
-  }
-}
-
 /* The callers accept only modelled modes before reaching here. */
 static void switch_mode(machine *instance, uint32_t control) {
   unsigned from;
@@ -1923,10 +1960,6 @@ static void switch_mode(machine *instance, uint32_t control) {
     }
   }
   instance->cpsr_control = control & MACHINE_PSR_CONTROL;
-}
-
-static int user_mode(const machine *instance) {
-  return (instance->cpsr_control & MACHINE_PSR_MODE) == MACHINE_PSR_MODE_USR;
 }
 
 /* The source rules CPSR and SPSR writes share: field both refuses reserved
@@ -2205,12 +2238,28 @@ machine_status machine_reset(machine *instance) {
   return MACHINE_STATUS_OK;
 }
 
+/* The emit helpers do not see the instance, so the mode is added here. No
+   instruction changes mode before it emits an event. */
+typedef struct mode_tap {
+  const machine *instance;
+  machine_observer_fn observer;
+  void *context;
+} mode_tap;
+
+static void tag_mode(void *context, const machine_event *event) {
+  const mode_tap *tap = (const mode_tap *)context;
+  machine_event tagged = *event;
+  tagged.mode = tap->instance->cpsr_control & MACHINE_PSR_MODE;
+  tap->observer(tap->context, &tagged);
+}
+
 machine_status machine_advance_observed(machine *instance, uint64_t budget,
                                        machine_observer_fn observer,
                                        void *observer_context,
                                        const machine_sinks *sinks,
                                        machine_stop *out_stop) {
   uint64_t used = UINT64_C(0);
+  mode_tap tap;
   if (instance == NULL || out_stop == NULL) {
     return MACHINE_STATUS_INVALID;
   }
@@ -2231,6 +2280,14 @@ machine_status machine_advance_observed(machine *instance, uint64_t budget,
     out_stop->tick = instance->ticks;
     out_stop->cpu_address = instance->pc;
     return MACHINE_STATUS_CLOCK_OVERFLOW;
+  }
+
+  tap.instance = instance;
+  tap.observer = observer;
+  tap.context = observer_context;
+  if (observer != NULL) {
+    observer = tag_mode;
+    observer_context = &tap;
   }
 
   while (used < budget) {

@@ -106,7 +106,7 @@ static int trace_equal(const event_log *left, const event_log *right) {
         a->mapping_before != b->mapping_before ||
         a->mapping_after != b->mapping_after ||
         a->fetch_from_dram != b->fetch_from_dram ||
-        a->access != b->access) {
+        a->access != b->access || a->mode != b->mode) {
       return 0;
     }
   }
@@ -3838,7 +3838,8 @@ static void test_block_forms(machine *instance, uint8_t *image) {
 static void test_refused_block_transfers(machine *instance, uint8_t *image) {
   static const uint32_t refused[] = {
       0xe8c00006U, /* STM with the S bit. */
-      0xe8d00006U, /* LDM with the S bit. */
+      0xe8f00006U, /* LDM with the S bit and writeback. */
+      0xe8d08006U, /* LDM with the S bit and R15 listed. */
       0xe88f0006U, /* STM with R15 as base. */
       0xe89f0006U, /* LDM with R15 as base. */
       0xe8800000U, /* STM of an empty list. */
@@ -5683,9 +5684,14 @@ static void test_decoder_sweep(void) {
   }
   for (index = 0U; index < SWEEP_FORCED_CASES; index += 1U) {
     uint32_t bits = xorshift32(&state);
-    /* LDM and STM: the S bit must refuse, the whole space stays clean. */
+    /* LDM and STM: these S-bit shapes must refuse, the whole space stays
+       clean. STM, LDM with writeback and LDM with R15 listed. */
     sweep_case(instance, image,
-               UINT32_C(0xe8400000) | (bits & UINT32_C(0x01ffffff)), index, 1);
+               UINT32_C(0xe8400000) | (bits & UINT32_C(0x01efffff)), index, 1);
+    sweep_case(instance, image,
+               UINT32_C(0xe8700000) | (bits & UINT32_C(0x01ffffff)), index, 1);
+    sweep_case(instance, image,
+               UINT32_C(0xe8508000) | (bits & UINT32_C(0x01ffffff)), index, 1);
     sweep_case(instance, image,
                UINT32_C(0xe8000000) | (bits & UINT32_C(0x01ffffff)), index, 0);
     /* Coprocessor and SWI. */

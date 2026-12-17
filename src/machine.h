@@ -82,6 +82,8 @@ typedef struct machine_event {
   int fetch_from_dram;
   /* Set only on a refused data read or write. */
   machine_access access;
+  /* The processor mode, CPSR bits 4:0, when the event was emitted. */
+  uint32_t mode;
 } machine_event;
 
 typedef void (*machine_observer_fn)(void *context,
