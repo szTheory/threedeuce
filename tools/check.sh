@@ -541,7 +541,7 @@ trace_smoke() {
     'kernel-c-entry tick=7996 address=00011928 mode=13' \
     'operator-create tick=8005 address=00011858 mode=13' \
     'private-branch tick=8005 from=00011948 to=00011858' \
-    'private-instruction value=ef000000' \
+    'private-instruction value=ee000000' \
     'first-stop reason=unsupported stage=decode tick=8005 address=00011858' \
     'guest-work attempted=8006' > "$task_dir/kernel-create.expected"
   cmp "$task_dir/kernel-create.expected" "$task_dir/kernel-create.out"
@@ -566,7 +566,7 @@ trace_smoke() {
     'private-branch tick=8014 from=0001185c to=0001192c' \
     'operator-entry tick=8024 address=00020000 mode=10' \
     'operator-code tick=8025 address=00020100 mode=10' \
-    'private-instruction value=ef000000' \
+    'private-instruction value=ee000000' \
     'first-stop reason=unsupported stage=decode tick=8025 address=00020100' \
     'guest-work attempted=8026' > "$task_dir/kernel-operator.expected"
   cmp "$task_dir/kernel-operator.expected" "$task_dir/kernel-operator.out"
@@ -597,7 +597,7 @@ trace_smoke() {
     'kernel-image tick=7979 address=00010000 mode=13' \
     'kernel-entry tick=7983 address=00010100 mode=13' \
     'kernel-c-entry tick=7984 address=00011928 mode=13' \
-    'private-instruction value=ef000000' \
+    'private-instruction value=ee000000' \
     'first-stop reason=unsupported stage=decode tick=7989 address=00020100' \
     'guest-work attempted=7990' > "$task_dir/kernel-operator-skip.expected"
   cmp "$task_dir/kernel-operator-skip.expected" "$task_dir/kernel-operator-skip.out"
@@ -613,7 +613,7 @@ trace_smoke() {
     'post-remap-fetch tick=3 address=03000018' \
     'kernel-image tick=7970 address=00010000 mode=13' \
     'kernel-entry tick=7974 address=00010100 mode=13' \
-    'private-instruction value=ef000000' \
+    'private-instruction value=ee000000' \
     'first-stop reason=unsupported stage=decode tick=7978 address=00020000' \
     'guest-work attempted=7979' > "$task_dir/kernel-operator-early.expected"
   cmp "$task_dir/kernel-operator-early.expected" "$task_dir/kernel-operator-early.out"
@@ -632,7 +632,7 @@ trace_smoke() {
     'kernel-c-entry tick=7996 address=00011928 mode=13' \
     'operator-entry tick=8001 address=00020000 mode=10' \
     'operator-code tick=8002 address=00020100 mode=10' \
-    'private-instruction value=ef000000' \
+    'private-instruction value=ee000000' \
     'first-stop reason=unsupported stage=decode tick=8009 address=0002010c' \
     'guest-work attempted=8010' > "$task_dir/kernel-operator-twice.expected"
   cmp "$task_dir/kernel-operator-twice.expected" "$task_dir/kernel-operator-twice.out"

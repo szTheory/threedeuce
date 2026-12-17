@@ -355,7 +355,7 @@ static void test_register_mov(void) {
   put_be32(image, 4U, UINT32_C(0xe350005a)); /* CMP r0, #0x5a sets Z. */
   put_be32(image, 8U, UINT32_C(0xe1a03000)); /* MOV r3, r0. */
   put_be32(image, 12U, UINT32_C(0x0a000000)); /* BEQ to 0x14. */
-  put_be32(image, 16U, UINT32_C(0xef000000)); /* Failure stop. */
+  put_be32(image, 16U, UINT32_C(0xee000000)); /* Failure stop. */
   REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
               MACHINE_STATUS_OK,
           "register MOV fixture admission");
@@ -411,7 +411,7 @@ static void test_cpsr_write_preserves_reset_control(void) {
   put_be32(image, 0U, UINT32_C(0xe59f4008)); /* LDR r4, [pc, #8]. */
   put_be32(image, 4U, UINT32_C(0xe129f004)); /* MSR CPSR, r4. */
   put_be32(image, 8U, UINT32_C(0x0a000001)); /* BEQ to 0x14. */
-  put_be32(image, 12U, UINT32_C(0xef000000)); /* Failure stop. */
+  put_be32(image, 12U, UINT32_C(0xee000000)); /* Failure stop. */
   put_be32(image, 16U, UINT32_C(0x400000d3)); /* Z and reset control. */
   REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
               MACHINE_STATUS_OK,
@@ -450,7 +450,7 @@ static void test_supervisor_saved_status(void) {
   put_be32(image, 0U, UINT32_C(0xe59f4008)); /* LDR r4, [pc, #8]. */
   put_be32(image, 4U, UINT32_C(0xe169f004)); /* MSR SPSR, r4. */
   put_be32(image, 8U, UINT32_C(0x1a000001)); /* BNE to 0x14. */
-  put_be32(image, 12U, UINT32_C(0xef000000)); /* Failure stop. */
+  put_be32(image, 12U, UINT32_C(0xee000000)); /* Failure stop. */
   put_be32(image, 16U, UINT32_C(0x400000d3)); /* Z set in the saved value. */
   put_be32(image, 20U, UINT32_C(0xe14f5000)); /* MRS r5, SPSR. */
   REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
@@ -693,7 +693,7 @@ static void test_immediate_and(void) {
   put_be32(image, 4U, UINT32_C(0xe35004ff)); /* CMP sets Z. */
   put_be32(image, 8U, UINT32_C(0xe2003102)); /* AND r3, r0, #0x80000000. */
   put_be32(image, 12U, UINT32_C(0x0a000000)); /* BEQ to 0x14. */
-  put_be32(image, 16U, UINT32_C(0xef000000)); /* Failure stop. */
+  put_be32(image, 16U, UINT32_C(0xee000000)); /* Failure stop. */
   REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
               MACHINE_STATUS_OK,
           "immediate AND fixture admission");
@@ -771,7 +771,7 @@ static void test_supervisor_return(void) {
   put_be32(image, 4U, UINT32_C(0xe169f004));  /* MSR SPSR, r4. */
   put_be32(image, 8U, UINT32_C(0xeb000002));  /* BL to 0x18. */
   put_be32(image, 12U, UINT32_C(0x0a000003)); /* BEQ to 0x20. */
-  put_be32(image, 16U, UINT32_C(0xef000000)); /* Failure stop. */
+  put_be32(image, 16U, UINT32_C(0xee000000)); /* Failure stop. */
   put_be32(image, 24U, UINT32_C(0xe1b0f00e)); /* MOVS pc, lr. */
   put_be32(image, 28U, UINT32_C(0x400000d3)); /* Saved Z and reset control. */
   REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
@@ -841,7 +841,7 @@ static void test_first_stops_and_budgets(void) {
   }
 
   (void)memset(generated, 0, BOOT_IMAGE_SIZE);
-  put_be32(generated, (size_t)0, UINT32_C(0xef000000));
+  put_be32(generated, (size_t)0, UINT32_C(0xee000000));
   REQUIRE(machine_load_firmware(instance, generated, BOOT_IMAGE_SIZE) ==
               MACHINE_STATUS_OK,
           "unsupported fixture admission");
@@ -1238,7 +1238,7 @@ static void build_config_image(uint8_t *image, uint32_t compared) {
       UINT32_C(0xe3a00000), /* 0x3c MOV r0, #0. */
       UINT32_C(0xe5800000), /* 0x40 STR r0, [r0]. */
       UINT32_C(0xe5917004), /* 0x44 LDR r7, [r1, #4]. */
-      UINT32_C(0xef000000), /* 0x48 SWI. */
+      UINT32_C(0xee000000), /* 0x48 Stop. */
   };
   size_t index;
   put_be32(image, 0x00U, UINT32_C(0xe59ff000)); /* LDR pc, [pc]. */
@@ -1624,7 +1624,7 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
       0xe58a1008U, /* 0x28 STR r1, [r10, #8]. */
       0xe59f1090U, /* 0x2c LDR r1, =header exit. */
       0xe58a100cU, /* 0x30 STR r1, [r10, #12]. */
-      0xe3a024efU, /* 0x34 MOV r2, #0xef000000. */
+      0xe3a024eeU, /* 0x34 MOV r2, #0xee000000. */
       0xe58a2100U, /* 0x38 STR r2, [r10, #0x100]. */
       0xe58a2120U, /* 0x3c STR r2, [r10, #0x120]. */
       0xe3a08634U, /* 0x40 MOV r8, #0x03400000. */
@@ -1665,7 +1665,7 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
   }
   if (variant == KERNEL_VRAM) {
     header_exit = UINT32_C(0xe3a0f602); /* MOV pc, #0x00200000. */
-    /* STR r2, [r0, r10, LSL #5]: the SWI goes to 0x00200000. */
+    /* STR r2, [r0, r10, LSL #5]: the stop word goes to 0x00200000. */
     put_be32(image, 0x3cU, UINT32_C(0xe780228a));
   }
   if (variant == KERNEL_ROM) {
@@ -1677,7 +1677,7 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
       put_be32(image, 0x10000U + index * 4U, UINT32_C(0xe1a00000));
     }
     put_be32(image, 0x1000cU, header_exit);
-    put_be32(image, 0x10100U, UINT32_C(0xef000000));
+    put_be32(image, 0x10100U, UINT32_C(0xee000000));
   }
   if (variant == KERNEL_TWICE) {
     /* The target branches back to the header for ever. */
@@ -1745,7 +1745,7 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x00010118U, 0xe321f0d3U}, /* MSR CPSR_c, #0xd3. */
         {0x0001011cU, 0xe59ff000U}, /* LDR pc, [pc]. */
         {0x00010124U, 0x00011929U},
-        {0x00011928U, 0xef000000U}, /* SWI. */
+        {0x00011928U, 0xee000000U}, /* Stop. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -1755,7 +1755,7 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x00010004U, 0xea000000U}, /* B 0x0001000c. */
         {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
         {0x00010108U, 0x00011928U},
-        {0x00011928U, 0xef000000U}, /* SWI. */
+        {0x00011928U, 0xee000000U}, /* Stop. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -1783,7 +1783,7 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x00011940U, 0xe5825020U}, /* STR r5, [r2, #0x20]. */
         {0x00011944U, 0xe5926020U}, /* LDR r6, [r2, #0x20]. */
         {0x00011948U, 0xeaffffc2U}, /* B 0x00011858. */
-        {0x00011858U, 0xef000000U}, /* SWI. */
+        {0x00011858U, 0xee000000U}, /* Stop. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -1792,7 +1792,7 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
     static const kernel_patch patches[] = {
         {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
         {0x00010108U, 0x00011858U},
-        {0x00011858U, 0xef000000U}, /* SWI. */
+        {0x00011858U, 0xee000000U}, /* Stop. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -1817,7 +1817,7 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x00200000U, 0xe28afc19U}, /* ADD pc, r10, #0x1900. */
         {0x00011900U, 0xe28a0c18U}, /* ADD r0, r10, #0x1800. */
         {0x00011904U, 0xea000008U}, /* B 0x0001192c. */
-        {0x00011800U, 0xef000000U}, /* SWI. */
+        {0x00011800U, 0xee000000U}, /* Stop. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -1833,7 +1833,7 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x00020000U, 0xeaffc5feU}, /* B 0x00011800. */
         {0x00011800U, 0xea0039fdU}, /* B 0x0001fffc. */
         {0x0001fffcU, 0xeaffc07fU}, /* B 0x00010200. */
-        {0x00010200U, 0xef000000U}, /* SWI. */
+        {0x00010200U, 0xee000000U}, /* Stop. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -1859,7 +1859,7 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x0001194cU, 0xe1b0f00eU}, /* MOVS pc, lr. */
         {0x00012038U, 0x00020100U}, /* The user r14 slot. */
         {0x00020000U, 0xe1a0f00eU}, /* MOV pc, lr. */
-        {0x00020100U, 0xef000000U}, /* SWI. */
+        {0x00020100U, 0xee000000U}, /* Stop. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -1870,7 +1870,7 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x00010108U, 0x00011928U},
         {0x00011928U, 0xea0039b4U}, /* B 0x00020000. */
         {0x00020000U, 0xea00003eU}, /* B 0x00020100. */
-        {0x00020100U, 0xef000000U}, /* SWI. */
+        {0x00020100U, 0xee000000U}, /* Stop. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -1884,7 +1884,7 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x00011930U, 0xe3a0e802U}, /* MOV lr, #0x20000. */
         {0x00011934U, 0xe28eec01U}, /* ADD lr, lr, #0x100. */
         {0x00011938U, 0xe1b0f00eU}, /* MOVS pc, lr. */
-        {0x00020100U, 0xef000000U}, /* SWI. */
+        {0x00020100U, 0xee000000U}, /* Stop. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -1895,7 +1895,7 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x00010104U, 0xe169f001U}, /* MSR SPSR, r1. */
         {0x00010108U, 0xe3a0e802U}, /* MOV lr, #0x20000. */
         {0x0001010cU, 0xe1b0f00eU}, /* MOVS pc, lr. */
-        {0x00020000U, 0xef000000U}, /* SWI. */
+        {0x00020000U, 0xee000000U}, /* Stop. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -1913,7 +1913,7 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x00020100U, 0xe2800001U}, /* ADD r0, r0, #1. */
         {0x00020104U, 0xe3500002U}, /* CMP r0, #2. */
         {0x00020108U, 0x3affffbcU}, /* BCC 0x00020000. */
-        {0x0002010cU, 0xef000000U}, /* SWI. */
+        {0x0002010cU, 0xee000000U}, /* Stop. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -2582,10 +2582,10 @@ static void test_saved_status_restores(machine *instance, uint8_t *image) {
     emit_mov(&code, 13U, 0x61U);
     emit_load(&code, 1U, rows[index].saved);
     (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
-    /* The target is past the SWI that follows the return. */
+    /* The target is past the stop word that follows the return. */
     emit_mov(&code, 14U, code.at + 12U);
     movs = emit(&code, UINT32_C(0xe1b0f00e)); /* MOVS pc, lr. */
-    (void)emit(&code, UINT32_C(0xef000000));
+    (void)emit(&code, UINT32_C(0xee000000));
     (void)emit(&code, UINT32_C(0xe10f0000)); /* MRS r0, CPSR. */
     load_fixture(instance, image);
     run_to(instance, movs);
@@ -2658,7 +2658,7 @@ static void test_aligned_pc_writes(void) {
         (void)emit(&code, UINT32_C(0xe1b0f00e)); /* MOVS pc, lr. */
       }
       put_be32(image, 0x40U, UINT32_C(0xe3a0705a)); /* MOV r7, #0x5a. */
-      put_be32(image, 0x44U, UINT32_C(0xef000000)); /* SWI. */
+      put_be32(image, 0x44U, UINT32_C(0xee000000)); /* Stop. */
       load_fixture(instance, image);
       (void)memset(&log, 0, sizeof(log));
       okay = machine_advance(instance, 16U, observe, &log, &stop) ==
@@ -3610,7 +3610,7 @@ static void build_dram_image(uint8_t *image, dram_variant variant) {
       UINT32_C(0xe8a0003c), /* 0x24 STMIA r0!, {r2-r5}. */
       UINT32_C(0xe3a0f000), /* 0x28 MOV pc, #0. */
       UINT32_C(0x00000000), /* 0x2c unused. */
-      UINT32_C(0xef000000), /* 0x30 SWI. */
+      UINT32_C(0xee000000), /* 0x30 Stop. */
   };
   size_t index;
   put_be32(image, 0x00U, UINT32_C(0xe59ff000)); /* LDR pc, [pc]. */
@@ -3619,7 +3619,7 @@ static void build_dram_image(uint8_t *image, dram_variant variant) {
     put_be32(image, 0x10U + index * 4U, program[index]);
   }
   if (variant == DRAM_STAY) {
-    put_be32(image, 0x28U, UINT32_C(0xea000000)); /* B to the SWI. */
+    put_be32(image, 0x28U, UINT32_C(0xea000000)); /* B to the stop word. */
   }
   if (variant == DRAM_NO_COPY) {
     put_be32(image, 0x24U, UINT32_C(0xe1a00000)); /* MOV r0, r0. */
@@ -3642,7 +3642,7 @@ static int export_dram_fixture(const char *path, dram_variant variant) {
 }
 
 /* With both DRAM sets empty, address zero is VRAM after the remap. This guest
-   stores an SWI there and jumps to it. */
+   stores a stop word there and jumps to it. */
 static int export_vram_entry_fixture(const char *path) {
   static const uint32_t program[] = {
       UINT32_C(0xe3a08633), /* 0x10 MOV r8, #0x03300000. */
@@ -3650,7 +3650,7 @@ static int export_vram_entry_fixture(const char *path) {
       UINT32_C(0xe5881004), /* 0x18 STR r1, [r8, #4]. */
       UINT32_C(0xe3a00000), /* 0x1c MOV r0, #0. */
       UINT32_C(0xe5800000), /* 0x20 STR r0, [r0]. */
-      UINT32_C(0xe3a024ef), /* 0x24 MOV r2, #0xef000000. */
+      UINT32_C(0xe3a024ee), /* 0x24 MOV r2, #0xee000000. */
       UINT32_C(0xe5802000), /* 0x28 STR r2, [r0]. */
       UINT32_C(0xe3a0f000), /* 0x2c MOV pc, #0. */
   };
