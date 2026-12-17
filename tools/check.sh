@@ -4,7 +4,7 @@ cd "$(git rev-parse --show-toplevel)"
 
 mode=${1:-full}
 if [ "$#" -gt 2 ]; then
-  echo "usage: tools/check.sh [--platform|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
   exit 2
 fi
 case "$mode" in
@@ -77,6 +77,37 @@ analyze_source() {
     echo "static analysis reported diagnostics for $source" >&2
     exit 1
   fi
+}
+
+# Every checker gets a planted failure, so a checker that stops looking fails.
+checker_controls() {
+  printf '%s\n' 'int planted(void);' \
+    'int planted(void) { int *p = 0; return *p; }' > "$task_dir/planted.c"
+  if (analyze_source "$task_dir/planted.c") > "$task_dir/planted.log" 2>&1 ||
+    ! grep -q 'static analysis reported' "$task_dir/planted.log"; then
+    echo "static analysis passed a planted finding" >&2
+    exit 1
+  fi
+  checker=$(pwd)/tools/check-public-tree.sh
+  for planted in private-path home-path; do
+    repo="$task_dir/planted-$planted"
+    git init -q "$repo"
+    case "$planted" in
+      private-path) mkdir "$repo/.planning" && echo x > "$repo/.planning/x" ;;
+      home-path) printf '/%s/someone/project\n' Users > "$repo/notes" ;;
+    esac
+    git -C "$repo" add -f -A
+    git -C "$repo" -c user.name=control -c user.email=control@invalid \
+      -c core.hooksPath=/dev/null commit -qm planted
+    for form in --index '--history HEAD'; do
+      # Intentional word splitting separates the option from its revision.
+      # shellcheck disable=SC2086
+      if (cd "$repo" && "$checker" $form) 2> /dev/null; then
+        echo "public tree check passed a planted $planted ($form)" >&2
+        exit 1
+      fi
+    done
+  done
 }
 
 trace_smoke() {
@@ -688,6 +719,7 @@ case "$mode" in
       MINGW*|MSYS*) strict_flags="$strict_flags -D_CRT_SECURE_NO_WARNINGS" ;;
     esac
     compile_witness
+    compile_trace
     compile_play
     compile_sector
     "$cc" $strict_flags -fsyntax-only src/libretro_preview.c
@@ -699,6 +731,14 @@ case "$mode" in
       *) trace_smoke ;;
     esac
     echo "platform gate: pass"
+    ;;
+  --rtf)
+    compile_play
+    "$task_dir/play_witness" --write-fixture "$task_dir/play.bin"
+    # shellcheck disable=SC2086
+    "$cc" $strict_flags -O2 src/machine.c tools/measure-rtf.c \
+      -o "$task_dir/measure-rtf"
+    "$task_dir/measure-rtf" "$task_dir/play.bin"
     ;;
   --boot-quick)
     compile_witness
@@ -736,6 +776,7 @@ case "$mode" in
     tools/check-public-tree.sh --index
     tools/check-public-tree.sh --history HEAD
     tools/check-ci-policy.sh
+    checker_controls
     compile_witness
     compile_trace
     compile_play
@@ -804,7 +845,7 @@ case "$mode" in
     echo "gate-time-seconds=$((end_time - start_time))"
     ;;
   *)
-    echo "usage: tools/check.sh [--platform|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
     exit 2
     ;;
 esac

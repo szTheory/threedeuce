@@ -11,14 +11,17 @@ violations() {
     count=$((count + 1))
     body=$(sed 's/^[[:space:]]*#.*//' "$file")
     if printf '%s\n' "$body" | grep -q 'pull_request' &&
-      printf '%s\n' "$body" | grep -Eq '(macos|windows)-'; then
+      printf '%s\n' "$body" | grep -Eq '(macos|windows)-|workflows/platforms\.yml'; then
       echo "$file: macOS or Windows runner on a pull-request workflow"
     fi
     if printf '%s\n' "$body" |
-      grep -Eq 'gh release (create|upload)|action-gh-release|release-please|upload-release-asset'; then
+      grep -Eq 'gh release (create|upload)|gh api .*releases|action-gh-release|release-please|upload-release-asset'; then
       if ! printf '%s\n' "$body" | grep -q 'uses: ./.github/workflows/platforms.yml' ||
         ! printf '%s\n' "$body" | grep -Eq 'needs:.*platforms'; then
         echo "$file: publishes without needing the platform gate"
+      fi
+      if ! printf '%s\n' "$body" | grep -Eq 'run: tools/check\.sh[[:space:]]*$'; then
+        echo "$file: publishes without running the Linux gate"
       fi
     fi
   done
@@ -27,10 +30,11 @@ violations() {
 
 controls=$(mktemp -d "${TMPDIR:-/tmp}/threedeuce-ci-policy.XXXXXX")
 trap 'rm -rf "$controls"' EXIT HUP INT TERM
-mkdir "$controls/pr" "$controls/publish" "$controls/empty"
+mkdir "$controls/pr" "$controls/call" "$controls/publish" "$controls/empty"
+printf 'on: pull_request\njobs: {a: {uses: ./.github/workflows/platforms.yml}}\n' >"$controls/call/a.yml"
 printf 'on: pull_request\njobs: {a: {runs-on: macos-15}}\n' >"$controls/pr/a.yml"
 printf 'on: push\njobs: {a: {steps: [{run: gh release create v1}]}}\n' >"$controls/publish/a.yml"
-for planted in pr publish empty; do
+for planted in pr call publish empty; do
   if [ -z "$(violations "$controls/$planted")" ]; then
     echo "CI policy control passed a planted failure: $planted" >&2
     exit 1

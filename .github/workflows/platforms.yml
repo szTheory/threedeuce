@@ -23,9 +23,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
+          # In a called workflow the event and this ref are the caller's.
+          CALLER: ${{ github.workflow_ref }}
         run: |
           run=true
-          if [ "$EVENT" = schedule ]; then
+          case "$CALLER" in */platforms.yml@*) own=true ;; *) own=false ;; esac
+          if [ "$own" = true ] && [ "$EVENT" = schedule ]; then
             last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/platforms.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // ""')
             if [ "$last" = "$GITHUB_SHA" ]; then run=false; fi
           fi
