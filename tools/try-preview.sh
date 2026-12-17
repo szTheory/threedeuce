@@ -121,6 +121,16 @@ if [ -n "$stock" ]; then
     image_refused 'does not name a readable file.'
   size=$(wc -c < "$image" | tr -d ' ')
   [ "$size" = 1048576 ] || image_refused 'does not name a 1 MiB file.'
+  # Either would let settings, history or a log with paths leave .local. The
+  # patterns take abbreviations too.
+  for argument do
+    case "$argument" in
+      --ap*|--log*)
+        echo '--appendconfig and --log-file are not taken with --stock.' >&2
+        exit 2
+        ;;
+    esac
+  done
   # Everything written from here is private.
   umask 077
   if [ -z "$owner" ]; then

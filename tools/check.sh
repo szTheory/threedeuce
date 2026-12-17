@@ -907,6 +907,15 @@ stock_preview_control() {
     stock_preview_fail 'stock record, opt-in, content or log'
   fi
 
+  for argument in --appendconfig=x --log-file; do
+    stock_preview --stock "$argument" x
+    if [ "$stock_status" -ne 2 ] || [ -e "$stock_stub.args" ] ||
+      [ "$(stock_count)" != 1 ] || ! stock_clean || [ "$(cat "$stock_log")" != \
+      '--appendconfig and --log-file are not taken with --stock.' ]; then
+      stock_preview_fail "refused argument $argument"
+    fi
+  done
+
   # A person at the keyboard takes no slot.
   stock_preview --stock --owner
   stock_ran 1 'owner run'
