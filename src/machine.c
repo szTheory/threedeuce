@@ -81,6 +81,17 @@
 #define MACHINE_CLIO_VCNT UINT32_C(0x03400034)
 #define MACHINE_CLIO_VCNT_FIELD_PARITY UINT32_C(0x00000800)
 #define MACHINE_FIELD_LINES UINT64_C(263)
+/* Interrupt mask and timer control banks, each with a set and a clear
+   address. Nothing is delivered and no timer counts. */
+#define MACHINE_CLIO_MASK0_SET UINT32_C(0x03400048)
+#define MACHINE_CLIO_MASK0_CLEAR UINT32_C(0x0340004c)
+#define MACHINE_CLIO_MASK1_SET UINT32_C(0x03400068)
+#define MACHINE_CLIO_MASK1_CLEAR UINT32_C(0x0340006c)
+#define MACHINE_CLIO_TIMER_LOW_SET UINT32_C(0x03400200)
+#define MACHINE_CLIO_TIMER_LOW_CLEAR UINT32_C(0x03400204)
+#define MACHINE_CLIO_TIMER_HIGH_SET UINT32_C(0x03400208)
+#define MACHINE_CLIO_TIMER_HIGH_CLEAR UINT32_C(0x0340020c)
+#define MACHINE_CLIO_SET_CLEAR_BANKS 4U
 #define MACHINE_CLIO_IRQ UINT32_C(0x03400040)
 #define MACHINE_CLIO_IRQ_CLEAR UINT32_C(0x03400044)
 #define MACHINE_CLIO_ADBIO UINT32_C(0x03400084)
@@ -159,6 +170,7 @@ struct machine {
   uint32_t madam_sltime;
   uint32_t madam_mctl;
   uint32_t stored_words[MACHINE_STORED_WORDS];
+  uint32_t clio_set_clear[MACHINE_CLIO_SET_CLEAR_BANKS];
   /* Volatile. There is no persistence or save-memory export. */
   uint8_t nvram[MACHINE_NVRAM_SIZE];
   /* A copy of one VRAM page, taken when it was latched. */
@@ -343,6 +355,7 @@ static void reset_device_state(machine *instance) {
   instance->madam_sltime = MACHINE_MADAM_SLTIME_FIELDS;
   instance->madam_mctl = UINT32_C(0);
   (void)memset(instance->stored_words, 0, sizeof(instance->stored_words));
+  (void)memset(instance->clio_set_clear, 0, sizeof(instance->clio_set_clear));
   (void)memset(instance->nvram, 0, sizeof(instance->nvram));
   (void)memset(instance->sport_latch, 0, sizeof(instance->sport_latch));
   instance->sport_latched = 0;
@@ -508,9 +521,30 @@ static int stored_word(uint32_t address, size_t *out_slot,
   return 0;
 }
 
+/* Returns 1 for a set or clear address, with its bank and which of the two
+   it is. */
+static int set_clear_word(uint32_t address, size_t *out_slot, int *out_clear) {
+  static const uint32_t banks[MACHINE_CLIO_SET_CLEAR_BANKS][2] = {
+      {MACHINE_CLIO_MASK0_SET, MACHINE_CLIO_MASK0_CLEAR},
+      {MACHINE_CLIO_MASK1_SET, MACHINE_CLIO_MASK1_CLEAR},
+      {MACHINE_CLIO_TIMER_LOW_SET, MACHINE_CLIO_TIMER_LOW_CLEAR},
+      {MACHINE_CLIO_TIMER_HIGH_SET, MACHINE_CLIO_TIMER_HIGH_CLEAR},
+  };
+  size_t index;
+  for (index = 0U; index < MACHINE_CLIO_SET_CLEAR_BANKS; index += 1U) {
+    if (address == banks[index][0] || address == banks[index][1]) {
+      *out_slot = index;
+      *out_clear = address == banks[index][1];
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static machine_status read_word_at(const machine *instance, uint32_t address,
                                    uint32_t *out_value) {
   uint32_t offset;
+  int clear = 0;
   size_t slot = (size_t)0;
   uint32_t writable = UINT32_C(0);
   if (!aligned_word(address)) {
@@ -618,6 +652,10 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
     *out_value = (uint32_t)instance->sector_result;
     return MACHINE_STATUS_OK;
   }
+  if (set_clear_word(address, &slot, &clear)) {
+    *out_value = instance->clio_set_clear[slot];
+    return MACHINE_STATUS_OK;
+  }
   if (stored_word(address, &slot, &writable)) {
     *out_value = instance->stored_words[slot];
     return MACHINE_STATUS_OK;
@@ -641,6 +679,7 @@ static machine_status write_word_at(machine *instance, uint32_t address,
   uint32_t offset = UINT32_C(0);
   size_t slot = (size_t)0;
   uint32_t writable = UINT32_C(0);
+  int clear = 0;
   if (!aligned_word(address)) {
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_UNALIGNED,
@@ -870,6 +909,17 @@ static machine_status write_word_at(machine *instance, uint32_t address,
     instance->sector_result = instance->xbus_selected == UINT8_C(0)
                                   ? MACHINE_SECTOR_IDLE
                                   : MACHINE_SECTOR_REJECTED;
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (set_clear_word(address, &slot, &clear)) {
+    if (clear != 0) {
+      instance->clio_set_clear[slot] &= ~value;
+    } else {
+      instance->clio_set_clear[slot] |= value;
+    }
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);
