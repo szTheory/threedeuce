@@ -847,6 +847,7 @@ stock_preview_control() {
     stock_refused "$unreadable" 'unreadable image'
     # Without the permission test the open itself fails, as privacy protection
     # does after the test passed.
+    # shellcheck disable=SC2016
     sed 's| && \[ -r "\$image" \]||' "$try_copy" > "$try_copy.open"
     if cmp -s "$try_copy" "$try_copy.open"; then
       stock_preview_fail 'readability test not found'
