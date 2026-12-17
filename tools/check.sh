@@ -663,7 +663,8 @@ trace_smoke() {
   # code, 0x00020100 in supervisor mode before the user fetch of it, 0x08 in
   # user mode, 0x00020a30 in user mode before the interrupt, and 0x00020a30 in
   # supervisor mode after it. Each line prints once, the vector in supervisor
-  # mode and then the return in user mode.
+  # mode and then the return in user mode, although the guest interrupts and
+  # returns there a second time, as the stop past that pass shows.
   "$task_dir/trace-firmware" "$task_dir/kernel-swi.bin" > "$task_dir/kernel-swi.out"
   "$task_dir/trace-firmware" "$task_dir/kernel-swi.bin" > "$task_dir/kernel-swi-repeat.out"
   printf '%s\n' \
@@ -672,16 +673,16 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=8051 address=00010000 mode=13' \
-    'kernel-entry tick=8055 address=00010100 mode=13' \
-    'kernel-c-entry tick=8056 address=00011928 mode=13' \
-    'operator-entry tick=8065 address=00020000 mode=10' \
-    'operator-code tick=8073 address=00020100 mode=10' \
-    'swi-vector tick=8083 address=00000008 mode=13' \
-    'swi-return tick=8090 address=00020a30 mode=10' \
+    'kernel-image tick=8063 address=00010000 mode=13' \
+    'kernel-entry tick=8067 address=00010100 mode=13' \
+    'kernel-c-entry tick=8068 address=00011928 mode=13' \
+    'operator-entry tick=8077 address=00020000 mode=10' \
+    'operator-code tick=8085 address=00020100 mode=10' \
+    'swi-vector tick=8096 address=00000008 mode=13' \
+    'swi-return tick=8103 address=00020a30 mode=10' \
     'private-instruction value=ee000000' \
-    'first-stop reason=unsupported stage=decode tick=8091 address=00020a40' \
-    'guest-work attempted=8092' > "$task_dir/kernel-swi.expected"
+    'first-stop reason=unsupported stage=decode tick=8119 address=00020a4c' \
+    'guest-work attempted=8120' > "$task_dir/kernel-swi.expected"
   cmp "$task_dir/kernel-swi.expected" "$task_dir/kernel-swi.out"
   cmp "$task_dir/kernel-swi.expected" "$task_dir/kernel-swi-repeat.out"
 

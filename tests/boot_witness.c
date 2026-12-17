@@ -1940,7 +1940,8 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
        5. user fetch of 0x00020a30 before the next SWI;
        6. SWI at 0x00020a2c; its handler visits 0x00020a30, then returns there
           with a block load;
-       7. the stop word, in user mode. */
+       7. steps 6 and the return once more, so both traced fetches recur;
+       8. the stop word, in user mode. */
     static const kernel_patch patches[] = {
         {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
         {0x00010108U, 0x00011928U},
@@ -1969,11 +1970,15 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x00020014U, 0xe28f5000U}, /* ADD r5, pc, #0: 0x2001c. */
         {0x00020018U, 0xea000284U}, /* B 0x00020a30. */
         {0x0002001cU, 0xe3a07c02U}, /* MOV r7, #0x200. */
-        {0x00020020U, 0xea000281U}, /* B 0x00020a2c. */
+        {0x00020020U, 0xea000280U}, /* B 0x00020a28. */
         {0x00020100U, 0xe1a0f005U}, /* MOV pc, r5. */
+        {0x00020a28U, 0xe3a06000U}, /* MOV r6, #0. */
         {0x00020a2cU, 0xef000000U}, /* SWI, handled at 0x200. */
         {0x00020a30U, 0xe1a0f005U}, /* MOV pc, r5. */
-        {0x00020a40U, 0xee000000U}, /* Stop. */
+        {0x00020a40U, 0xe2866001U}, /* ADD r6, r6, #1. */
+        {0x00020a44U, 0xe3560002U}, /* CMP r6, #2. */
+        {0x00020a48U, 0x3afffff7U}, /* BCC 0x00020a2c. */
+        {0x00020a4cU, 0xee000000U}, /* Stop. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -2084,9 +2089,10 @@ static void test_software_interrupt_path(void) {
   load_fixture(instance, image);
   REQUIRE(machine_advance(instance, 10000U, NULL, NULL, &stop) ==
                   MACHINE_STATUS_UNSUPPORTED &&
-              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 8091U &&
-              stop.cpu_address == UINT32_C(0x00020a40),
+              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 8119U &&
+              stop.cpu_address == UINT32_C(0x00020a4c),
           "the interrupt guest returns past its software interrupt");
+  REQUIRE(reg(instance, 6U) == 2U, "the interrupt guest interrupts twice more");
   REQUIRE(reg(instance, 5U) == UINT32_C(0x00020a40) &&
               reg(instance, 7U) == UINT32_C(0x00000200),
           "the interrupt guest takes the second handler and its last visit");
