@@ -773,6 +773,37 @@ static void test_stock_list_rules(void) {
              MACHINE_VIDEO_DRAWN);
 
   {
+    /* The guest's pointer store becomes a no-op; a written zero still refuses. */
+    stock_image_options options = stock_image_default_options();
+    play_observations observations;
+    machine *instance = NULL;
+    size_t stores = (size_t)0;
+    size_t at;
+    stock_image_build(image, STOCK_IMAGE_SIZE, &options);
+    for (at = (size_t)0x10; at < STOCK_CODE_LITERALS; at += (size_t)4) {
+      if (image[at] == 0xe5U && image[at + 1] == 0x83U &&
+          image[at + 2] == 0x40U && image[at + 3] == 0x00U) {
+        stores += (size_t)1;
+        if (stores == (size_t)2) { /* The first one is in the copy loop. */
+          put_word(image, at, UINT32_C(0xe1a00000));
+        }
+      }
+    }
+    (void)memset(&observations, 0, sizeof(observations));
+    REQUIRE(stores == (size_t)2 &&
+                machine_create(&instance) == MACHINE_STATUS_OK &&
+                machine_load_firmware(instance, image, STOCK_IMAGE_SIZE) ==
+                    MACHINE_STATUS_OK &&
+                advance_to(instance, PLAY_FIRST_FIELD, &observations) &&
+                machine_video_status(instance) == MACHINE_VIDEO_NONE &&
+                observations.frames == (size_t)0,
+            "no list pointer yet is not a refusal");
+    machine_destroy(instance);
+    stock_case(image, "written zero list pointer", UINT32_C(0), NULL, (size_t)0,
+               MACHINE_VIDEO_LIST_RANGE);
+  }
+
+  {
     /* A refused header must not be read: the offset it would fall back to
        holds a control word that refuses for another reason. */
     const stock_image_word words[] = {

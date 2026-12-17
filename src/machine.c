@@ -173,6 +173,7 @@ struct machine {
   int pending_a;
   int latched_a;
   uint32_t vdl_start;
+  int vdl_start_written;
   machine_video_result video_status;
   /* MSYSBits selects the DRAM and VRAM map. MCTL and SLTime are stored for
      readback only and change no DMA, scanout or timing. */
@@ -360,6 +361,7 @@ static void reset_device_state(machine *instance) {
   instance->pending_a = 0;
   instance->latched_a = 0;
   instance->vdl_start = UINT32_C(0);
+  instance->vdl_start_written = 0;
   instance->video_status = MACHINE_VIDEO_NONE;
   instance->madam_msysbits = MACHINE_MADAM_MSYSBITS_RESET;
   instance->madam_sltime = MACHINE_MADAM_SLTIME_FIELDS;
@@ -841,6 +843,7 @@ static machine_status write_word_at(machine *instance, uint32_t address,
   }
   if (address == MACHINE_MADAM_VDL_START) {
     instance->vdl_start = value;
+    instance->vdl_start_written = 1;
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);
@@ -1258,7 +1261,10 @@ static void scanout_frame(machine *instance, uint64_t tick,
     table.green[index] = level;
     table.blue[index] = level;
   }
-  instance->video_status = walk_vdl(instance, &table, &bitmap);
+  /* Until the guest names a list there is none to walk or to refuse. */
+  instance->video_status = instance->vdl_start_written != 0
+                               ? walk_vdl(instance, &table, &bitmap)
+                               : MACHINE_VIDEO_NONE;
   if (instance->video_status != MACHINE_VIDEO_DRAWN) {
     return;
   }
