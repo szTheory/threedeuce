@@ -35,9 +35,14 @@ fi
 # A home directory names its owner. The pattern does not match its own text.
 home_pattern='/(Users|home)/[A-Za-z0-9._-]+/'
 if [ "$mode" = --index ]; then
-    leaked=$(git grep --cached -lE "$home_pattern" || true)
+    # git grep exits 1 for no match; anything higher means it did not look.
+    status=0
+    leaked=$(git grep --cached -lE "$home_pattern") || status=$?
+    [ "$status" -le 1 ] || exit "$status"
 else
-    leaked=$(git log --full-history -1 --format=%H -G"$home_pattern" "$revision")
+    # --text reads binary files; -m shows what a merge resolution added.
+    leaked=$(git log --full-history --text -m -1 --format=%H \
+      -G"$home_pattern" "$revision")
 fi
 if [ -n "$leaked" ]; then
     printf '%s\n' 'Public Git contains an absolute home directory path.' >&2

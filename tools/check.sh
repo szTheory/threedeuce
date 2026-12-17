@@ -84,7 +84,7 @@ checker_controls() {
   printf '%s\n' 'int planted(void);' \
     'int planted(void) { int *p = 0; return *p; }' > "$task_dir/planted.c"
   if (analyze_source "$task_dir/planted.c") > "$task_dir/planted.log" 2>&1 ||
-    ! grep -q 'static analysis reported' "$task_dir/planted.log"; then
+    ! grep -q 'null pointer' "$task_dir/planted.log"; then
     echo "static analysis passed a planted finding" >&2
     exit 1
   fi
@@ -93,8 +93,14 @@ checker_controls() {
     repo="$task_dir/planted-$planted"
     git init -q "$repo"
     case "$planted" in
-      private-path) mkdir "$repo/.planning" && echo x > "$repo/.planning/x" ;;
-      home-path) printf '/%s/someone/project\n' Users > "$repo/notes" ;;
+      private-path)
+        expected='reserved private path'
+        mkdir "$repo/.planning" && echo x > "$repo/.planning/x"
+        ;;
+      home-path)
+        expected='home directory path'
+        printf '/%s/someone/project\n' Users > "$repo/notes"
+        ;;
     esac
     git -C "$repo" add -f -A
     git -C "$repo" -c user.name=control -c user.email=control@invalid \
@@ -102,8 +108,9 @@ checker_controls() {
     for form in --index '--history HEAD'; do
       # Intentional word splitting separates the option from its revision.
       # shellcheck disable=SC2086
-      if (cd "$repo" && "$checker" $form) 2> /dev/null; then
-        echo "public tree check passed a planted $planted ($form)" >&2
+      if (cd "$repo" && "$checker" $form) 2> "$task_dir/planted.log" ||
+        ! grep -q "$expected" "$task_dir/planted.log"; then
+        echo "public tree check missed a planted $planted ($form)" >&2
         exit 1
       fi
     done
@@ -782,6 +789,7 @@ case "$mode" in
     compile_play
     compile_sector
     compile_libretro_sources
+    "$cc" $strict_flags -fsyntax-only tools/measure-rtf.c
     "$task_dir/boot_witness"
     "$task_dir/play_witness"
     "$task_dir/sector_witness"
@@ -819,7 +827,7 @@ case "$mode" in
     # reports are confined to the task-owned temporary directory.
     for source in src/machine.c tests/boot_witness.c tests/play_witness.c \
       tests/sector_witness.c tools/trace-firmware.c src/libretro_preview.c \
-      tests/libretro_preview_abi.c; do
+      tests/libretro_preview_abi.c tools/measure-rtf.c; do
       analyze_source "$source"
     done
     trace_smoke
