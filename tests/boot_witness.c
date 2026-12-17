@@ -1571,7 +1571,8 @@ typedef enum kernel_variant {
   KERNEL_RETURN,
   KERNEL_MODES,
   KERNEL_C_SKIP,
-  KERNEL_C_LOOP
+  KERNEL_C_LOOP,
+  KERNEL_CREATE
 } kernel_variant;
 
 typedef struct kernel_patch {
@@ -1755,6 +1756,25 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
+  if (variant == KERNEL_CREATE) {
+    /* From the C entry: multiply, store to MADAM, then reach the address of
+       operator task creation. */
+    static const kernel_patch patches[] = {
+        {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
+        {0x00010108U, 0x00011928U},
+        {0x00011928U, 0xe3a00003U}, /* MOV r0, #3. */
+        {0x0001192cU, 0xe3a01007U}, /* MOV r1, #7. */
+        {0x00011930U, 0xe0030190U}, /* MUL r3, r0, r1. */
+        {0x00011934U, 0xe0243190U}, /* MLA r4, r0, r1, r3. */
+        {0x00011938U, 0xe3a02633U}, /* MOV r2, #0x03300000. */
+        {0x0001193cU, 0xe3a05000U}, /* MOV r5, #0. */
+        {0x00011940U, 0xe5825020U}, /* STR r5, [r2, #0x20]. */
+        {0x00011944U, 0xe5926020U}, /* LDR r6, [r2, #0x20]. */
+        {0x00011948U, 0xeaffffc2U}, /* B 0x00011858. */
+        {0x00011858U, 0xef000000U}, /* SWI. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
   put_be32(image, 0xc0U, UINT32_C(0xe1a00000)); /* MOV r0, r0. */
   put_be32(image, 0xc4U, header_exit);
   put_be32(image, 0xc8U, UINT32_C(0x0001000c));
@@ -1793,6 +1813,33 @@ static void test_mode_switch_path(void) {
           "status reads show the mode before and after the switch");
   REQUIRE(reg(instance, 2U) == 2U && reg(instance, 13U) == 1U,
           "each mode keeps its own stack pointer");
+  free(image);
+  machine_destroy(instance);
+}
+
+static void test_kernel_create_path(void) {
+  machine *instance;
+  uint8_t *image;
+  machine_stop stop;
+  uint32_t value = 1U;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  build_kernel_image(image, KERNEL_CREATE);
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 10000U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_UNSUPPORTED &&
+              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 8005U &&
+              stop.cpu_address == UINT32_C(0x00011858),
+          "the create guest reaches operator task creation");
+  REQUIRE(reg(instance, 3U) == 21U && reg(instance, 4U) == 42U,
+          "the create guest multiplies and accumulates");
+  REQUIRE(reg(instance, 6U) == 0U &&
+              machine_inspect_word(instance, UINT32_C(0x03300020), &value) ==
+                  MACHINE_STATUS_OK &&
+              value == 0U,
+          "the abort bits word stores zero and reads back");
   free(image);
   machine_destroy(instance);
 }
@@ -2886,7 +2933,7 @@ static void test_pc_writes_and_refusals(machine *instance, uint8_t *image) {
       0xe080f211U, 0xe08f4211U, 0xe080421fU, 0xe0804f11U, /* R15 shifts. */
       0xe1b0f001U, 0xe25ef004U, 0xe3b0f000U, /* S with Rd of 15. */
       0xe1004001U, 0xe3204001U, 0xe1404001U, 0xe1604001U, /* S clear. */
-      0xe0040291U, 0xe1004091U, 0xe1d040b0U, 0xe0004ff1U, /* Bits 7 and 4. */
+      0xe0040294U, 0xe1004091U, 0xe1d040b0U, 0xe0004ff1U, /* Bits 7 and 4. */
       0xe1104001U, 0xe1304001U, 0xe1504001U, 0xe1704001U, /* Compare Rd. */
       0xe3504001U,
       0xe1a14001U, 0xe1e14001U, 0xe3a14001U, /* Move with Rn. */
@@ -5124,6 +5171,10 @@ int main(int argc, char **argv) {
     return export_kernel_fixture(argv[2], KERNEL_C_SKIP) ? EXIT_SUCCESS
                                                       : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-create") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_CREATE) ? EXIT_SUCCESS
+                                                         : EXIT_FAILURE;
+  }
   if (argc == 3 && strcmp(argv[1], "--write-kernel-c-loop") == 0) {
     return export_kernel_fixture(argv[2], KERNEL_C_LOOP) ? EXIT_SUCCESS
                                                       : EXIT_FAILURE;
@@ -5143,7 +5194,8 @@ int main(int argc, char **argv) {
                   "--write-kernel-skip-second PATH|"
                   "--write-kernel-stale PATH|"
                   "--write-kernel-return PATH|--write-kernel-modes PATH|"
-                  "--write-kernel-c-skip PATH|--write-kernel-c-loop PATH]\n");
+                  "--write-kernel-c-skip PATH|--write-kernel-c-loop PATH|"
+                  "--write-kernel-create PATH]\n");
     return EXIT_FAILURE;
   }
 
@@ -5192,6 +5244,7 @@ int main(int argc, char **argv) {
   test_line_counter();
   test_kernel_handoff();
   test_mode_switch_path();
+  test_kernel_create_path();
   test_processor_modes();
   test_saved_status_banks();
   test_aligned_pc_writes();

@@ -95,7 +95,7 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-sizing-wrong "$task_dir/sizing-wrong.bin"
   "$task_dir/boot_witness" --write-vram-entry "$task_dir/vram-entry.bin"
   for variant in entry other bypass vram rom twice calls skip skip-first \
-    skip-second stale return modes c-skip c-loop; do
+    skip-second stale return modes c-skip c-loop create; do
     "$task_dir/boot_witness" "--write-kernel-$variant" \
       "$task_dir/kernel-$variant.bin"
   done
@@ -443,6 +443,24 @@ trace_smoke() {
     'first-stop reason=budget stage=budget tick=10000000 address=00011928' \
     'guest-work attempted=10000000' > "$task_dir/kernel-c-loop.expected"
   cmp "$task_dir/kernel-c-loop.expected" "$task_dir/kernel-c-loop.out"
+
+  # Multiply and a kernel device word on the way to operator task creation.
+  "$task_dir/trace-firmware" "$task_dir/kernel-create.bin" > "$task_dir/kernel-create.out"
+  "$task_dir/trace-firmware" "$task_dir/kernel-create.bin" > "$task_dir/kernel-create-repeat.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=7991 address=00010000' \
+    'kernel-entry tick=7995 address=00010100' \
+    'kernel-c-entry tick=7996 address=00011928' \
+    'operator-create tick=8005 address=00011858' \
+    'first-stop reason=unsupported stage=decode tick=8005 address=00011858' \
+    'guest-work attempted=8006' > "$task_dir/kernel-create.expected"
+  cmp "$task_dir/kernel-create.expected" "$task_dir/kernel-create.out"
+  cmp "$task_dir/kernel-create.expected" "$task_dir/kernel-create-repeat.out"
 
   if negative_output=$("$task_dir/trace-firmware" "$task_dir/short.bin"); then
     echo "short trace input unexpectedly admitted" >&2
