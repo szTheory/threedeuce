@@ -128,6 +128,45 @@ if [ -n "$stock" ]; then
 fi
 
 mkdir -p .local/try
+if [ -n "$stock" ]; then
+  # The copy, config and log have fixed names and the core is rebuilt in place,
+  # so one stock run goes at a time.
+  copy=$root/.local/try/stock.td3diag
+  config=$root/.local/try/stock.cfg
+  run_log=$root/.local/try/stock.log
+  lock=$root/.local/try/stock.lock
+  run=
+  child=
+  if ! mkdir "$lock" 2> /dev/null; then
+    echo 'Another stock run is active. If none is, remove .local/try/stock.lock.' >&2
+    exit 2
+  fi
+
+  # However the script ends, the image copy goes and the slot gets its status.
+  # shellcheck disable=SC2329
+  finish() {
+    status=$?
+    rm -f "$copy" 2> /dev/null || :
+    if [ -n "$run" ]; then
+      printf 'status=%s\n' "$status" >> "$run/record"
+      cp "$run_log" "$run/stock.log" 2> /dev/null || :
+    fi
+    rmdir "$lock" 2> /dev/null || :
+  }
+  # A background child ignores INT in a script, so it is sent TERM.
+  # shellcheck disable=SC2329
+  stop() {
+    if [ -n "$child" ]; then
+      kill "$child" 2> /dev/null || :
+      wait "$child" 2> /dev/null || :
+    fi
+    exit "$1"
+  }
+  trap finish EXIT
+  trap 'stop 129' HUP
+  trap 'stop 130' INT
+  trap 'stop 143' TERM
+fi
 # Compiler messages carry full paths, so they go to the log.
 log=.local/try/build.log
 build_failed() {
@@ -148,45 +187,15 @@ if [ -z "$stock" ]; then
   exec "$program" "$@" -L "$core" "$content"
 fi
 
-copy=$root/.local/try/stock.td3diag
-config=$root/.local/try/stock.cfg
-run_log=$root/.local/try/stock.log
-run=
-child=
-if [ -z "$owner" ]; then
-  stock_reserve < "$image"
-  run=$root/$stock_slot
-fi
-
-# However the script ends, the image copy goes and the slot gets its status.
-# shellcheck disable=SC2329
-finish() {
-  status=$?
-  rm -f "$copy" 2> /dev/null || :
-  if [ -n "$run" ]; then
-    printf 'status=%s\n' "$status" >> "$run/record"
-    cp "$run_log" "$run/stock.log" 2> /dev/null || :
-  fi
-}
-# A background child ignores INT in a script, so it is sent TERM.
-# shellcheck disable=SC2329
-stop() {
-  if [ -n "$child" ]; then
-    kill "$child" 2> /dev/null || :
-    wait "$child" 2> /dev/null || :
-  fi
-  exit "$1"
-}
-trap finish EXIT
-trap 'stop 129' HUP
-trap 'stop 130' INT
-trap 'stop 143' TERM
-
 # A log left by an earlier run must not pass for this one.
 rm -f "$copy" "$run_log" 2> /dev/null || :
 if ! cp "$image" "$copy" 2> /dev/null || ! chmod 600 "$copy" 2> /dev/null; then
   echo 'The image could not be copied into .local/try.' >&2
   exit 1
+fi
+if [ -z "$owner" ]; then
+  stock_reserve < "$image"
+  run=$root/$stock_slot
 fi
 # No settings or history are saved, and an unfocused window keeps running.
 printf '%s = "false"\n' config_save_on_exit history_list_enable \

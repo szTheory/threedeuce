@@ -809,7 +809,7 @@ stock_preview_control() {
   # No path in the output, and no image copy left.
   stock_clean() {
     ! grep -qF -e "${task_dir##*/}" -e 'authored stock' "$stock_log" &&
-      [ ! -e "$stock_copy" ]
+      [ ! -e "$stock_copy" ] && [ ! -e "$stock_repo/.local/try/stock.lock" ]
   }
   # stock_refused MESSAGE NAME: no slot and no launch.
   stock_refused() {
@@ -919,6 +919,17 @@ stock_preview_control() {
   done
   [ -s "$stock_stub.pid" ] && [ -e "$stock_copy" ] ||
     stock_preview_fail 'waiting program'
+  # A second stock run is refused and leaves the first one's files alone.
+  second_status=0
+  (stock_exec --stock --owner) > "$task_dir/second.log" 2>&1 ||
+    second_status=$?
+  if [ "$second_status" -ne 2 ] || [ ! -e "$stock_copy" ] ||
+    [ "$(cat "$task_dir/second.log")" != \
+      'Another stock run is active. If none is, remove .local/try/stock.lock.' ]
+  then
+    cat "$task_dir/second.log" >&2
+    stock_preview_fail 'second stock run'
+  fi
   kill -TERM "$stock_child"
   stock_status=0
   wait "$stock_child" || stock_status=$?
