@@ -2076,6 +2076,17 @@ static void test_user_status(machine *instance, uint8_t *image) {
     load_fixture(instance, image);
     require_refused(instance, address, refused[index]);
   }
+
+  /* Reserved bits above the control byte are refused in user mode too. */
+  {
+    uint32_t address;
+    start_program(&code, image);
+    emit_mode(&code, 0xd0U);
+    emit_load(&code, 1U, 0x400001d0U);
+    address = emit(&code, UINT32_C(0xe129f001)); /* MSR CPSR, r1. */
+    load_fixture(instance, image);
+    require_refused(instance, address, UINT32_C(0xe129f001));
+  }
 }
 
 /* One refused word after a valid SPSR write, with source in r1. */
