@@ -533,31 +533,62 @@ stock_allow() {
   stock_git commit -qm control
 }
 
-# tools/try-preview.sh in a throwaway copy of the files it needs. Every case
-# sets THREEDEUCE_RETROARCH to a stub or a missing file, so no window opens.
+# tools/try-preview.sh in a throwaway copy of the files it needs. No window can
+# open, even from a regressed script: the copy passes the program it selects to
+# a recording stub instead of running it, and its Applications folders are moved
+# under the task directory.
 try_preview_control() {
   try_repo="$task_dir/try-repo"
   try_stub="$task_dir/try-stub"
   try_args="$task_dir/try-stub.args"
+  try_root="$task_dir/try-system"
+  try_home="$task_dir/try-home"
+  try_bin="$task_dir/try-bin"
+  try_app=Applications/RetroArch.app/Contents/MacOS/RetroArch
   try_log="$task_dir/try.log"
   mkdir -p "$try_repo/tools" "$try_repo/src" "$try_repo/fixtures" \
     "$try_repo/tests" "$try_repo/third_party/libretro"
-  for file in tools/check.sh tools/try-preview.sh src/machine.c src/machine.h \
+  for file in tools/check.sh src/machine.c src/machine.h \
     src/libretro_preview.c fixtures/play_image.h tests/play_witness.c \
     third_party/libretro/libretro.h; do
     cp "$file" "$try_repo/$file"
   done
   git init -q "$try_repo"
+  # Both rewrites are checked before anything runs: one launch line, replaced.
+  # shellcheck disable=SC2016
+  sed -e 's|^exec "$program" |exec "$THREEDEUCE_TEST_STUB" "$program" |' \
+    -e 's|/Applications/|$THREEDEUCE_TEST_ROOT/Applications/|g' \
+    tools/try-preview.sh > "$try_repo/tools/try-preview.sh"
+  # shellcheck disable=SC2016
+  if [ "$(grep -c '^[[:space:]]*exec ' "$try_repo/tools/try-preview.sh")" != 1 ] ||
+    ! grep -qxF 'exec "$THREEDEUCE_TEST_STUB" "$program" "$@" -L "$core" "$content"' \
+      "$try_repo/tools/try-preview.sh"; then
+    echo "try preview control: the launch line changed, so nothing was run" >&2
+    exit 1
+  fi
+  chmod +x "$try_repo/tools/try-preview.sh"
   # The stub must expand its own variables.
   # shellcheck disable=SC2016
   printf '%s\n' '#!/bin/sh' 'printf '\''%s\n'\'' "$@" > "$0.args"' > "$try_stub"
   chmod +x "$try_stub"
+  # Harmless stand-ins for anything a regression might find on PATH, and for an
+  # installed RetroArch.
+  mkdir -p "$try_bin" "$try_root/${try_app%/*}" "$try_home"
+  printf '%s\n' '#!/bin/sh' 'exit 97' > "$try_bin/retroarch"
+  chmod +x "$try_bin/retroarch"
+  # One file where the filesystem ignores case.
+  [ -e "$try_bin/RetroArch" ] || cp "$try_bin/retroarch" "$try_bin/RetroArch"
+  cp "$try_bin/retroarch" "$try_bin/open"
+  cp "$try_bin/retroarch" "$try_root/$try_app"
   # try_run PROGRAM COMPILER [ARGUMENT...], from outside the copy.
   try_run() {
     try_program=$1
     try_compiler=$2
     shift 2
-    (cd "$task_dir" && THREEDEUCE_RETROARCH="$try_program" CC="$try_compiler" \
+    rm -f "$try_args"
+    (cd "$task_dir" && PATH="$try_bin:$PATH" HOME="$try_home" \
+      THREEDEUCE_TEST_STUB="$try_stub" THREEDEUCE_TEST_ROOT="$try_root" \
+      THREEDEUCE_RETROARCH="$try_program" CC="$try_compiler" \
       "$try_repo/tools/try-preview.sh" "$@") > "$try_log" 2>&1
   }
   try_fail() {
@@ -584,10 +615,11 @@ try_preview_control() {
   core="$try_repo/.local/try/threedeuce_libretro.$extension"
   content="$try_repo/.local/try/threedeuce-diagnostic.td3diag"
   {
-    read -r first && read -r second && read -r third &&
+    read -r selected && read -r first && read -r second && read -r third &&
       read -r core_argument && read -r content_argument && ! read -r _
   } < "$try_args" || try_fail 'argument count'
-  if [ "$first $second $third" != '--max-frames 1 -L' ]; then
+  if [ "$selected" != "$try_stub" ] ||
+    [ "$first $second $third" != '--max-frames 1 -L' ]; then
     try_fail 'arguments'
   fi
   case "$core_argument" in
