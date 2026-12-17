@@ -110,13 +110,17 @@ checker_controls() {
     exit 1
   fi
   checker=$(pwd)/tools/check-public-tree.sh
-  for planted in private-path home-path; do
+  for planted in private-path env-file home-path; do
     repo="$task_dir/planted-$planted"
     git init -q "$repo"
     case "$planted" in
       private-path)
         expected='reserved private path'
         mkdir "$repo/.planning" && echo x > "$repo/.planning/x"
+        ;;
+      env-file)
+        expected='reserved private path'
+        echo x > "$repo/.env"
         ;;
       home-path)
         expected='home directory path'
