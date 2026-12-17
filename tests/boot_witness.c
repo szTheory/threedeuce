@@ -1584,7 +1584,8 @@ typedef enum kernel_variant {
   KERNEL_OPERATOR_SVC,
   KERNEL_OPERATOR_SKIP,
   KERNEL_OPERATOR_EARLY,
-  KERNEL_OPERATOR_TWICE
+  KERNEL_OPERATOR_TWICE,
+  KERNEL_SWI
 } kernel_variant;
 
 typedef struct kernel_patch {
@@ -1593,14 +1594,24 @@ typedef struct kernel_patch {
 } kernel_patch;
 
 /* Replace the final jump with a ROM routine at offset 0x200 that stores each
-   word and then enters the header. It adds one tick and three per word. */
+   word and then enters the header. It adds one tick and three per word. The
+   literal pool follows the routine at PATCH_POOL. */
+#define PATCH_CODE 0x200U
+#define PATCH_POOL 0x600U
+
 static void patch_kernel(uint8_t *image, const kernel_patch *patches,
                          size_t count) {
-  uint32_t offset = 0x200U;
+  uint32_t offset = PATCH_CODE;
   size_t index;
+  /* Twelve bytes per word and the final jump must end below the pool. */
+  int fits = count <= (PATCH_POOL - PATCH_CODE - 4U) / 12U;
+  REQUIRE(fits, "the patch routine ends below its literal pool");
+  if (!fits) {
+    return;
+  }
   put_be32(image, 0x90U, UINT32_C(0xea00005a)); /* B 0x03000200. */
   for (index = 0U; index < count; index += 1U) {
-    uint32_t pool = 0x300U + (uint32_t)index * 8U;
+    uint32_t pool = PATCH_POOL + (uint32_t)index * 8U;
     put_be32(image, pool, patches[index].word);
     put_be32(image, pool + 4U, patches[index].address);
     /* LDR r1, =word; LDR r11, =address; STR r1, [r11]. */
@@ -1917,6 +1928,27 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
+  if (variant == KERNEL_SWI) {
+    /* The operator's user code takes one software interrupt, and its handler
+       returns to user mode with a block load. */
+    static const kernel_patch patches[] = {
+        {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
+        {0x00010108U, 0x00011928U},
+        {0x00000008U, 0xea00003cU}, /* B 0x00000100. */
+        {0x00000100U, 0xe92d4f00U}, /* STMDB sp!, {r8-fp, lr}. */
+        {0x00000104U, 0xe8fd8f00U}, /* LDMIA sp!, {r8-fp, pc}^. */
+        {0x00011928U, 0xe3a0da13U}, /* MOV sp, #0x13000. */
+        {0x0001192cU, 0xe3a01010U}, /* MOV r1, #0x10. */
+        {0x00011930U, 0xe169f001U}, /* MSR SPSR, r1. */
+        {0x00011934U, 0xe3a0e802U}, /* MOV lr, #0x20000. */
+        {0x00011938U, 0xe1b0f00eU}, /* MOVS pc, lr. */
+        {0x00020000U, 0xea00003eU}, /* B 0x00020100. */
+        {0x00020100U, 0xea000249U}, /* B 0x00020a2c. */
+        {0x00020a2cU, 0xef000000U}, /* SWI. */
+        {0x00020a30U, 0xee000000U}, /* Stop. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
   put_be32(image, 0xc0U, UINT32_C(0xe1a00000)); /* MOV r0, r0. */
   put_be32(image, 0xc4U, header_exit);
   put_be32(image, 0xc8U, UINT32_C(0x0001000c));
@@ -2008,6 +2040,32 @@ static void test_operator_path(void) {
                   MACHINE_STATUS_OK &&
               value == UINT32_C(0x03300000),
           "the fence word reads back the stored word");
+  free(image);
+  machine_destroy(instance);
+}
+
+static void test_software_interrupt_path(void) {
+  machine *instance;
+  uint8_t *image;
+  machine_stop stop;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  build_kernel_image(image, KERNEL_SWI);
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 10000U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_UNSUPPORTED &&
+              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 8013U &&
+              stop.cpu_address == UINT32_C(0x00020a30),
+          "the interrupt guest returns past its software interrupt");
+  REQUIRE(reg(instance, 13U) == 0U && reg(instance, 14U) == 0U,
+          "the interrupt guest stops on the user stack and link registers");
+  REQUIRE(reg(instance, 8U) == UINT32_C(0x03400000) &&
+              word_at(instance, UINT32_C(0x00012fec)) ==
+                  UINT32_C(0x03400000) &&
+              word_at(instance, UINT32_C(0x00012ffc)) == UINT32_C(0x00020a30),
+          "the handler pushed the shared register and its link");
   free(image);
   machine_destroy(instance);
 }
@@ -6951,6 +7009,10 @@ int main(int argc, char **argv) {
     return export_kernel_fixture(argv[2], KERNEL_OPERATOR_TWICE) ? EXIT_SUCCESS
                                                                  : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-swi") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_SWI) ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE;
+  }
   if (argc == 3 && strcmp(argv[1], "--write-kernel-c-bounds") == 0) {
     return export_kernel_fixture(argv[2], KERNEL_C_BOUNDS) ? EXIT_SUCCESS
                                                            : EXIT_FAILURE;
@@ -6979,6 +7041,7 @@ int main(int argc, char **argv) {
                   "--write-kernel-operator-svc PATH|"
                   "--write-kernel-operator-skip PATH|"
                   "--write-kernel-operator-early PATH|"
+                  "--write-kernel-swi PATH|"
                   "--write-fault-read PATH|"
                   "--write-fault-byte PATH|--write-fault-block PATH]\n");
     return EXIT_FAILURE;
@@ -7031,6 +7094,7 @@ int main(int argc, char **argv) {
   test_mode_switch_path();
   test_kernel_create_path();
   test_operator_path();
+  test_software_interrupt_path();
   test_user_bank_load();
   test_software_interrupt();
   test_event_mode();
