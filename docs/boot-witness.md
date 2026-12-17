@@ -554,8 +554,10 @@ of the fetch in hexadecimal (`13` is supervisor, `10` is user). An
 `0x00020000` after `kernel-c-entry`. An `operator-code` line reports the first
 successful user-mode DRAM fetch of `0x00020100` after `operator-entry`. A fetch
 of either address in another mode prints nothing and does not use up the line.
-Both addresses come from static reading. The lines are address reports: they do
-not show that the operator task works.
+Both addresses come from static reading. The `operator-entry` and
+`operator-code` lines report fetches at those addresses in user mode and print
+even over zeroed memory, so they do not show what code is there. Nor do they
+show that the operator task works.
 
 The first-stop tick is the zero-based attempted instruction where a guest
 fault occurs. `guest-work attempted` is the total attempt count, including a
