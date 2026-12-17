@@ -1371,19 +1371,25 @@ static machine_status execute_multiply(machine *instance, uint32_t word,
   int accumulate = (word & UINT32_C(0x00200000)) != UINT32_C(0);
   int writes_flags = (word & UINT32_C(0x00100000)) != UINT32_C(0);
   uint32_t addend;
+  uint32_t result;
 
   /* R15 is not an operand or destination, and Rd equal to Rm gives no
      usable result on hardware. */
-  if (writes_flags || destination == 15U || register_m == 15U ||
+  if (destination == 15U || register_m == 15U ||
       register_s == 15U || (accumulate && register_n == 15U) ||
       destination == register_m) {
     return MACHINE_STATUS_UNSUPPORTED;
   }
   addend = accumulate ? instance->registers[register_n] : UINT32_C(0);
-  instance->registers[destination] =
-      (uint32_t)((uint64_t)instance->registers[register_m] *
-                     instance->registers[register_s] +
-                 addend);
+  result = (uint32_t)((uint64_t)instance->registers[register_m] *
+                          instance->registers[register_s] +
+                      addend);
+  instance->registers[destination] = result;
+  if (writes_flags) {
+    /* The data sheet leaves C meaningless, so C and V are kept. */
+    instance->cpsr_flags =
+        nz_flags(result) | (instance->cpsr_flags & UINT32_C(0x30000000));
+  }
   instance->pc = instruction_address + UINT32_C(4);
   return MACHINE_STATUS_OK;
 }
