@@ -4165,37 +4165,44 @@ static void step(machine *instance, unsigned count) {
           "a software interrupt guest keeps running");
 }
 
-/* A supervisor enters user code, which interrupts twice. The handler records
-   its entry state in r1 to r4, pushes, and returns with a block load. */
-static void test_software_interrupt_round_trip(machine *instance,
-                                               uint8_t *image,
-                                               uint32_t user_status) {
-  uint32_t handler = UINT32_C(0x100);
-  uint32_t handled = (user_status & UINT32_C(0xf0000040)) | 0x93U;
-  program code;
-  uint32_t movs;
-  uint32_t link;
-  uint32_t first;
-  uint32_t second;
-  unsigned visit;
-
-  start_program(&code, image);
+/* A program with a branch to the handler at the vector. */
+static void start_vectored(program *code, uint8_t *image, uint32_t handler) {
+  start_program(code, image);
   emit_branch(image, 0U, 0x10U);
   emit_branch(image, SWI_VECTOR, handler);
-  code.at = 0x10U;
+  code->at = 0x10U;
+}
+
+#define SWI_HANDLER UINT32_C(0x100)
+
+typedef struct swi_guest {
+  uint32_t movs;
+  uint32_t first;
+  uint32_t second;
+} swi_guest;
+
+/* A supervisor enters user code, which interrupts twice. The handler records
+   its entry state in r1 to r4, pushes, and returns with a block load. */
+static swi_guest load_swi_guest(machine *instance, uint8_t *image,
+                                uint32_t user_status) {
+  swi_guest guest;
+  program code;
+  uint32_t link;
+
+  start_vectored(&code, image, SWI_HANDLER);
   emit_load(&code, 13U, SWI_STACK);
   emit_load(&code, 1U, user_status);
   (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
   link = code.pool;
   emit_load(&code, 14U, 0U);
-  movs = emit(&code, UINT32_C(0xe1b0f00e)); /* MOVS pc, lr. */
+  guest.movs = emit(&code, UINT32_C(0xe1b0f00e)); /* MOVS pc, lr. */
   put_be32(image, link, code.at);
   emit_mov(&code, 13U, 0x71U);
   emit_mov(&code, 14U, 0x72U);
-  first = emit(&code, SWI_WORD);
+  guest.first = emit(&code, SWI_WORD);
   (void)emit(&code, UINT32_C(0xe10f0000)); /* MRS r0, CPSR. */
-  second = emit(&code, SWI_WORD);
-  code.at = handler;
+  guest.second = emit(&code, SWI_WORD);
+  code.at = SWI_HANDLER;
   (void)emit(&code, UINT32_C(0xe10f1000)); /* MRS r1, CPSR. */
   (void)emit(&code, UINT32_C(0xe14f2000)); /* MRS r2, SPSR. */
   (void)emit(&code, UINT32_C(0xe1a0300e)); /* MOV r3, lr. */
@@ -4205,11 +4212,21 @@ static void test_software_interrupt_round_trip(machine *instance,
 
   load_fixture(instance, image);
   step(instance, 1U);
-  run_to(instance, movs);
+  run_to(instance, guest.movs);
   step(instance, 1U);
-  run_to(instance, first);
+  run_to(instance, guest.first);
+  return guest;
+}
+
+static void test_software_interrupt_round_trip(machine *instance,
+                                               uint8_t *image,
+                                               uint32_t user_status) {
+  uint32_t handled = (user_status & UINT32_C(0xf0000040)) | 0x93U;
+  swi_guest guest = load_swi_guest(instance, image, user_status);
+  unsigned visit;
+
   for (visit = 0U; visit < 2U; visit += 1U) {
-    uint32_t swi = visit == 0U ? first : second;
+    uint32_t swi = visit == 0U ? guest.first : guest.second;
     step(instance, 1U);
     REQUIRE(reg(instance, 15U) == SWI_VECTOR,
             "a software interrupt continues at vector 0x08");
@@ -4234,6 +4251,269 @@ static void test_software_interrupt_round_trip(machine *instance,
   }
 }
 
+/* The interrupt and its fetches carry the old mode, the vector and the return
+   loads the supervisor mode, and the fetch after the return the user mode. */
+static void test_software_interrupt_events(machine *instance, uint8_t *image) {
+  swi_guest guest = load_swi_guest(instance, image, 0x00000010U);
+  const machine_event *event;
+  event_log log;
+  machine_stop stop;
+  size_t index;
+  size_t fetches = 0U;
+  size_t loads = 0U;
+  int okay = 1;
+
+  (void)memset(&log, 0, sizeof(log));
+  REQUIRE(machine_advance(instance, 9U, observe, &log, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              !log.overflow,
+          "the interrupt event guest runs");
+  for (index = 0U; index < log.count; index += 1U) {
+    event = &log.events[index];
+    if (event->kind == MACHINE_EVENT_FETCH) {
+      if (fetches == 0U) {
+        okay &= event->instruction_address == guest.first &&
+                event->mode == 0x10U;
+      } else if (fetches == 1U) {
+        okay &= event->instruction_address == SWI_VECTOR &&
+                event->mode == 0x13U;
+      } else if (fetches == 8U) {
+        okay &= event->instruction_address == guest.first + 4U &&
+                event->mode == 0x10U;
+      } else {
+        okay &= event->mode == 0x13U;
+      }
+      fetches += 1U;
+    } else if (event->kind == MACHINE_EVENT_READ &&
+               event->instruction_address == SWI_HANDLER + 20U) {
+      okay &= event->mode == 0x13U;
+      loads += 1U;
+    }
+  }
+  REQUIRE(okay && fetches == 9U && loads == 5U,
+          "entry and return events carry the processor mode");
+}
+
+/* A return without writeback keeps the supervisor stack pointer. */
+static void test_return_without_writeback(machine *instance, uint8_t *image) {
+  program code;
+  uint32_t target;
+
+  start_program(&code, image);
+  emit_load(&code, 13U, SWI_STACK);
+  target = code.pool;
+  emit_load(&code, 0U, 0U);
+  (void)emit(&code, UINT32_C(0xe58d0000)); /* STR r0, [sp]. */
+  emit_load(&code, 1U, 0x500000d3U);
+  (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+  (void)emit(&code, UINT32_C(0xe8dd8000)); /* LDMIA sp, {pc}^. */
+  (void)emit(&code, UINT32_C(0xee000000));
+  put_be32(image, target, code.at);
+  (void)emit(&code, UINT32_C(0xe10f2000)); /* MRS r2, CPSR. */
+  load_fixture(instance, image);
+  step(instance, 7U);
+  REQUIRE(reg(instance, 2U) == 0x500000d3U && reg(instance, 13U) == SWI_STACK,
+          "a return without writeback keeps the stack pointer");
+}
+
+/* A return loads the bank of the mode it leaves, not the user bank. */
+static void test_return_from_fiq(machine *instance, uint8_t *image) {
+  program code;
+  uint32_t target;
+
+  start_program(&code, image);
+  emit_mov(&code, 8U, 0x11U); /* Shared with user mode. */
+  emit_mode(&code, 0xd1U);
+  emit_load(&code, 13U, SWI_STACK);
+  emit_mov(&code, 0U, 0x99U);
+  (void)emit(&code, UINT32_C(0xe58d0000)); /* STR r0, [sp]. */
+  target = code.pool;
+  emit_load(&code, 0U, 0U);
+  (void)emit(&code, UINT32_C(0xe58d0004)); /* STR r0, [sp, #4]. */
+  emit_load(&code, 1U, 0x000000d3U);
+  (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+  (void)emit(&code, UINT32_C(0xe8dd8100)); /* LDMIA sp, {r8, pc}^. */
+  (void)emit(&code, UINT32_C(0xee000000));
+  put_be32(image, target, code.at);
+  emit_mov(&code, 2U, 0U);
+  emit_mode(&code, 0xd1U);
+  load_fixture(instance, image);
+  step(instance, 11U);
+  REQUIRE(reg(instance, 8U) == 0x11U, "a return leaves the user bank alone");
+  step(instance, 1U);
+  REQUIRE(reg(instance, 8U) == 0x99U, "a return loads the current bank");
+}
+
+/* MSR CPSR_f, #flags, through r1. */
+static void emit_flags(program *code, uint32_t flags) {
+  emit_load(code, 1U, flags);
+  (void)emit(code, UINT32_C(0xe128f001));
+}
+
+static void test_supervisor_software_interrupt(machine *instance,
+                                               uint8_t *image) {
+  program code;
+  uint32_t swi;
+
+  start_vectored(&code, image, SWI_HANDLER);
+  emit_load(&code, 1U, 0x90000010U);
+  (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+  emit_mov(&code, 13U, 0x61U);
+  emit_mov(&code, 14U, 0x62U);
+  emit_flags(&code, 0x60000000U);
+  swi = emit(&code, SWI_WORD);
+  code.at = SWI_HANDLER;
+  (void)emit(&code, UINT32_C(0xe10f1000)); /* MRS r1, CPSR. */
+  (void)emit(&code, UINT32_C(0xe14f2000)); /* MRS r2, SPSR. */
+  (void)emit(&code, UINT32_C(0xe1a0300e)); /* MOV r3, lr. */
+  load_fixture(instance, image);
+  step(instance, 1U);
+  run_to(instance, swi);
+  step(instance, 5U);
+  REQUIRE(reg(instance, 1U) == 0x600000d3U &&
+              reg(instance, 2U) == 0x600000d3U &&
+              reg(instance, 3U) == swi + 4U && reg(instance, 13U) == 0x61U,
+          "a supervisor interrupt overwrites its link and saved status");
+
+  /* Z set, under NE. */
+  start_vectored(&code, image, SWI_HANDLER);
+  emit_load(&code, 1U, 0x90000010U);
+  (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+  emit_mov(&code, 14U, 0x62U);
+  emit_flags(&code, 0x40000000U);
+  swi = emit(&code, UINT32_C(0x1f000000));
+  (void)emit(&code, UINT32_C(0xe14f2000)); /* MRS r2, SPSR. */
+  (void)emit(&code, UINT32_C(0xe1a0300e)); /* MOV r3, lr. */
+  (void)emit(&code, UINT32_C(0xe10f0000)); /* MRS r0, CPSR. */
+  load_fixture(instance, image);
+  step(instance, 1U);
+  run_to(instance, swi);
+  step(instance, 1U);
+  REQUIRE(reg(instance, 15U) == swi + 4U,
+          "a failed condition interrupt only advances");
+  step(instance, 3U);
+  REQUIRE(reg(instance, 0U) == 0x400000d3U &&
+              reg(instance, 2U) == 0x90000010U && reg(instance, 3U) == 0x62U,
+          "a failed condition keeps the supervisor saved registers");
+
+  start_vectored(&code, image, SWI_HANDLER);
+  emit_load(&code, 1U, 0x40000010U);
+  (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+  emit_mov(&code, 14U, code.at + 8U);
+  (void)emit(&code, UINT32_C(0xe1b0f00e)); /* MOVS pc, lr. */
+  swi = emit(&code, UINT32_C(0x1f000000));
+  (void)emit(&code, UINT32_C(0xe10f0000)); /* MRS r0, CPSR. */
+  load_fixture(instance, image);
+  step(instance, 1U);
+  run_to(instance, swi);
+  step(instance, 2U);
+  REQUIRE(reg(instance, 15U) == swi + 8U && reg(instance, 0U) == 0x40000010U,
+          "a failed condition keeps user mode");
+}
+
+#define SWI_RETURN UINT32_C(0xe8fd8f00) /* LDMIA sp!, {r8-fp, pc}^. */
+
+static void test_refused_returns(machine *instance, uint8_t *image) {
+  static const uint32_t forms[] = {
+      0xe8cd8000U, /* STMIA sp, {pc}^. */
+      0xe8fd0100U, /* A user bank load with writeback. */
+      0xe8fda000U, /* A return with the base in the list. */
+      0xe8ff8000U, /* A return with R15 as base. */
+  };
+  program code;
+  event_log log;
+  machine_stop stop;
+  uint32_t address;
+  size_t mode;
+  size_t index;
+
+  /* User mode, while supervisor mode has a written saved status. */
+  start_program(&code, image);
+  emit_load(&code, 1U, 0x00000010U);
+  (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+  emit_mov(&code, 14U, code.at + 8U);
+  (void)emit(&code, UINT32_C(0xe1b0f00e)); /* MOVS pc, lr. */
+  emit_load(&code, 13U, SWI_STACK);
+  emit_mov(&code, 14U, 0x72U);
+  address = emit(&code, SWI_RETURN);
+  load_fixture(instance, image);
+  require_refused(instance, address, SWI_RETURN);
+  load_fixture(instance, image);
+  run_to(instance, address);
+  (void)memset(&log, 0, sizeof(log));
+  REQUIRE(machine_advance(instance, 1U, observe, &log, &stop) ==
+                  MACHINE_STATUS_UNSUPPORTED &&
+              count_kind(&log, MACHINE_EVENT_FETCH) == 1U &&
+              count_kind(&log, MACHINE_EVENT_READ) == 0U,
+          "a refused return reads no data");
+
+  for (mode = 0U; mode < PRIVILEGED_MODES; mode += 1U) {
+    start_program(&code, image);
+    /* Another mode's saved status is written, and its bank differs. */
+    emit_mode(&code, privileged[(mode + 1U) % PRIVILEGED_MODES]);
+    emit_mov(&code, 13U, 0x51U);
+    emit_mov(&code, 14U, 0x52U);
+    emit_load(&code, 1U, 0x000000d3U);
+    (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+    emit_mode(&code, privileged[mode]);
+    emit_load(&code, 13U, SWI_STACK);
+    emit_mov(&code, 14U, 0x62U);
+    address = emit(&code, SWI_RETURN);
+    load_fixture(instance, image);
+    require_refused(instance, address, SWI_RETURN);
+  }
+
+  for (index = 0U; index < COUNT_OF(forms); index += 1U) {
+    refuse_word(instance, image, forms[index], 0x10U);
+  }
+}
+
+/* A return whose load fails changes no register, the base included. */
+static void test_failed_returns(machine *instance, uint8_t *image) {
+  static const struct {
+    uint32_t base;
+    machine_status status;
+  } rows[] = {
+      /* The third word is unmapped. */
+      {0x002ffff8U, MACHINE_STATUS_DATA_UNMAPPED},
+      {0x00200102U, MACHINE_STATUS_DATA_UNALIGNED},
+  };
+  size_t row;
+  for (row = 0U; row < COUNT_OF(rows); row += 1U) {
+    program code;
+    uint32_t before[16];
+    uint32_t address;
+    machine_stop stop;
+    unsigned index;
+    int okay;
+
+    start_program(&code, image);
+    put_be32(image, 0x900U, 0x71U);
+    put_be32(image, 0x904U, 0x72U);
+    emit_load(&code, 2U, 0x03000900U);
+    (void)emit(&code, UINT32_C(0xe8d26000)); /* LDMIA r2, {sp, lr}^. */
+    emit_mov(&code, 13U, 0x61U);
+    emit_mov(&code, 14U, 0x62U);
+    emit_load(&code, 1U, 0x00000010U);
+    (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+    emit_load(&code, 0U, rows[row].base);
+    address = emit(&code, UINT32_C(0xe8f0e000)); /* LDMIA r0!,{sp,lr,pc}^. */
+    load_fixture(instance, image);
+    run_to(instance, address);
+    for (index = 0U; index < 16U; index += 1U) {
+      before[index] = reg(instance, index);
+    }
+    okay = machine_advance(instance, 1U, NULL, NULL, &stop) ==
+               rows[row].status &&
+           stop.stage == MACHINE_STAGE_DATA_READ &&
+           stop.cpu_address == address;
+    for (index = 0U; index < 16U; index += 1U) {
+      okay &= reg(instance, index) == before[index];
+    }
+    REQUIRE(okay, "a failed return changes no register");
+  }
+}
+
 static void test_software_interrupt(void) {
   machine *instance;
   uint8_t *image;
@@ -4242,6 +4522,13 @@ static void test_software_interrupt(void) {
     return;
   }
   test_software_interrupt_round_trip(instance, image, 0xa0000010U);
+  test_software_interrupt_round_trip(instance, image, 0x60000050U);
+  test_software_interrupt_events(instance, image);
+  test_return_without_writeback(instance, image);
+  test_return_from_fiq(instance, image);
+  test_supervisor_software_interrupt(instance, image);
+  test_refused_returns(instance, image);
+  test_failed_returns(instance, image);
   free(image);
   machine_destroy(instance);
 }
@@ -6284,6 +6571,154 @@ static void test_decoder_sweep(void) {
   machine_destroy(instance);
 }
 
+#define RETURN_SEED UINT32_C(0x6c8e9cf5)
+#define RETURN_CASES 512U
+#define RETURN_WINDOW UINT32_C(0x002fff80)
+#define RETURN_WINDOW_WORDS 32U
+#define RETURN_END UINT32_C(0x00300000) /* The first unmapped address. */
+
+/* Validate before commit for a return with a written saved status. Every
+   prediction comes from the drawn values, not from the machine. */
+static void test_return_property(void) {
+  static const uint32_t modes[] = {0x10U, 0x12U, 0x13U};
+  /* r13 and r14 as seeded in the user, IRQ and supervisor banks. */
+  static const uint32_t banks[][2] = {
+      {0x71U, 0x72U}, {0x51U, 0x52U}, {0x61U, 0x62U}};
+  machine *instance;
+  uint8_t *image;
+  program code;
+  uint32_t window[RETURN_WINDOW_WORDS];
+  uint32_t state = RETURN_SEED;
+  uint32_t saved_at;
+  uint32_t base_at;
+  uint32_t address;
+  size_t completed = 0U;
+  size_t unmapped = 0U;
+  size_t unaligned = 0U;
+  size_t index;
+  unsigned number;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  start_program(&code, image);
+  put_be32(image, 0x900U, banks[0][0]);
+  put_be32(image, 0x904U, banks[0][1]);
+  emit_load(&code, 2U, 0x03000900U);
+  (void)emit(&code, UINT32_C(0xe8d26000)); /* LDMIA r2, {sp, lr}^. */
+  emit_mode(&code, 0xd2U);
+  emit_mov(&code, 13U, banks[1][0]);
+  emit_mov(&code, 14U, banks[1][1]);
+  emit_mode(&code, 0xd3U);
+  emit_mov(&code, 13U, banks[2][0]);
+  emit_mov(&code, 14U, banks[2][1]);
+  emit_load(&code, 3U, RETURN_WINDOW);
+  for (number = 0U; number < RETURN_WINDOW_WORDS; number += 1U) {
+    window[number] = xorshift32(&state);
+    emit_load(&code, 2U, window[number]);
+    (void)emit(&code, UINT32_C(0xe4832004)); /* STR r2, [r3], #4. */
+  }
+  saved_at = code.pool;
+  emit_load(&code, 1U, 0U);
+  (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+  for (number = 1U; number <= 7U; number += 1U) {
+    emit_mov(&code, number, 0x80U + number);
+  }
+  base_at = code.pool;
+  emit_load(&code, 0U, 0U);
+  address = code.at;
+
+  for (index = 0U; index < RETURN_CASES; index += 1U) {
+    uint32_t shape = xorshift32(&state);
+    uint32_t flags = xorshift32(&state) & UINT32_C(0xf0000000);
+    unsigned target = (unsigned)(xorshift32(&state) % 3U);
+    uint32_t list = (xorshift32(&state) & UINT32_C(0x60fe)) | 0x8000U;
+    uint32_t base =
+        UINT32_C(0x002fffc0) + (xorshift32(&state) % 32U) * UINT32_C(4);
+    uint32_t pre = shape & 1U;
+    uint32_t up = (shape >> 1U) & 1U;
+    uint32_t writeback = (shape >> 2U) & 1U;
+    uint32_t word = UINT32_C(0xe8500000) | (pre << 24U) | (up << 23U) |
+                    (writeback << 21U) | list;
+    uint32_t before[16];
+    uint32_t expected[16];
+    uint32_t count = 0U;
+    uint32_t lowest;
+    uint32_t next;
+    machine_status status;
+    machine_status predicted;
+    machine_stop stop;
+    int okay;
+
+    for (number = 0U; number < 16U; number += 1U) {
+      count += (list >> number) & 1U;
+    }
+    lowest = up != 0U ? base + pre * 4U : base - count * 4U + (1U - pre) * 4U;
+    /* Unaligned only where every byte stays mapped, so faults never compete. */
+    if (((shape >> 3U) & 3U) == 0U && lowest + count * 4U < RETURN_END) {
+      uint32_t offset = 1U + (shape >> 5U) % 3U;
+      base += offset;
+      lowest += offset;
+      predicted = MACHINE_STATUS_DATA_UNALIGNED;
+    } else if (lowest + (count - 1U) * 4U >= RETURN_END) {
+      predicted = MACHINE_STATUS_DATA_UNMAPPED;
+    } else {
+      predicted = MACHINE_STATUS_BUDGET;
+    }
+
+    put_be32(image, saved_at, flags | 0xc0U | modes[target]);
+    put_be32(image, base_at, base);
+    put_be32(image, address, word);
+    load_fixture(instance, image);
+    run_to(instance, address);
+    for (number = 0U; number < 16U; number += 1U) {
+      before[number] = reg(instance, number);
+      expected[number] = before[number];
+    }
+    status = machine_advance(instance, 1U, NULL, NULL, &stop);
+    okay = status == predicted;
+    if (predicted == MACHINE_STATUS_BUDGET) {
+      completed += 1U;
+      next = (lowest - RETURN_WINDOW) / 4U;
+      if (modes[target] != 0x13U) {
+        expected[13] = banks[target][0];
+        expected[14] = banks[target][1];
+      }
+      for (number = 0U; number < 16U; number += 1U) {
+        if ((list & (UINT32_C(1) << number)) != 0U) {
+          uint32_t value = next < RETURN_WINDOW_WORDS ? window[next] : 0U;
+          if (number == 15U) {
+            expected[15] = value & ~UINT32_C(3);
+          } else if (number < 13U || modes[target] == 0x13U) {
+            expected[number] = value;
+          }
+          next += 1U;
+        }
+      }
+      if (writeback != 0U) {
+        expected[0] = up != 0U ? base + count * 4U : base - count * 4U;
+      }
+    } else {
+      unmapped += predicted == MACHINE_STATUS_DATA_UNMAPPED ? 1U : 0U;
+      unaligned += predicted == MACHINE_STATUS_DATA_UNALIGNED ? 1U : 0U;
+      okay &= stop.stage == MACHINE_STAGE_DATA_READ;
+    }
+    for (number = 0U; number < 16U; number += 1U) {
+      okay &= reg(instance, number) == expected[number];
+    }
+    if (!okay) {
+      (void)fprintf(stderr, "return case %zu word %08x seed %08x\n", index,
+                    (unsigned)word, (unsigned)RETURN_SEED);
+      REQUIRE(0, "a return completes as predicted or changes nothing");
+      break;
+    }
+  }
+  REQUIRE(completed != 0U && unmapped != 0U && unaligned != 0U,
+          "random returns cover completed, unmapped and unaligned loads");
+  free(image);
+  machine_destroy(instance);
+}
+
 #define OP_LDM UINT32_C(0xe8920008) /* LDMIA r2, {r3}. */
 #define OP_STM UINT32_C(0xe8820008) /* STMIA r2, {r3}. */
 
@@ -6616,6 +7051,7 @@ int main(int argc, char **argv) {
   test_clio_set_clear();
   test_refused_access_widths();
   test_decoder_sweep();
+  test_return_property();
   if (failures != 0U) {
     (void)fprintf(stderr, "boot witness: %u assertion(s) failed\n", failures);
     return EXIT_FAILURE;
