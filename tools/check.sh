@@ -91,7 +91,7 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-sizing-wrong "$task_dir/sizing-wrong.bin"
   "$task_dir/boot_witness" --write-vram-entry "$task_dir/vram-entry.bin"
   for variant in entry other bypass vram rom twice calls skip skip-first \
-    skip-second stale return; do
+    skip-second stale return modes; do
     "$task_dir/boot_witness" "--write-kernel-$variant" \
       "$task_dir/kernel-$variant.bin"
   done
@@ -110,6 +110,7 @@ trace_smoke() {
     'post-remap-fetch tick=3 address=03000018' \
     'kernel-image tick=16327 address=00010000' \
     'kernel-entry tick=16331 address=00010010' \
+    'kernel-c-entry tick=17937 address=00011928' \
     'first-stop reason=fetch-unmapped stage=fetch tick=786375 address=00300000' \
     'guest-work attempted=786376' > "$task_dir/positive.expected"
   cmp "$task_dir/positive.expected" "$task_dir/positive.out"
@@ -395,6 +396,23 @@ trace_smoke() {
     'first-stop reason=unsupported stage=decode tick=7978 address=00010100' \
     'guest-work attempted=7979' > "$task_dir/kernel-stale.expected"
   cmp "$task_dir/kernel-stale.expected" "$task_dir/kernel-stale.out"
+
+  # A mode switch and an unaligned PC write on the way to the kernel C entry.
+  "$task_dir/trace-firmware" "$task_dir/kernel-modes.bin" > "$task_dir/kernel-modes.out"
+  "$task_dir/trace-firmware" "$task_dir/kernel-modes.bin" > "$task_dir/kernel-modes-repeat.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=7985 address=00010000' \
+    'kernel-entry tick=7989 address=00010100' \
+    'kernel-c-entry tick=7997 address=00011928' \
+    'first-stop reason=unsupported stage=decode tick=7997 address=00011928' \
+    'guest-work attempted=7998' > "$task_dir/kernel-modes.expected"
+  cmp "$task_dir/kernel-modes.expected" "$task_dir/kernel-modes.out"
+  cmp "$task_dir/kernel-modes.expected" "$task_dir/kernel-modes-repeat.out"
 
   if negative_output=$("$task_dir/trace-firmware" "$task_dir/short.bin"); then
     echo "short trace input unexpectedly admitted" >&2

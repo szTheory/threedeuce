@@ -381,19 +381,19 @@ static void test_register_mov(void) {
               MACHINE_STATUS_OK,
           "MOV to PC fixture admission");
   REQUIRE(machine_advance(instance, 4U, NULL, NULL, &stop) ==
-              MACHINE_STATUS_FETCH_UNALIGNED &&
-              stop.stage == MACHINE_STAGE_FETCH && stop.cpu_address == 0x5aU,
-          "MOV to PC transfers and an unaligned target stops at fetch");
+              MACHINE_STATUS_BUDGET && stop.cpu_address == 0x5cU,
+          "MOV to PC drops the low bits of its target");
   free(image);
   machine_destroy(instance);
 }
 
 static void test_cpsr_write_preserves_reset_control(void) {
   static const uint32_t refused[] = {
-      UINT32_C(0x400000d2), /* IRQ mode instead of supervisor mode. */
-      UINT32_C(0x40000053), /* IRQ unmasked. */
-      UINT32_C(0x40000093), /* FIQ unmasked. */
       UINT32_C(0x400001d3), /* A reserved bit is set. */
+      UINT32_C(0x400000c0), /* Unmodelled modes. */
+      UINT32_C(0x400000d4),
+      UINT32_C(0x400000df),
+      UINT32_C(0x400000f3), /* Bit 5 is reserved. */
   };
   machine *instance = NULL;
   uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, 1U);
@@ -847,17 +847,21 @@ static void test_first_stops_and_budgets(void) {
 
   (void)memset(generated, 0, BOOT_IMAGE_SIZE);
   put_be32(generated, (size_t)0, UINT32_C(0xe59ff000));
-  put_be32(generated, (size_t)8, UINT32_C(0x00000001));
+  put_be32(generated, (size_t)8, UINT32_C(0x00000041));
+  put_be32(generated, (size_t)0x40U, UINT32_C(0xe3a0205a)); /* MOV r2, #0x5a. */
   REQUIRE(machine_load_firmware(instance, generated, BOOT_IMAGE_SIZE) ==
               MACHINE_STATUS_OK,
-          "unaligned fetch fixture admission");
-  (void)memset(&log, 0, sizeof(log));
-  REQUIRE(machine_advance(instance, UINT64_C(4), observe, &log, &first) ==
-              MACHINE_STATUS_FETCH_UNALIGNED,
-          "unaligned target fetch is typed");
-  REQUIRE(first.stage == MACHINE_STAGE_FETCH && first.tick == UINT64_C(1) &&
-              first.cpu_address == UINT32_C(1),
-          "unaligned target first-stop details");
+          "unaligned target fixture admission");
+  {
+    uint32_t marker = 0U;
+    REQUIRE(machine_advance(instance, UINT64_C(2), NULL, NULL, &first) ==
+                    MACHINE_STATUS_BUDGET &&
+                first.cpu_address == UINT32_C(0x44) &&
+                machine_read_register(instance, 2U, &marker) ==
+                    MACHINE_STATUS_OK &&
+                marker == UINT32_C(0x5a),
+            "LDR to PC drops the low bits of its target");
+  }
 
   (void)memset(generated, 0, BOOT_IMAGE_SIZE);
   put_be32(generated, (size_t)0, UINT32_C(0xe59ff000));
@@ -1535,7 +1539,8 @@ typedef enum kernel_variant {
   KERNEL_SKIP_FIRST,
   KERNEL_SKIP_SECOND,
   KERNEL_STALE,
-  KERNEL_RETURN
+  KERNEL_RETURN,
+  KERNEL_MODES
 } kernel_variant;
 
 typedef struct kernel_patch {
@@ -1684,6 +1689,22 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
+  if (variant == KERNEL_MODES) {
+    /* The kernel entry switches mode and back, then writes an unaligned PC. */
+    static const kernel_patch patches[] = {
+        {0x00010100U, 0xe10f0000U}, /* MRS r0, CPSR. */
+        {0x00010104U, 0xe3a0d001U}, /* MOV sp, #1. */
+        {0x00010108U, 0xe321f0d2U}, /* MSR CPSR_c, #0xd2. */
+        {0x0001010cU, 0xe3a0d002U}, /* MOV sp, #2. */
+        {0x00010110U, 0xe10f1000U}, /* MRS r1, CPSR. */
+        {0x00010114U, 0xe1a0200dU}, /* MOV r2, sp. */
+        {0x00010118U, 0xe321f0d3U}, /* MSR CPSR_c, #0xd3. */
+        {0x0001011cU, 0xe59ff000U}, /* LDR pc, [pc]. */
+        {0x00010124U, 0x00011929U},
+        {0x00011928U, 0xef000000U}, /* SWI. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
   put_be32(image, 0xc0U, UINT32_C(0xe1a00000)); /* MOV r0, r0. */
   put_be32(image, 0xc4U, header_exit);
   put_be32(image, 0xc8U, UINT32_C(0x0001000c));
@@ -1700,6 +1721,30 @@ static int export_kernel_fixture(const char *path, kernel_variant variant) {
   okay = write_bytes(path, image, BOOT_IMAGE_SIZE);
   free(image);
   return okay;
+}
+
+static void test_mode_switch_path(void) {
+  machine *instance;
+  uint8_t *image;
+  machine_stop stop;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  build_kernel_image(image, KERNEL_MODES);
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 10000U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_UNSUPPORTED &&
+              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 7997U &&
+              stop.cpu_address == UINT32_C(0x00011928),
+          "the mode guest reaches its unaligned PC target");
+  REQUIRE(reg(instance, 0U) == UINT32_C(0x600000d3) &&
+              reg(instance, 1U) == UINT32_C(0x600000d2),
+          "status reads show the mode before and after the switch");
+  REQUIRE(reg(instance, 2U) == 2U && reg(instance, 13U) == 1U,
+          "each mode keeps its own stack pointer");
+  free(image);
+  machine_destroy(instance);
 }
 
 static void test_kernel_handoff(void) {
@@ -2119,7 +2164,6 @@ static void test_pc_writes_and_refusals(machine *instance, uint8_t *image) {
       0xe080f211U, 0xe08f4211U, 0xe080421fU, 0xe0804f11U, /* R15 shifts. */
       0xe1b0f001U, 0xe25ef004U, 0xe3b0f000U, /* S with Rd of 15. */
       0xe1004001U, 0xe3204001U, 0xe1404001U, 0xe1604001U, /* S clear. */
-      0xe10f4000U, 0xe329f0d3U, /* MRS CPSR and MSR immediate. */
       0xe0040291U, 0xe1004091U, 0xe1d040b0U, 0xe0004ff1U, /* Bits 7 and 4. */
       0xe1104001U, 0xe1304001U, 0xe1504001U, 0xe1704001U, /* Compare Rd. */
       0xe3504001U,
@@ -4350,6 +4394,10 @@ int main(int argc, char **argv) {
     return export_kernel_fixture(argv[2], KERNEL_RETURN) ? EXIT_SUCCESS
                                                       : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-modes") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_MODES) ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE;
+  }
   if (argc != 1) {
     (void)fprintf(stderr,
                   "usage: boot_witness [--write-fixture PATH|--write-short PATH|"
@@ -4364,7 +4412,7 @@ int main(int argc, char **argv) {
                   "--write-kernel-skip PATH|--write-kernel-skip-first PATH|"
                   "--write-kernel-skip-second PATH|"
                   "--write-kernel-stale PATH|"
-                  "--write-kernel-return PATH]\n");
+                  "--write-kernel-return PATH|--write-kernel-modes PATH]\n");
     return EXIT_FAILURE;
   }
 
@@ -4412,6 +4460,7 @@ int main(int argc, char **argv) {
   test_madam_control();
   test_line_counter();
   test_kernel_handoff();
+  test_mode_switch_path();
   test_byte_store_to_rom_is_read_only();
   test_condition_field();
   test_data_processing();
