@@ -142,9 +142,11 @@ value, and cold reset restores zero. The selector records configuration
 without changing the authored scanout timing. See the [CLIO ADBCTL
 specification](https://3dodev.com/_media/documentation/hardware/opera/opera_-_hardware_addresses_1993-10-20_.pdf#page=26).
 
-CLIO ADBIO at `0x03400084` models pad 0 and its direction bit. Word reads
-return the driven level when configured as an output and pulled-low input
-otherwise. Writes driving other pads remain unsupported.
+CLIO ADBIO at `0x03400084` models pins 0 and 1 (bits 0 and 1) and their
+direction bits (bits 4 and 5). A word write is accepted when no other bit is
+set. A word read returns the direction bits, and each pin bit only where its
+direction bit makes it an output; an input pin reads pulled low. A write with
+any other bit stops at data-write and keeps the latch. Cold reset clears it.
 
 The modeled cold reset sets CLIO CSTATBITS bit 0 at `0x03400028`. Word
 reads return the power-on latch. Writing zero clears it. Writing one can
@@ -201,16 +203,91 @@ addresses are refused.
 
 SLTime at `0x0330000c` is a read/write word that resets to `0x007fffff` and
 accepts bits 22:0. A refused value stops at data-write and preserves the stored
-word. Byte access and MCTL at offset 8 are refused. See the [MADAM register
+word. Byte access to these words is refused. See the [MADAM register
 specification](https://3dodev.com/_media/documentation/hardware/opera/opera_-_hardware_addresses_1993-10-20_.pdf#page=8).
+
+## Devices used between the DRAM entry and the unpacked image
+
+The public [Portfolio OS sources](https://github.com/trapexit/portfolio_os)
+corroborate the addresses and uses below: `clio.h`, `madam.h`, `inthard.h`,
+`ramdevice.c` and `sportdev.c`. They belong to a later system than the FZ-1
+boot code, so they are not proof of its behavior. No code was copied from them
+or from an emulator. Each refusal stops with the existing typed bus status and
+changes no register, memory or device state.
+
+### Video line counter
+
+A word read of `0x03400034` returns the video line in bits 10:0 and the field
+parity in bit 11. There are 263 lines per field, and the field period is the
+same 12,512,500,000 / 60,000 attempted instructions that paces the field
+latch.
+
+The counter is derived from attempted guest work only. **It is not hardware
+timing**: a guest that waits for a line waits for an instruction count, and no
+cycle, pixel or scanline duration is modeled. Line 0 of field 0 at reset is an
+unmeasured choice. Word writes, byte access and block stores are refused.
+
+### MADAM control
+
+MCTL at `0x03300008` is a read/write word that resets to zero and accepts
+values with no bits outside bits 13 and 14 (`0x6000`), the display enables.
+The bits are stored for readback and have **no DMA or scanout effect**. The
+reset value of zero is an unmeasured choice. Other values and byte access are
+refused.
+
+### Horizontal delay
+
+HDelay at `0x03400080` accepts a word store of at most `0xff`. It has no
+effect and holds no state. Larger values, loads and byte access are refused.
+
+### NVRAM
+
+The window `0x03140000` to `0x0315fffc` holds 32768 bytes, one in the low byte
+of each word. A word store keeps the low byte of any value and a word load
+returns it zero-extended. `LDR`, `STR`, `LDM` and `STM` work before and after
+the remap. A block store classifies every target first, so a range that leaves
+the window writes nothing. Byte access and the neighbouring addresses are
+refused, and an unaligned address stops as data-unaligned.
+
+NVRAM here is **volatile**. It belongs to one machine instance, a load or
+reset clears it, and there is no persistence or save-memory export.
+
+### SPORT page operations
+
+Page N is the 2048 bytes of fitted VRAM at offset N times 2048, for 512 pages,
+whatever MSYSBits selects.
+
+| Access | Address | Effect |
+| --- | --- | --- |
+| Word `LDR` | `0x03200000 + 4N` | Copy page N into the latch and return zero. |
+| Word `STR` of `0xffffffff` | `0x03200000 + 4N` | Copy the latch to page N. |
+| Word `STR` of any value | `0x03202000` | Store the 32-bit fill color. |
+| Word `STR` of `0xffffffff` | `0x03204000 + 4N` | Fill page N with the color. |
+
+A copy is refused until a page was latched since reset, and a flash until a
+color was stored. Refused as well: any other store mask, addresses past the
+last page, other addresses in these ranges, byte access, `LDM`, `STM` and
+instruction fetch. Inspection of the latch range reports it unmapped and does
+not load the latch.
+
+The latch and copy follow the Portfolio driver's use of the ranges. The color
+register holding a full 32-bit value and the flash filling a page with it rest
+on emulator behavior only. These are unmeasured choices: the latch holding the
+data from load time, and the refusal of partial SPORT masks. The video line
+window in which a guest may wait before these accesses is not enforced.
+
+Word reads of NVRAM, the line counter and MCTL are not distinguished from
+instruction fetches or block loads, as for the other register reads.
 
 The model has these open limits:
 
 - The MSYSBits map is checked by authored guests. Supplied-firmware traces
   report the configuration value held at the first stop after a DRAM entry.
   No board was measured. SLTime has no timing effect.
-- Reads of the high part of the low overlay and accesses to the SVF range are
-  refused.
+- Reads of the high part of the low overlay are refused. In the SVF range only
+  the SPORT accesses above and the two refresh reads are accepted.
+- No supplied firmware has been run with the devices or trace lines in this
+  section and the one above.
 - The store that triggers the remap is discarded.
 - Multiply, swap, exceptions and `LDM`/`STM` with the S bit stop at decode.
 
@@ -274,7 +351,11 @@ use this bounded procedure:
 
    The runner reads at most 1048577 bytes to detect oversized files,
    starts from cold reset, and allows
-   1000000 attempted guest instructions. The 15-second Perl alarm bounds an
+   10000000 attempted guest instructions. The basis for that cap is that the
+   boot stub's fixed delay loop alone is about 2.0 million instructions and the
+   estimated total to the unpacked image's entry is about 2.8 to 3.7 million,
+   while a line poll that never ends is still stopped within 50 guest fields.
+   These are estimates from static reading, not measurements. The 15-second Perl alarm bounds an
    unexpected host-side hang separately from the guest work budget. `/usr/bin/time`
    reports host elapsed time independently. On the documented macOS host, the
    alarm probe returned status 142; this status is an observed platform
@@ -286,7 +367,8 @@ use this bounded procedure:
    failures are host execution failures. A guest fault or exhausted guest
    budget is distinct from either host result. Line-buffered milestone output
    remains available if the host alarm fires. The trace includes only fetch,
-   remap, successful post-remap fetch, DRAM entry, faulting data address,
+   remap, successful post-remap fetch, DRAM entry, kernel image and entry,
+   faulting data address,
    guest-work and first-stop fields; it
    omits the local path, raw ROM words, and other registers. Keep the trace,
    timing, and digest output files private.
@@ -315,10 +397,22 @@ sizing guest therefore also asserts its final MSYSBits value. A `data-fault`
 line gives the address of the last refused data access, just before a
 `first-stop` in a data stage. Neither line carries instruction or data words.
 
+A `kernel-image` line reports the first successful DRAM fetch of
+`0x00010000`, where the unpacked image starts. After it, the first successful
+DRAM fetch of `0x0001000c`, the last word of the image header, arms one check:
+if the very next fetch is a successful DRAM fetch, a `kernel-entry` line
+reports its tick and address. The address is the one observed, never a fixed
+value, and each line prints at most once. A path that enters past
+`0x00010000`, or fetches outside DRAM, gets no line. These lines report
+fetches. They do not prove that anything was unpacked, that the header or the
+target holds a kernel, or that any of it runs correctly: a guest that runs on
+through zeroed DRAM passes the same addresses and reports the entry
+`0x00010010`.
+
 The first-stop tick is the zero-based attempted instruction where a guest
 fault occurs. `guest-work attempted` is the total attempt count, including a
 faulting attempt. For budget exhaustion, the stop tick and attempted count are
-both 1000000 because all 1000000 instructions completed. Neither value is host
+both 10000000 because all 10000000 instructions completed. Neither value is host
 elapsed time or a nominal clock count. Authored trace evidence does not stand
 in for a supplied-firmware result.
 
