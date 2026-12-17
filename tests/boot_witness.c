@@ -4148,6 +4148,104 @@ static void test_user_bank_load(void) {
   machine_destroy(instance);
 }
 
+#define SWI_STACK UINT32_C(0x00200100)
+#define SWI_VECTOR UINT32_C(0x00000008)
+#define SWI_WORD UINT32_C(0xef010000) /* SWI 0x10000. */
+
+static void emit_branch(uint8_t *image, uint32_t at, uint32_t target) {
+  put_be32(image, at,
+           UINT32_C(0xea000000) |
+               (((target - at - 8U) >> 2U) & UINT32_C(0x00ffffff)));
+}
+
+static void step(machine *instance, unsigned count) {
+  machine_stop stop;
+  REQUIRE(machine_advance(instance, count, NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET,
+          "a software interrupt guest keeps running");
+}
+
+/* A supervisor enters user code, which interrupts twice. The handler records
+   its entry state in r1 to r4, pushes, and returns with a block load. */
+static void test_software_interrupt_round_trip(machine *instance,
+                                               uint8_t *image,
+                                               uint32_t user_status) {
+  uint32_t handler = UINT32_C(0x100);
+  uint32_t handled = (user_status & UINT32_C(0xf0000040)) | 0x93U;
+  program code;
+  uint32_t movs;
+  uint32_t link;
+  uint32_t first;
+  uint32_t second;
+  unsigned visit;
+
+  start_program(&code, image);
+  emit_branch(image, 0U, 0x10U);
+  emit_branch(image, SWI_VECTOR, handler);
+  code.at = 0x10U;
+  emit_load(&code, 13U, SWI_STACK);
+  emit_load(&code, 1U, user_status);
+  (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+  link = code.pool;
+  emit_load(&code, 14U, 0U);
+  movs = emit(&code, UINT32_C(0xe1b0f00e)); /* MOVS pc, lr. */
+  put_be32(image, link, code.at);
+  emit_mov(&code, 13U, 0x71U);
+  emit_mov(&code, 14U, 0x72U);
+  first = emit(&code, SWI_WORD);
+  (void)emit(&code, UINT32_C(0xe10f0000)); /* MRS r0, CPSR. */
+  second = emit(&code, SWI_WORD);
+  code.at = handler;
+  (void)emit(&code, UINT32_C(0xe10f1000)); /* MRS r1, CPSR. */
+  (void)emit(&code, UINT32_C(0xe14f2000)); /* MRS r2, SPSR. */
+  (void)emit(&code, UINT32_C(0xe1a0300e)); /* MOV r3, lr. */
+  (void)emit(&code, UINT32_C(0xe1a0400d)); /* MOV r4, sp. */
+  (void)emit(&code, UINT32_C(0xe92d4f00)); /* STMDB sp!, {r8-fp, lr}. */
+  (void)emit(&code, UINT32_C(0xe8fd8f00)); /* LDMIA sp!, {r8-fp, pc}^. */
+
+  load_fixture(instance, image);
+  step(instance, 1U);
+  run_to(instance, movs);
+  step(instance, 1U);
+  run_to(instance, first);
+  for (visit = 0U; visit < 2U; visit += 1U) {
+    uint32_t swi = visit == 0U ? first : second;
+    step(instance, 1U);
+    REQUIRE(reg(instance, 15U) == SWI_VECTOR,
+            "a software interrupt continues at vector 0x08");
+    step(instance, 5U); /* The vector branch and four status reads. */
+    REQUIRE(reg(instance, 1U) == handled,
+            "entry selects supervisor mode with IRQ disabled");
+    REQUIRE(reg(instance, 2U) == user_status, "entry saves the whole status");
+    REQUIRE(reg(instance, 3U) == swi + 4U,
+            "entry links the interrupt address plus four");
+    REQUIRE(reg(instance, 4U) == SWI_STACK,
+            "the supervisor stack is written back before the mode changes");
+    step(instance, 2U); /* Push and return. */
+    REQUIRE(reg(instance, 15U) == swi + 4U,
+            "the return continues after the interrupt");
+    REQUIRE(reg(instance, 13U) == 0x71U && reg(instance, 14U) == 0x72U,
+            "the user stack and link registers survive");
+    if (visit == 0U) {
+      step(instance, 1U);
+      REQUIRE(reg(instance, 0U) == user_status,
+              "the return restores flags, masks and user mode");
+    }
+  }
+}
+
+static void test_software_interrupt(void) {
+  machine *instance;
+  uint8_t *image;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  test_software_interrupt_round_trip(instance, image, 0xa0000010U);
+  free(image);
+  machine_destroy(instance);
+}
+
 /* Every fetch and data event carries the mode its instruction ran in. */
 static void test_event_mode(void) {
   machine *instance;
@@ -6493,6 +6591,7 @@ int main(int argc, char **argv) {
   test_kernel_create_path();
   test_operator_path();
   test_user_bank_load();
+  test_software_interrupt();
   test_event_mode();
   test_processor_modes();
   test_saved_status_banks();
