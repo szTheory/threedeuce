@@ -6,10 +6,17 @@ source checkout. Add the implementation's checks to this entry point when
 they become available.
 
 The hooks and CI reject reserved private paths in the source index and
-reachable history. Hooks can be bypassed. Require the Actions job when
+reachable history. Hooks can be bypassed. Require the `gate` check when
 configuring branch protection. Review staged content and package contents as
 well, since a path check cannot recognize private material copied to an
 ordinary source file or log. Use explicit package inputs.
 
 Keep machine-specific assets in ignored local directories or external storage.
 The source-only clone contains everything needed to run the source gate.
+
+Pull-request CI runs on Linux only. A Linux pass proves nothing about macOS or
+Windows. The `Platforms` workflow runs `tools/check.sh --platform` on both,
+weekly when `main` has changed and on manual dispatch. Dispatch it for changes
+to platform-specific code. Before publishing anything, the publishing workflow
+must call `Platforms` and list that job in `needs`; `tools/check-ci-policy.sh`
+checks this.
