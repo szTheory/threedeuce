@@ -5361,8 +5361,7 @@ static void test_set_clear_inert(machine *instance, uint8_t *image) {
       {OP_STR, 0x03400100U, 0x00001234U},
       {OP_STR, 0x03400200U, 0xffffffffU},
       {OP_STR, 0x03400208U, 0xffffffffU},
-      {OP_STR, 0x03400044U, 0xffffffffU},
-      {OP_LDR(4), 0x03400040U, 0U},
+      {OP_LDR(4), 0x03400040U, 0U}, /* Not cleared first. */
   };
   size_t end = 0x40U + COUNT_OF(ops) * 12U;
   machine_stop stop;
@@ -5375,6 +5374,7 @@ static void test_set_clear_inert(machine *instance, uint8_t *image) {
               stop.cpu_address == 0x03000000U + (uint32_t)end + 4U,
           "a masked and enabled guest is never interrupted");
   REQUIRE(reg(instance, 4U) == 0U &&
+              word_at(instance, 0x03400040U) == 0U &&
               word_at(instance, 0x03400100U) == 0x1234U &&
               word_at(instance, 0x03400048U) == 0xffffffffU &&
               word_at(instance, 0x03400068U) == 0xffffffffU,
