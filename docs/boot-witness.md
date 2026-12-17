@@ -35,8 +35,8 @@ The first profile follows the US NTSC Panasonic FZ-1 reset and memory
 description in CPD9310013GO section 3-1-4, with the documented ARM60 semantics
 for only the instructions listed below. The reset model starts at PC zero,
 selects a low-ROM overlay, and clears instance-owned DRAM so replays are
-deterministic. The implemented execution tracks the condition flags and
-keeps supervisor mode with IRQ and FIQ masked. The guest
+deterministic. The implemented execution tracks the condition flags. It starts
+in supervisor mode with IRQ and FIQ masked and can change mode. The guest
 transition and instructions are based on
 the [Panasonic FZ-1 technical guide](https://3dodev.com/_media/documentation/manuals/panasonic_fz-1_-_technical_guide_us.pdf),
 the [ARM60 data sheet](https://3dodev.com/_media/documentation/hardware/arm60_datasheet_-_zarlink_semiconductor.pdf),
@@ -118,14 +118,43 @@ Block data transfer covers `LDM` and `STM`:
 
 Other supported forms:
 
-- Register `MSR CPSR, Rm` updates N, Z, C and V when the supplied control
-  bits match the modeled reset state and the reserved bits are clear.
-- In supervisor mode, register `MSR SPSR, Rm` stores the saved status
-  separately from the current flags. `MRS Rd, SPSR` reads it after a guest
-  write. The model refuses reserved-bit writes and reads before initialization.
-- `MOVS pc, lr` restores flags from the initialized supervisor SPSR and
-  branches to an aligned link address when the saved control matches the
-  modeled reset state.
+- `MRS Rd, CPSR` and `MRS Rd, SPSR` read a status register into any register
+  but R15.
+- `MSR CPSR` and `MSR SPSR` take a register or a rotated immediate, with the
+  field mask naming the flags (bits 31:28), the control byte (bits 7:0) or
+  both. Other field masks are refused. The control-only field and an immediate
+  that writes control bits are later ARMv3 syntax beyond what the ARM60 data
+  sheet documents.
+- Six modes are modelled: user (`0x10`), FIQ (`0x11`), IRQ (`0x12`),
+  supervisor (`0x13`), abort (`0x17`) and undefined (`0x1b`).
+- R13 and R14 are banked for each mode, with user mode as its own bank. FIQ
+  also banks R8 to R12. Each of the five other modes has one saved status,
+  and user mode has none. Cold reset and a load zero the banks, which is a
+  modelling choice.
+- A control write that selects another mode switches banks. The I and F bits
+  are stored and read back. No interrupt is delivered.
+- In user mode an `MSR CPSR` changes the flags only. The control byte is
+  ignored, even when it names an unmodelled mode. A write of both fields still
+  refuses reserved bits.
+- A write that takes the control byte is refused when it names an unmodelled
+  mode or sets bit 5. A write of both fields is refused when it sets any of
+  bits 27:8. A flags-only write takes bits 31:28, and a control-only write
+  takes bits 7:0 and ignores bits 31:8.
+- `MRS` and `MSR` of the SPSR are refused in user mode. Reading a saved status
+  that was never written is refused, and so is a flags-only or control-only
+  write to one. The first write to each must take both fields.
+- `MOVS pc, lr` restores the flags, control byte and mode from the current
+  saved status and continues at the link address of the mode being left. It is
+  refused when the current mode has no written saved status. Other forms with
+  the S bit set and R15 as destination stay refused.
+- These edge rules are unmeasured choices: a control-only write ignoring bits
+  31:8, user mode ignoring an invalid control field, and the refusal of a
+  partial first SPSR write.
+- User mode is checked on entry only, no round trip through user mode is
+  claimed, and nothing can leave it until exception entry exists.
+- Every PC write is word-aligned by dropping bits 1:0. This is inferred from
+  data sheet section 3.3 and the memory interface description, which do not
+  state it. It settles the v0.2 review item on unaligned branch targets.
 - `B` and `BL` use the signed 24-bit displacement relative to PC plus eight
   and modulo-32-bit target arithmetic. A taken `BL` saves the following
   instruction address in R14. A skipped `BL` leaves R14 intact.
@@ -162,7 +191,7 @@ effect, and reads and other offsets stop at the bus boundary. See the [SlowBus
 map](https://3dodev.com/_media/documentation/hardware/opera/opera_-_hardware_addresses_1993-10-20_.pdf#page=21).
 
 Supervisor word writes to MADAMREV at `0x03300000` are diagnostic strobes.
-The bus observer reports the write and the device state is preserved. A word
+The model does not check the processor mode on bus accesses. The bus observer reports the write and the device state is preserved. A word
 read returns `0x01020000`, the documented Green revision. No FZ-1 board was
 measured, so that value is an assumption about this unit.
 
@@ -290,11 +319,12 @@ The model has these open limits:
 - Supplied-firmware traces exercise the devices above up to the unpacked
   kernel entry. That shows the guest accepts them, not that they match a board.
 - The store that triggers the remap is discarded.
-- Multiply, swap, exceptions and `LDM`/`STM` with the S bit stop at decode.
+- Multiply, swap, software interrupt and `LDM`/`STM` with the S bit stop at
+  decode. No exception or interrupt is entered.
 
 Other instruction encodings, unaligned
-accesses, unsupported or unbacked addresses, exceptions, and device behavior
-stop at the first attempted instruction. Every attempted instruction counts
+data accesses, unsupported or unbacked addresses, and unsupported device
+behavior stop at the first attempted instruction. Every attempted instruction counts
 one provisional guest tick, including a failed attempt. This work quantum is
 independent of the nominal 12.5 MHz clock and makes no cycle-timing claim.
 Budget exhaustion is resumable; guest faults retain their first stop until a
@@ -368,8 +398,8 @@ use this bounded procedure:
    failures are host execution failures. A guest fault or exhausted guest
    budget is distinct from either host result. Line-buffered milestone output
    remains available if the host alarm fires. The trace includes only fetch,
-   remap, successful post-remap fetch, DRAM entry, kernel image and entry,
-   faulting data address,
+   remap, successful post-remap fetch, DRAM entry, kernel image, entry and C
+   entry, faulting data address,
    the memory configuration value after a DRAM entry, guest-work and first-stop fields; it
    omits the local path, raw ROM words, and other registers. Keep the trace,
    timing, and digest output files private.
@@ -414,6 +444,11 @@ fetches. They do not prove that anything was unpacked, that the header or the
 target holds a kernel, or that any of it runs correctly: a guest that runs on
 through zeroed DRAM passes the same addresses and reports the entry
 `0x00010010`.
+
+A `kernel-c-entry` line reports the first successful DRAM fetch of
+`0x00011928` after a `kernel-entry` line. It prints at most once. It is an
+address report only: it does not show that the code there is the kernel's C
+code or that anything before it ran correctly.
 
 The first-stop tick is the zero-based attempted instruction where a guest
 fault occurs. `guest-work attempted` is the total attempt count, including a

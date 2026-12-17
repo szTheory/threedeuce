@@ -91,7 +91,7 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-sizing-wrong "$task_dir/sizing-wrong.bin"
   "$task_dir/boot_witness" --write-vram-entry "$task_dir/vram-entry.bin"
   for variant in entry other bypass vram rom twice calls skip skip-first \
-    skip-second stale return modes; do
+    skip-second stale return modes c-skip c-loop; do
     "$task_dir/boot_witness" "--write-kernel-$variant" \
       "$task_dir/kernel-$variant.bin"
   done
@@ -413,6 +413,32 @@ trace_smoke() {
     'guest-work attempted=7998' > "$task_dir/kernel-modes.expected"
   cmp "$task_dir/kernel-modes.expected" "$task_dir/kernel-modes.out"
   cmp "$task_dir/kernel-modes.expected" "$task_dir/kernel-modes-repeat.out"
+
+  # The C entry address counts only after a kernel entry, and only once.
+  "$task_dir/trace-firmware" "$task_dir/kernel-c-skip.bin" > "$task_dir/kernel-c-skip.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=7967 address=00010000' \
+    'first-stop reason=unsupported stage=decode tick=7971 address=00011928' \
+    'guest-work attempted=7972' > "$task_dir/kernel-c-skip.expected"
+  cmp "$task_dir/kernel-c-skip.expected" "$task_dir/kernel-c-skip.out"
+  "$task_dir/trace-firmware" "$task_dir/kernel-c-loop.bin" > "$task_dir/kernel-c-loop.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=7964 address=00010000' \
+    'kernel-entry tick=7968 address=00010100' \
+    'kernel-c-entry tick=7969 address=00011928' \
+    'first-stop reason=budget stage=budget tick=10000000 address=00011928' \
+    'guest-work attempted=10000000' > "$task_dir/kernel-c-loop.expected"
+  cmp "$task_dir/kernel-c-loop.expected" "$task_dir/kernel-c-loop.out"
 
   if negative_output=$("$task_dir/trace-firmware" "$task_dir/short.bin"); then
     echo "short trace input unexpectedly admitted" >&2

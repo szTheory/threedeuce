@@ -1569,7 +1569,9 @@ typedef enum kernel_variant {
   KERNEL_SKIP_SECOND,
   KERNEL_STALE,
   KERNEL_RETURN,
-  KERNEL_MODES
+  KERNEL_MODES,
+  KERNEL_C_SKIP,
+  KERNEL_C_LOOP
 } kernel_variant;
 
 typedef struct kernel_patch {
@@ -1731,6 +1733,25 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x0001011cU, 0xe59ff000U}, /* LDR pc, [pc]. */
         {0x00010124U, 0x00011929U},
         {0x00011928U, 0xef000000U}, /* SWI. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
+  if (variant == KERNEL_C_SKIP) {
+    /* The C entry address is reached, but no kernel entry comes first. */
+    static const kernel_patch patches[] = {
+        {0x00010004U, 0xea000000U}, /* B 0x0001000c. */
+        {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
+        {0x00010108U, 0x00011928U},
+        {0x00011928U, 0xef000000U}, /* SWI. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
+  if (variant == KERNEL_C_LOOP) {
+    /* After a kernel entry the C entry address is fetched for ever. */
+    static const kernel_patch patches[] = {
+        {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
+        {0x00010108U, 0x00011928U},
+        {0x00011928U, 0xeafffffeU}, /* B . */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
@@ -5012,6 +5033,14 @@ int main(int argc, char **argv) {
     return export_kernel_fixture(argv[2], KERNEL_MODES) ? EXIT_SUCCESS
                                                       : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-c-skip") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_C_SKIP) ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-c-loop") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_C_LOOP) ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE;
+  }
   if (argc != 1) {
     (void)fprintf(stderr,
                   "usage: boot_witness [--write-fixture PATH|--write-short PATH|"
@@ -5026,7 +5055,8 @@ int main(int argc, char **argv) {
                   "--write-kernel-skip PATH|--write-kernel-skip-first PATH|"
                   "--write-kernel-skip-second PATH|"
                   "--write-kernel-stale PATH|"
-                  "--write-kernel-return PATH|--write-kernel-modes PATH]\n");
+                  "--write-kernel-return PATH|--write-kernel-modes PATH|"
+                  "--write-kernel-c-skip PATH|--write-kernel-c-loop PATH]\n");
     return EXIT_FAILURE;
   }
 
