@@ -65,3 +65,15 @@ if [ -n "$leaked" ]; then
     printf '%s\n' 'Public Git contains a private firmware trace line.' >&2
     exit 1
 fi
+
+# Commit and tag messages are public too, and no diff shows them.
+if [ "$mode" = --history ]; then
+    tags=$(git for-each-ref --format='%(contents)' refs/tags)
+    for pattern in "$home_pattern" "$trace_pattern"; do
+        leaked=$(git log -E --grep="$pattern" -1 --format=%H "$revision")
+        if [ -n "$leaked" ] || printf '%s\n' "$tags" | grep -qE "$pattern"; then
+            printf '%s\n' 'A public Git message contains a home directory path or a private firmware trace line.' >&2
+            exit 1
+        fi
+    done
+fi

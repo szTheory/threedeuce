@@ -18,6 +18,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          # Without this, checkout replaces a pushed annotated tag with its
+          # commit, and the tag message is never scanned.
+          ref: ${{ github.ref_type == 'tag' && github.ref || '' }}
       - run: tools/check.sh
 
   # The one check that branch protection requires. Add new pull-request jobs

@@ -155,6 +155,26 @@ checker_controls() {
   expect_refusal "$repo" '--history HEAD' 'private firmware trace line' \
     trace-history
 
+  # Messages are in no diff, so only the history form can see them.
+  for planted in commit-trace commit-home tag-trace tag-home; do
+    repo="$task_dir/planted-$planted"
+    git init -q "$repo"
+    echo clean > "$repo/notes"
+    case "$planted" in
+      *-trace) line=$(printf '%s value=%s' private-value 00000000) ;;
+      *-home) line=$(printf '/%s/someone/project' Users) ;;
+    esac
+    case "$planted" in
+      commit-*) commit_planted "$repo" "$(printf 'planted\n\n%s' "$line")" ;;
+      tag-*)
+        commit_planted "$repo"
+        git -C "$repo" -c user.name=control -c user.email=control@invalid \
+          -c tag.gpgsign=false tag -a -m "$line" planted
+        ;;
+    esac
+    expect_refusal "$repo" '--history HEAD' 'public Git message' "$planted"
+  done
+
   # Positive control: prose about the records and an authored record pass.
   repo="$task_dir/prose"
   git init -q "$repo"
@@ -191,10 +211,11 @@ preview_limit_control() {
   echo "preview limit control: pass"
 }
 
+# commit_planted REPOSITORY [MESSAGE]
 commit_planted() {
   git -C "$1" add -f -A
   git -C "$1" -c user.name=control -c user.email=control@invalid \
-    -c core.hooksPath=/dev/null commit -qm planted
+    -c core.hooksPath=/dev/null commit -qm "${2:-planted}"
 }
 
 # expect_refusal REPOSITORY FORM MESSAGE NAME

@@ -6,7 +6,9 @@ source checkout. Add the implementation's checks to this entry point when
 they become available.
 
 The hooks and CI reject reserved private paths in the source index and
-reachable history. Hooks can be bypassed. Require the `gate` check when
+reachable history. The history check also reads reachable commit messages and
+all local tag messages for home directory paths and private trace lines. Hooks
+can be bypassed. Require the `gate` check when
 configuring branch protection. Review staged content and package contents as
 well, since a path check cannot recognize private material copied to an
 ordinary source file or log. Use explicit package inputs.
