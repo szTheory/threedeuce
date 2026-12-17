@@ -772,8 +772,14 @@ static void test_stock_list_rules(void) {
   stock_case(image, "authored list draws", STOCK_ENTRY_FIRST, NULL, (size_t)0,
              MACHINE_VIDEO_DRAWN);
 
-  stock_case(image, "list pointer in DRAM", UINT32_C(0x00100000), NULL,
-             (size_t)0, MACHINE_VIDEO_LIST_RANGE);
+  {
+    /* A refused header must not be read: the offset it would fall back to
+       holds a control word that refuses for another reason. */
+    const stock_image_word words[] = {
+        {MACHINE_VRAM_BASE, UINT32_C(0x00800000)}};
+    stock_case(image, "list pointer in DRAM", UINT32_C(0x00100000), words,
+               COUNT(words), MACHINE_VIDEO_LIST_RANGE);
+  }
   stock_case(image, "list pointer not word aligned",
              STOCK_ENTRY_FIRST + UINT32_C(2), NULL, (size_t)0,
              MACHINE_VIDEO_LIST_RANGE);
