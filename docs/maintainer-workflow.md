@@ -58,4 +58,14 @@ publication: it detects a leak and does not prevent one.
 `tools/check.sh --rtf` prints how many times faster than guest time the core
 runs the authored fixture, with observers off. Record the figure with the
 machine and its load. It is a floor for a small authored guest and says nothing
-about game performance.
+about game performance. Measured on 2026-12-17 at revision a5c1a02 on a Mac17,9
+(Apple M5 Pro) host at load average 45.0: `rtf=6.0`.
+
+`tools/try-preview.sh --stock` counts against `tools/stock-allowance`, so an
+agent's stock preview launch takes a run. `--stock --owner` takes none and is
+for a person only: agents and scripts never pass `--owner`. Nothing in the
+script enforces this.
+
+The allowance counts runs per working tree: the slots are in the ignored
+`.local/stock-runs`, so a new worktree or clone, or `git clean -x`, starts over.
+Do not use any of these to get more runs.

@@ -173,7 +173,8 @@ struct machine {
   int pending_a;
   int latched_a;
   uint32_t vdl_start;
-  uint32_t vdl_status;
+  int vdl_start_written;
+  machine_video_result video_status;
   /* MSYSBits selects the DRAM and VRAM map. MCTL and SLTime are stored for
      readback only and change no DMA, scanout or timing. */
   uint32_t madam_msysbits;
@@ -360,7 +361,8 @@ static void reset_device_state(machine *instance) {
   instance->pending_a = 0;
   instance->latched_a = 0;
   instance->vdl_start = UINT32_C(0);
-  instance->vdl_status = UINT32_C(0);
+  instance->vdl_start_written = 0;
+  instance->video_status = MACHINE_VIDEO_NONE;
   instance->madam_msysbits = MACHINE_MADAM_MSYSBITS_RESET;
   instance->madam_sltime = MACHINE_MADAM_SLTIME_FIELDS;
   instance->madam_mctl = UINT32_C(0);
@@ -841,6 +843,7 @@ static machine_status write_word_at(machine *instance, uint32_t address,
   }
   if (address == MACHINE_MADAM_VDL_START) {
     instance->vdl_start = value;
+    instance->vdl_start_written = 1;
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);
@@ -1132,65 +1135,153 @@ static machine_status write_byte_at(machine *instance, uint32_t address,
   return MACHINE_STATUS_DATA_UNMAPPED;
 }
 
-/* out_bitmap receives the VRAM offset of the validated bitmap. */
-static int validate_vdl(const machine *instance, uint32_t *out_bitmap) {
-  uint32_t control;
-  uint32_t bitmap;
-  uint32_t display;
-  size_t entry_offset;
-  uint32_t list_offset = UINT32_C(0);
-  uint32_t bitmap_offset = UINT32_C(0);
-  uint32_t expected = UINT32_C(0x00200000) | UINT32_C(0x00040000) |
-                      UINT32_C(0x00018000) | UINT32_C(0x00000200);
-  if (!ram_span(instance->madam_msysbits, instance->vdl_start, (size_t)20,
-                RAM_VRAM, &list_offset)) {
-    return 0;
+/* Display list control word, from the public meaning of its bits. Any bit
+   outside the mask, the relative link among them, is refused. */
+#define MACHINE_VDL_LINES UINT32_C(0x000001ff)
+#define MACHINE_VDL_WORDS_SHIFT 9U
+#define MACHINE_VDL_WORDS UINT32_C(0x0000003f)
+#define MACHINE_VDL_LOAD_PREVIOUS UINT32_C(0x00008000)
+#define MACHINE_VDL_LOAD_CURRENT UINT32_C(0x00010000)
+#define MACHINE_VDL_VIDEO_DMA UINT32_C(0x00200000)
+#define MACHINE_VDL_ALLOWED UINT32_C(0x0021ffff)
+#define MACHINE_VDL_HEADER ((size_t)16)
+#define MACHINE_VDL_WORD_LIMIT 34U
+#define MACHINE_VDL_ENTRY_LIMIT 4U
+/* Two lines share one row of the bitmap. */
+#define MACHINE_PAIR_ROW ((size_t)1280)
+#define MACHINE_BITMAP_SIZE \
+  ((size_t)(MACHINE_FRAME_HEIGHT / 2U) * MACHINE_PAIR_ROW)
+#define MACHINE_COLOURS 32U
+
+typedef struct colour_table {
+  uint8_t red[MACHINE_COLOURS];
+  uint8_t green[MACHINE_COLOURS];
+  uint8_t blue[MACHINE_COLOURS];
+} colour_table;
+
+/* A colour word sets one table entry. A word with both top bits set (the
+   background and display control words) is assumed to have no effect. */
+static machine_video_result apply_vdl_word(uint32_t word,
+                                           colour_table *table) {
+  uint32_t index;
+  if ((word >> 30U) == UINT32_C(3)) {
+    return MACHINE_VIDEO_NONE;
   }
-  entry_offset = (size_t)list_offset;
-  control = assemble_be32(&instance->vram[entry_offset]);
-  bitmap = assemble_be32(&instance->vram[entry_offset + (size_t)4]);
-  display = assemble_be32(&instance->vram[entry_offset + (size_t)16]);
-  if (control != expected ||
-      assemble_be32(&instance->vram[entry_offset + (size_t)8]) != bitmap ||
-      assemble_be32(&instance->vram[entry_offset + (size_t)12]) !=
-          instance->vdl_start ||
-      display != UINT32_C(0xc0000000)) {
-    return 0;
+  if ((word >> 30U) == UINT32_C(2)) {
+    return MACHINE_VIDEO_CONTROL_CODE;
   }
-  if ((bitmap & UINT32_C(1)) != UINT32_C(0) ||
-      !ram_span(instance->madam_msysbits, bitmap,
-                MACHINE_FRAME_WIDTH * MACHINE_FRAME_HEIGHT * (size_t)2,
-                RAM_VRAM, &bitmap_offset)) {
-    return 0;
+  if ((word & UINT32_C(0x60000000)) != UINT32_C(0)) {
+    return MACHINE_VIDEO_COLOUR_SELECTOR;
   }
-  *out_bitmap = bitmap_offset;
-  return 1;
+  index = (word >> 24U) & UINT32_C(0x1f);
+  table->red[index] = (uint8_t)(word >> 16U);
+  table->green[index] = (uint8_t)(word >> 8U);
+  table->blue[index] = (uint8_t)word;
+  return MACHINE_VIDEO_NONE;
 }
 
-static uint32_t rgb555_to_argb(uint16_t pixel) {
-  uint32_t red = (uint32_t)((pixel >> 10U) & UINT16_C(0x1f));
-  uint32_t green = (uint32_t)((pixel >> 5U) & UINT16_C(0x1f));
-  uint32_t blue = (uint32_t)(pixel & UINT16_C(0x1f));
-  red = (red << 3U) | (red >> 2U);
-  green = (green << 3U) | (green >> 2U);
-  blue = (blue << 3U) | (blue >> 2U);
-  return UINT32_C(0xff000000) | (red << 16U) | (green << 8U) | blue;
+/* Follows absolute links to the first entry with video DMA, which must hold
+   the whole picture. DRAWN means out_bitmap is the VRAM offset of a complete
+   bitmap; any other result is why there is no frame. */
+static machine_video_result walk_vdl(const machine *instance,
+                                     colour_table *table,
+                                     uint32_t *out_bitmap) {
+  uint32_t address = instance->vdl_start;
+  unsigned entry;
+  for (entry = 0U; entry < MACHINE_VDL_ENTRY_LIMIT; entry += 1U) {
+    uint32_t offset = UINT32_C(0);
+    uint32_t control;
+    uint32_t current;
+    uint32_t count;
+    uint32_t word;
+    if (!aligned_word(address) ||
+        !ram_span(instance->madam_msysbits, address, MACHINE_VDL_HEADER,
+                  RAM_VRAM, &offset)) {
+      return MACHINE_VIDEO_LIST_RANGE;
+    }
+    control = assemble_be32(&instance->vram[offset]);
+    count = (control >> MACHINE_VDL_WORDS_SHIFT) & MACHINE_VDL_WORDS;
+    if (count > MACHINE_VDL_WORD_LIMIT) {
+      return MACHINE_VIDEO_WORD_COUNT;
+    }
+    if ((control & ~MACHINE_VDL_ALLOWED) != UINT32_C(0)) {
+      return MACHINE_VIDEO_CONTROL_BITS;
+    }
+    if (!ram_span(instance->madam_msysbits, address,
+                  MACHINE_VDL_HEADER + (size_t)count * (size_t)4, RAM_VRAM,
+                  &offset)) {
+      return MACHINE_VIDEO_LIST_RANGE;
+    }
+    for (word = UINT32_C(0); word < count; word += UINT32_C(1)) {
+      machine_video_result result = apply_vdl_word(
+          assemble_be32(&instance->vram[(size_t)offset + MACHINE_VDL_HEADER +
+                                        (size_t)word * (size_t)4]),
+          table);
+      if (result != MACHINE_VIDEO_NONE) {
+        return result;
+      }
+    }
+    if ((control & MACHINE_VDL_VIDEO_DMA) == UINT32_C(0)) {
+      address = assemble_be32(&instance->vram[(size_t)offset + (size_t)12]);
+      continue;
+    }
+    if ((control & MACHINE_VDL_LOAD_CURRENT) == UINT32_C(0)) {
+      return MACHINE_VIDEO_CURRENT_LOAD;
+    }
+    if ((control & MACHINE_VDL_LINES) != MACHINE_FRAME_HEIGHT) {
+      return MACHINE_VIDEO_LINE_COUNT;
+    }
+    current = assemble_be32(&instance->vram[(size_t)offset + (size_t)4]);
+    if ((control & MACHINE_VDL_LOAD_PREVIOUS) != UINT32_C(0) &&
+        assemble_be32(&instance->vram[(size_t)offset + (size_t)8]) != current) {
+      return MACHINE_VIDEO_PREVIOUS_BUFFER;
+    }
+    if (!aligned_word(current)) {
+      return MACHINE_VIDEO_BITMAP_ALIGNMENT;
+    }
+    if (!ram_span(instance->madam_msysbits, current, MACHINE_BITMAP_SIZE,
+                  RAM_VRAM, out_bitmap)) {
+      return MACHINE_VIDEO_BITMAP_RANGE;
+    }
+    return MACHINE_VIDEO_DRAWN;
+  }
+  return MACHINE_VIDEO_ENTRY_LIMIT;
 }
 
 static void scanout_frame(machine *instance, uint64_t tick,
                           const machine_sinks *sinks) {
-  uint32_t bitmap;
-  size_t index;
-  if (!validate_vdl(instance, &bitmap)) {
-    instance->vdl_status = UINT32_C(2);
+  colour_table table;
+  uint32_t bitmap = UINT32_C(0);
+  uint32_t index;
+  size_t x;
+  size_t y;
+  /* Every field starts from bit repetition, so a list without colour words
+     shows the pixel values themselves. */
+  for (index = UINT32_C(0); index < MACHINE_COLOURS; index += UINT32_C(1)) {
+    uint8_t level = (uint8_t)((index << 3U) | (index >> 2U));
+    table.red[index] = level;
+    table.green[index] = level;
+    table.blue[index] = level;
+  }
+  /* Until the guest names a list there is none to walk or to refuse. */
+  instance->video_status = instance->vdl_start_written != 0
+                               ? walk_vdl(instance, &table, &bitmap)
+                               : MACHINE_VIDEO_NONE;
+  if (instance->video_status != MACHINE_VIDEO_DRAWN) {
     return;
   }
-  instance->vdl_status = UINT32_C(1);
-  for (index = 0U; index < MACHINE_PIXEL_COUNT; index += (size_t)1) {
-    size_t byte_offset = (size_t)bitmap + index * (size_t)2;
-    uint16_t pixel = (uint16_t)(((uint16_t)instance->vram[byte_offset] << 8U) |
-                                (uint16_t)instance->vram[byte_offset + 1U]);
-    instance->frame[index] = rgb555_to_argb(pixel);
+  for (y = (size_t)0; y < (size_t)MACHINE_FRAME_HEIGHT; y += (size_t)1) {
+    for (x = (size_t)0; x < (size_t)MACHINE_FRAME_WIDTH; x += (size_t)1) {
+      size_t at = (size_t)bitmap + (y >> 1U) * MACHINE_PAIR_ROW +
+                  x * (size_t)4 + (y & (size_t)1) * (size_t)2;
+      uint32_t pixel = ((uint32_t)instance->vram[at] << 8U) |
+                       (uint32_t)instance->vram[at + (size_t)1];
+      instance->frame[y * (size_t)MACHINE_FRAME_WIDTH + x] =
+          UINT32_C(0xff000000) |
+          ((uint32_t)table.red[(pixel >> 10U) & UINT32_C(0x1f)] << 16U) |
+          ((uint32_t)table.green[(pixel >> 5U) & UINT32_C(0x1f)] << 8U) |
+          (uint32_t)table.blue[pixel & UINT32_C(0x1f)];
+    }
   }
   if (sinks != NULL && sinks->frame != NULL) {
     sinks->frame(sinks->context, tick, instance->frame, MACHINE_FRAME_WIDTH,
@@ -2488,6 +2579,21 @@ machine_status machine_inspect_word(const machine *instance, uint32_t address,
     return MACHINE_STATUS_UNLOADED;
   }
   return read_word_at(instance, address, out_value);
+}
+
+machine_video_result machine_video_status(const machine *instance) {
+  return instance == NULL ? MACHINE_VIDEO_NONE : instance->video_status;
+}
+
+const char *machine_video_result_name(machine_video_result result) {
+  static const char *const names[] = {
+      "none",           "drawn",          "list-range",
+      "word-count",     "control-bits",   "colour-selector",
+      "control-code",   "entry-limit",    "current-load",
+      "line-count",     "previous-buffer", "bitmap-alignment",
+      "bitmap-range"};
+  unsigned index = (unsigned)result;
+  return index < sizeof(names) / sizeof(names[0]) ? names[index] : "unknown";
 }
 
 uint64_t machine_ticks(const machine *instance) {

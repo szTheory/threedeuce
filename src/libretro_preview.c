@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define PREVIEW_AUDIO_BATCH_FRAMES ((size_t)736)
@@ -16,6 +17,8 @@
 #define PREVIEW_FIELD_REMAINDER \
   (PREVIEW_FIELD_NUMERATOR % PREVIEW_FIELD_RATE)
 #define PREVIEW_STARTUP_TICK UINT64_C(208542)
+/* Sample rate times 1001; over the field rate this is 735.735 per field. */
+#define PREVIEW_SILENCE_NUMERATOR (UINT64_C(44100) * UINT64_C(1001))
 
 _Static_assert(MACHINE_ROM_SIZE == PLAY_IMAGE_SIZE,
                "preview fixture size must match firmware admission");
@@ -38,6 +41,7 @@ static uint32_t pending_frame[MACHINE_FRAME_WIDTH * MACHINE_FRAME_HEIGHT];
 static int16_t audio_batch[PREVIEW_AUDIO_BATCH_FRAMES * (size_t)2];
 static size_t audio_batch_count;
 static int audio_batch_overflow;
+static uint64_t silence_remainder;
 static uint64_t field_floor_deadline;
 static uint64_t machine_tick_deadline;
 static uint64_t field_remainder;
@@ -47,6 +51,12 @@ static uint64_t pending_frame_tick;
 static int startup_frame_observed_this_run;
 static int startup_marker_logged;
 static int first_stop_logged;
+/* Set once the guest has stopped; no later run advances the machine. */
+static int session_stopped;
+static uint32_t held_frame[MACHINE_FRAME_WIDTH * MACHINE_FRAME_HEIGHT];
+static int held_frame_valid;
+static uint64_t good_frames;
+static machine_video_result last_refusal;
 
 static void reset_adapter_clock(void) {
   field_floor_deadline = UINT64_C(0);
@@ -57,12 +67,17 @@ static void reset_adapter_clock(void) {
 static void reset_adapter_session_flags(void) {
   audio_batch_count = (size_t)0;
   audio_batch_overflow = 0;
+  silence_remainder = UINT64_C(0);
   frame_sent_this_run = 0;
   pending_frame_valid = 0;
   pending_frame_tick = UINT64_C(0);
   startup_frame_observed_this_run = 0;
   startup_marker_logged = 0;
   first_stop_logged = 0;
+  session_stopped = 0;
+  held_frame_valid = 0;
+  good_frames = UINT64_C(0);
+  last_refusal = MACHINE_VIDEO_NONE;
   reset_adapter_clock();
 }
 
@@ -82,6 +97,18 @@ static void log_first_stop(const char *reason, const char *stage,
                    "\n",
                    reason, stage, tick);
     }
+  }
+}
+
+/* Names and counts only: no addresses, words or paths. */
+static void log_video(void) {
+  if (log_callback != NULL) {
+    log_callback(
+        RETRO_LOG_INFO,
+        "THREEDEUCE_VIDEO frames=%" PRIu64 " last=%s refusal=%s\n",
+        good_frames,
+        machine_video_result_name(machine_video_status(active_machine)),
+        machine_video_result_name(last_refusal));
   }
 }
 
@@ -197,6 +224,16 @@ static int next_field_deadline(uint64_t *out_deadline) {
   return 1;
 }
 
+/* A frontend may pace itself by the audio it is given, so a field without
+   guest samples still carries its length in zeros. */
+static void fill_silence(void) {
+  silence_remainder += PREVIEW_SILENCE_NUMERATOR;
+  audio_batch_count = (size_t)(silence_remainder / PREVIEW_FIELD_RATE);
+  silence_remainder %= PREVIEW_FIELD_RATE;
+  (void)memset(audio_batch, 0,
+               audio_batch_count * (size_t)2 * sizeof(audio_batch[0]));
+}
+
 static void deliver_audio_batch(void) {
   size_t index;
   if (audio_batch_overflow) {
@@ -206,7 +243,7 @@ static void deliver_audio_batch(void) {
     return;
   }
   if (audio_batch_count == (size_t)0) {
-    return;
+    fill_silence();
   }
   if (audio_batch_callback != NULL) {
     size_t consumed = audio_batch_callback(audio_batch, audio_batch_count);
@@ -225,16 +262,43 @@ static void deliver_audio_batch(void) {
   }
 }
 
+static void send_video(const uint32_t *pixels) {
+  if (video_callback != NULL) {
+    video_callback(pixels, MACHINE_FRAME_WIDTH, MACHINE_FRAME_HEIGHT,
+                   (size_t)MACHINE_FRAME_WIDTH * sizeof(uint32_t));
+  }
+}
+
+/* Records what the field of this run did, for the held frame and video line. */
+static void note_field(void) {
+  machine_video_result result = machine_video_status(active_machine);
+  if (result != MACHINE_VIDEO_NONE && result != MACHINE_VIDEO_DRAWN) {
+    last_refusal = result;
+  }
+  if (frame_sent_this_run && pending_frame_valid) {
+    (void)memcpy(held_frame, pending_frame, sizeof(held_frame));
+    held_frame_valid = 1;
+    good_frames += UINT64_C(1);
+  }
+}
+
 static int fixture_matches(const uint8_t *bytes) {
   static uint8_t expected[PLAY_IMAGE_SIZE];
   play_image_build(expected, sizeof(expected));
   return memcmp(bytes, expected, sizeof(expected)) == 0;
 }
 
+/* A 1 MiB image is the player's own firmware. It is taken only when the
+   launcher opted in, and its content is not compared with anything. */
+static int stock_admitted(size_t size) {
+  const char *setting = getenv("THREEDEUCE_PREVIEW_STOCK");
+  return size == (size_t)MACHINE_FZ1_ROM_SIZE && setting != NULL &&
+         strcmp(setting, "1") == 0;
+}
+
 void retro_set_environment(retro_environment_t callback) {
-  if (environment_callback != callback) {
-    log_callback = NULL;
-  }
+  /* The logger is kept until retro_deinit: RetroArch on macOS sets an
+     environment without one while a game is loaded. */
   environment_callback = callback;
   capture_log_interface();
 }
@@ -296,19 +360,29 @@ void retro_get_system_av_info(struct retro_system_av_info *info) {
   info->timing.sample_rate = (double)MACHINE_AUDIO_RATE;
 }
 
+static void declare_input(void) {
+  static struct retro_input_descriptor descriptors[] = {
+      {0U, RETRO_DEVICE_JOYPAD, 0U, RETRO_DEVICE_ID_JOYPAD_A, "A button"},
+      {0U, 0U, 0U, 0U, NULL}};
+  (void)environment_callback(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS,
+                             descriptors);
+}
+
 bool retro_load_game(const struct retro_game_info *game) {
   enum retro_pixel_format pixel_format = RETRO_PIXEL_FORMAT_XRGB8888;
   machine *candidate = NULL;
   machine_status load_status;
+  int stock;
   if (game == NULL || game->data == NULL) {
     log_admission("absent");
     return false;
   }
-  if (game->size != MACHINE_ROM_SIZE) {
+  stock = stock_admitted(game->size);
+  if (!stock && game->size != MACHINE_ROM_SIZE) {
     log_admission("invalid-length");
     return false;
   }
-  if (!fixture_matches((const uint8_t *)game->data)) {
+  if (!stock && !fixture_matches((const uint8_t *)game->data)) {
     log_admission("invalid-content");
     return false;
   }
@@ -335,6 +409,7 @@ bool retro_load_game(const struct retro_game_info *game) {
   }
   active_machine = candidate;
   reset_adapter_session_flags();
+  declare_input();
   return true;
 }
 
@@ -381,10 +456,16 @@ void retro_run(void) {
     input_poll_callback();
   }
   if (active_machine == NULL) {
-    if (video_callback != NULL) {
-      video_callback(blank_frame, MACHINE_FRAME_WIDTH, MACHINE_FRAME_HEIGHT,
-                     (size_t)MACHINE_FRAME_WIDTH * sizeof(uint32_t));
-    }
+    send_video(blank_frame);
+    return;
+  }
+  /* Checked before the deadline: the stopped machine's tick no longer moves,
+     so the field budget would grow and blank the picture. */
+  if (session_stopped) {
+    send_video(held_frame_valid ? held_frame : blank_frame);
+    audio_batch_count = (size_t)0;
+    audio_batch_overflow = 0;
+    deliver_audio_batch();
     return;
   }
   {
@@ -433,19 +514,20 @@ void retro_run(void) {
   sinks.context = NULL;
   status = machine_advance_observed(active_machine, budget, NULL, NULL, &sinks,
                                     &stop);
+  note_field();
   if (status != MACHINE_STATUS_BUDGET || stop.tick != deadline) {
     log_first_stop(machine_status_name(status), machine_stage_name(stop.stage),
                    stop.tick);
   }
-  if (video_callback != NULL) {
-    if (status == MACHINE_STATUS_BUDGET && stop.tick == deadline &&
-        frame_sent_this_run && pending_frame_valid) {
-      video_callback(pending_frame, MACHINE_FRAME_WIDTH, MACHINE_FRAME_HEIGHT,
-                     (size_t)MACHINE_FRAME_WIDTH * sizeof(uint32_t));
-    } else {
-      video_callback(blank_frame, MACHINE_FRAME_WIDTH, MACHINE_FRAME_HEIGHT,
-                     (size_t)MACHINE_FRAME_WIDTH * sizeof(uint32_t));
-    }
+  if (status != MACHINE_STATUS_BUDGET) {
+    session_stopped = 1;
+    log_video();
+    send_video(held_frame_valid ? held_frame : blank_frame);
+  } else if (stop.tick == deadline && frame_sent_this_run &&
+             pending_frame_valid) {
+    send_video(pending_frame);
+  } else {
+    send_video(blank_frame);
   }
   if (status == MACHINE_STATUS_BUDGET && stop.tick == deadline &&
       pending_frame_tick == PREVIEW_STARTUP_TICK &&

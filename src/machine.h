@@ -129,6 +129,23 @@ typedef enum machine_dsp_result {
   MACHINE_DSP_INVALID
 } machine_dsp_result;
 
+/* What the last field's display list walk found. NONE means no field yet. */
+typedef enum machine_video_result {
+  MACHINE_VIDEO_NONE = 0,
+  MACHINE_VIDEO_DRAWN,
+  MACHINE_VIDEO_LIST_RANGE,
+  MACHINE_VIDEO_WORD_COUNT,
+  MACHINE_VIDEO_CONTROL_BITS,
+  MACHINE_VIDEO_COLOUR_SELECTOR,
+  MACHINE_VIDEO_CONTROL_CODE,
+  MACHINE_VIDEO_ENTRY_LIMIT,
+  MACHINE_VIDEO_CURRENT_LOAD,
+  MACHINE_VIDEO_LINE_COUNT,
+  MACHINE_VIDEO_PREVIOUS_BUFFER,
+  MACHINE_VIDEO_BITMAP_ALIGNMENT,
+  MACHINE_VIDEO_BITMAP_RANGE
+} machine_video_result;
+
 typedef struct machine_stop {
   machine_status reason;
   machine_stage stage;
@@ -178,6 +195,8 @@ machine_status machine_attach_media(machine *instance,
                                     void *context);
 machine_sector_result machine_sector_status(const machine *instance);
 machine_dsp_result machine_dsp_status(const machine *instance);
+machine_video_result machine_video_status(const machine *instance);
+const char *machine_video_result_name(machine_video_result result);
 
 machine_status machine_read_register(const machine *instance,
                                      unsigned register_index,

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "../fixtures/stock_image.h"
 #include "../third_party/libretro/libretro.h"
 
 #include <dlfcn.h>
@@ -96,6 +97,9 @@ static int reject_pixel_format;
 static int controller_pressed;
 static int input_polled;
 static int return_short_audio_batch;
+static uint32_t last_frame[(size_t)EXPECTED_FRAME_WIDTH *
+                          (size_t)EXPECTED_FRAME_HEIGHT];
+static int declared_a_button;
 static char captured_logs[8192];
 static size_t captured_logs_length;
 
@@ -134,6 +138,18 @@ static bool RETRO_CALLCONV environment(unsigned command, void *data) {
     enum retro_pixel_format *format = (enum retro_pixel_format *)data;
     return !reject_pixel_format && format != NULL &&
            *format == RETRO_PIXEL_FORMAT_XRGB8888;
+  }
+  if (command == RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS) {
+    const struct retro_input_descriptor *descriptors =
+        (const struct retro_input_descriptor *)data;
+    declared_a_button =
+        descriptors != NULL && descriptors[0].description != NULL &&
+        descriptors[0].port == 0U &&
+        descriptors[0].device == RETRO_DEVICE_JOYPAD &&
+        descriptors[0].index == 0U &&
+        descriptors[0].id == RETRO_DEVICE_ID_JOYPAD_A &&
+        descriptors[1].description == NULL;
+    return true;
   }
   if (command == RETRO_ENVIRONMENT_GET_LOG_INTERFACE) {
     struct retro_log_callback *logging =
@@ -185,6 +201,7 @@ static void RETRO_CALLCONV video_refresh(const void *data, unsigned width,
     seen.black_right[frame_index] = row0[(size_t)32] & UINT32_C(0x00ffffff);
     seen.black_below[frame_index] = row1[0] & UINT32_C(0x00ffffff);
   }
+  (void)memcpy(last_frame, data, sizeof(last_frame));
   seen.frame_audio_totals[frame_index] = seen.audio_frames;
   seen.frames += (size_t)1;
 }
@@ -660,6 +677,7 @@ static void check_format_refusal(const char *fixture_path) {
   reject_pixel_format = 0;
   REQUIRE(load_fixture_path(fixture_path, 1),
           "format refusal leaves adapter ready for a later load");
+  (void)free(bytes);
 }
 
 static void check_withheld_input_negative_control(const char *fixture_path) {
@@ -714,6 +732,319 @@ static void check_short_batch_consumption(const char *fixture_path) {
   api.unload_game();
 }
 
+static uint8_t *build_stock(const stock_image_options *options) {
+  uint8_t *bytes = (uint8_t *)malloc(STOCK_IMAGE_SIZE);
+  if (bytes != NULL) {
+    stock_image_build(bytes, STOCK_IMAGE_SIZE, options);
+  }
+  return bytes;
+}
+
+/* setting is the opt-in variable's value, or NULL to leave it unset. */
+static bool load_bytes(const uint8_t *bytes, size_t size, const char *setting) {
+  struct retro_game_info game;
+  bool loaded;
+  game.path = NULL;
+  game.data = bytes;
+  game.size = size;
+  game.meta = NULL;
+  if (setting != NULL && setenv("THREEDEUCE_PREVIEW_STOCK", setting, 1) != 0) {
+    return false;
+  }
+  loaded = api.load_game(&game);
+  (void)unsetenv("THREEDEUCE_PREVIEW_STOCK");
+  return loaded;
+}
+
+/* The authored stock-form picture, by its five marked pixels and one colour
+   everywhere else. */
+static int stock_picture_shown(void) {
+  static const struct {
+    size_t x;
+    size_t y;
+    uint32_t colour;
+  } marks[] = {{0U, 0U, UINT32_C(0xff17f524)},
+               {1U, 0U, UINT32_C(0xff2ce645)},
+               {0U, 1U, UINT32_C(0xff41d766)},
+               {0U, 2U, UINT32_C(0xff56c887)},
+               {319U, 239U, UINT32_C(0xffe96942)}};
+  size_t x;
+  size_t y;
+  size_t mark;
+  for (y = (size_t)0; y < (size_t)EXPECTED_FRAME_HEIGHT; y += (size_t)1) {
+    for (x = (size_t)0; x < (size_t)EXPECTED_FRAME_WIDTH; x += (size_t)1) {
+      uint32_t expected = UINT32_C(0xff10ff03);
+      for (mark = (size_t)0; mark < sizeof(marks) / sizeof(marks[0]);
+           mark += (size_t)1) {
+        if (marks[mark].x == x && marks[mark].y == y) {
+          expected = marks[mark].colour;
+        }
+      }
+      if (last_frame[y * (size_t)EXPECTED_FRAME_WIDTH + x] != expected) {
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static uint32_t kept_frame[(size_t)EXPECTED_FRAME_WIDTH *
+                          (size_t)EXPECTED_FRAME_HEIGHT];
+
+static void clear_logs(void) {
+  captured_logs_length = (size_t)0;
+  captured_logs[0] = '\0';
+}
+
+static size_t log_count(const char *needle) {
+  const char *at = captured_logs;
+  size_t count = (size_t)0;
+  while ((at = strstr(at, needle)) != NULL) {
+    count += (size_t)1;
+    at += strlen(needle);
+  }
+  return count;
+}
+
+static void keep_frame(void) {
+  (void)memcpy(kept_frame, last_frame, sizeof(kept_frame));
+}
+
+static int frame_is_kept(void) {
+  return memcmp(kept_frame, last_frame, sizeof(kept_frame)) == 0;
+}
+
+static int audio_is_silent_from(size_t start) {
+  size_t index;
+  for (index = start; index < seen.audio_frames; index += (size_t)1) {
+    if (seen.left[index] != 0 || seen.right[index] != 0) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int frame_is_blank(void) {
+  size_t index;
+  for (index = (size_t)0; index < sizeof(last_frame) / sizeof(last_frame[0]);
+       index += (size_t)1) {
+    if (last_frame[index] != UINT32_C(0)) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* Loads the authored 1 MiB guest built with these options, opted in. */
+static int load_stock(const stock_image_options *options) {
+  uint8_t *bytes = build_stock(options);
+  bool loaded;
+  if (bytes == NULL) {
+    return 0;
+  }
+  api.unload_game();
+  clear_logs();
+  declared_a_button = 0;
+  loaded = load_bytes(bytes, STOCK_IMAGE_SIZE, "1");
+  (void)free(bytes);
+  clear_observations();
+  controller_pressed = 0;
+  api.set_audio_batch(audio_batch);
+  api.set_audio(audio_sample);
+  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
+  return loaded ? 1 : 0;
+}
+
+static void check_stock_admission(const char *fixture_path) {
+  stock_image_options options = stock_image_default_options();
+  uint8_t *bytes = build_stock(&options);
+  uint8_t *fixture = read_fixture(fixture_path);
+  if (bytes == NULL || fixture == NULL) {
+    REQUIRE(0, "admission control allocation");
+    (void)free(bytes);
+    (void)free(fixture);
+    return;
+  }
+  api.unload_game();
+  clear_logs();
+  REQUIRE(!load_bytes(bytes, STOCK_IMAGE_SIZE, NULL),
+          "1 MiB content refused without the opt-in");
+  REQUIRE(!load_bytes(bytes, STOCK_IMAGE_SIZE, "0"),
+          "1 MiB content refused when the opt-in is not 1");
+  REQUIRE(log_count("THREEDEUCE_ADMISSION invalid-length") == (size_t)2,
+          "1 MiB refusals without the opt-in name the length");
+  clear_logs();
+  fixture[FIXTURE_SIZE - (size_t)1] ^= UINT8_C(1);
+  REQUIRE(!load_bytes(fixture, FIXTURE_SIZE, "1") &&
+              log_count("THREEDEUCE_ADMISSION invalid-content") == (size_t)1,
+          "the opt-in does not admit a modified 512 KiB image");
+  (void)free(bytes);
+  (void)free(fixture);
+}
+
+/* The guest ends in an unmapped write between fields 3 and 4. */
+static void check_stock_held_frame(void) {
+  /* The diagnostic's sound program with no input: the running guest produces
+     PCM, all of it silent. */
+  static const stock_image_word sound[] = {
+      {UINT32_C(0x03301800), UINT32_C(0x9bff8023)},
+      {UINT32_C(0x03301804), UINT32_C(0x9bfe8022)},
+      {UINT32_C(0x03301808), UINT32_C(0x81c00000)}};
+  stock_image_options options = stock_image_default_options();
+  size_t run;
+  size_t audio_at_stop;
+  options.overrides = sound;
+  options.override_count = sizeof(sound) / sizeof(sound[0]);
+  if (!load_stock(&options)) {
+    REQUIRE(0, "1 MiB content admitted with the opt-in");
+    return;
+  }
+  REQUIRE(declared_a_button, "load declares the port-zero A descriptor");
+  for (run = (size_t)0; run < (size_t)3; run += (size_t)1) {
+    api.run();
+    REQUIRE(stock_picture_shown(), "stock-form list draws the authored picture");
+  }
+  keep_frame();
+  REQUIRE(log_count("THREEDEUCE_STOP ") == (size_t)0,
+          "guest still runs after three fields");
+  api.run();
+  REQUIRE(frame_is_kept(), "the stopping run sends the last good frame");
+  audio_at_stop = seen.audio_frames;
+  REQUIRE(audio_at_stop > (size_t)2000, "the running guest produces PCM");
+  for (run = (size_t)4; run < (size_t)7; run += (size_t)1) {
+    api.run();
+    REQUIRE(frame_is_kept(), "runs after the stop repeat the last good frame");
+  }
+  REQUIRE(seen.frames == (size_t)7 && seen.input_polls == 7U,
+          "a stopped session still sends video and polls input");
+  /* Three fields of 735.735 frames each. */
+  REQUIRE(seen.audio_frames == audio_at_stop + (size_t)2207 &&
+              audio_is_silent_from(audio_at_stop),
+          "only zero samples, at the field rate, after the stop");
+  REQUIRE(log_count("THREEDEUCE_STOP reason=data-unmapped ") == (size_t)1,
+          "guest stop logged once");
+  REQUIRE(log_count("THREEDEUCE_VIDEO frames=3 last=drawn refusal=none\n") ==
+              (size_t)1,
+          "video line logged once after three frames");
+  api.reset();
+  clear_observations();
+  api.run();
+  REQUIRE(stock_picture_shown() && seen.audio_frames == (size_t)735,
+          "reset leaves the stopped state");
+  api.unload_game();
+}
+
+static bool RETRO_CALLCONV quiet_environment(unsigned command, void *data) {
+  (void)command;
+  (void)data;
+  return false;
+}
+
+/* RetroArch on macOS sets such an environment again while a game is loaded. */
+static void check_stock_environment_swap(void) {
+  stock_image_options options = stock_image_default_options();
+  size_t run;
+  if (!load_stock(&options)) {
+    REQUIRE(0, "admission for the environment swap");
+    return;
+  }
+  api.set_environment(quiet_environment);
+  for (run = (size_t)0; run < (size_t)5; run += (size_t)1) {
+    api.run();
+  }
+  REQUIRE(log_count("THREEDEUCE_STOP reason=data-unmapped ") == (size_t)1,
+          "stop logged after an environment without a logger");
+  REQUIRE(log_count("THREEDEUCE_VIDEO frames=3 last=drawn refusal=none\n") ==
+              (size_t)1,
+          "video line logged after an environment without a logger");
+  api.unload_game();
+  api.set_environment(environment);
+}
+
+static void check_stock_no_frame(void) {
+  stock_image_options options = stock_image_default_options();
+  size_t run;
+  options.first_delay = UINT32_C(0); /* Stops before field 1. */
+  if (!load_stock(&options)) {
+    REQUIRE(0, "admission for the early stop");
+    return;
+  }
+  for (run = (size_t)0; run < (size_t)4; run += (size_t)1) {
+    api.run();
+    REQUIRE(frame_is_blank(), "no good frame sends blank");
+  }
+  REQUIRE(seen.frames == (size_t)4, "one video callback per run");
+  REQUIRE(log_count("THREEDEUCE_VIDEO frames=0 last=none refusal=none\n") ==
+              (size_t)1,
+          "video line for a stop before any field");
+  api.unload_game();
+}
+
+static void check_stock_late_refusal(void) {
+  stock_image_options options = stock_image_default_options();
+  size_t run;
+  options.first_delay = UINT32_C(250000); /* Between fields 2 and 3. */
+  options.second_delay = UINT32_C(110000);
+  options.late_address = STOCK_ENTRY_PICTURE;
+  options.late_value = STOCK_PICTURE_CONTROL | UINT32_C(0x00040000);
+  if (!load_stock(&options)) {
+    REQUIRE(0, "admission for the late refusal");
+    return;
+  }
+  api.run();
+  api.run();
+  REQUIRE(stock_picture_shown(), "picture before the list turns invalid");
+  /* This guest arms no sound program. */
+  REQUIRE(seen.audio_frames == (size_t)1471 && audio_is_silent_from((size_t)0),
+          "a running guest without sound gets silence at the field rate");
+  keep_frame();
+  api.run();
+  REQUIRE(frame_is_blank() && log_count("THREEDEUCE_STOP ") == (size_t)0,
+          "a refused list shows blank while the guest runs");
+  for (run = (size_t)3; run < (size_t)6; run += (size_t)1) {
+    api.run();
+    REQUIRE(frame_is_kept(), "after the stop the last good frame returns");
+  }
+  REQUIRE(log_count("THREEDEUCE_VIDEO frames=2 last=control-bits "
+                    "refusal=control-bits\n") == (size_t)1,
+          "video line names the refusal");
+  api.unload_game();
+}
+
+/* The guest changes one pixel pair between fields 1 and 2, then stops, so the
+   held picture has to be the latest good one. */
+static void check_stock_held_latest(void) {
+  static uint32_t first[(size_t)EXPECTED_FRAME_WIDTH *
+                        (size_t)EXPECTED_FRAME_HEIGHT];
+  stock_image_options options = stock_image_default_options();
+  size_t run;
+  options.first_delay = UINT32_C(150000); /* Between fields 1 and 2. */
+  options.second_delay = STOCK_DEFAULT_DELAY - options.first_delay;
+  options.late_address = STOCK_BITMAP;
+  options.late_value = (stock_image_pixel(13U, 14U, 15U) << 16U) |
+                       stock_image_pixel(7U, 8U, 9U);
+  if (!load_stock(&options)) {
+    REQUIRE(0, "admission for the changed picture");
+    return;
+  }
+  api.run();
+  REQUIRE(stock_picture_shown(), "picture before the late write");
+  (void)memcpy(first, last_frame, sizeof(first));
+  api.run();
+  REQUIRE(!frame_is_blank() &&
+              memcmp(first, last_frame, sizeof(first)) != 0 &&
+              log_count("THREEDEUCE_STOP ") == (size_t)0,
+          "the second field shows the changed picture");
+  keep_frame();
+  for (run = (size_t)2; run < (size_t)6; run += (size_t)1) {
+    api.run();
+    REQUIRE(frame_is_kept(), "the latest good picture is held");
+  }
+  REQUIRE(log_count("THREEDEUCE_STOP reason=data-unmapped ") == (size_t)1,
+          "the changed-picture guest stopped");
+  api.unload_game();
+}
+
 int main(int argc, char **argv) {
   void *module;
   int active_session_ready;
@@ -730,6 +1061,10 @@ int main(int argc, char **argv) {
     (void)dlclose(module);
     return 1;
   }
+  if (unsetenv("THREEDEUCE_PREVIEW_STOCK") != 0) {
+    (void)fprintf(stderr, "environment could not be cleared\n");
+    return 1;
+  }
   api.set_environment(environment);
   api.set_video(video_refresh);
   api.set_audio(audio_sample);
@@ -744,6 +1079,12 @@ int main(int argc, char **argv) {
   check_withheld_input_negative_control(argv[2]);
   check_replay_lifecycle(argv[2]);
   check_short_batch_consumption(argv[2]);
+  check_stock_admission(argv[2]);
+  check_stock_held_frame();
+  check_stock_environment_swap();
+  check_stock_no_frame();
+  check_stock_late_refusal();
+  check_stock_held_latest();
   api.deinit();
   REQUIRE(dlclose(module) == 0, "module unloads cleanly");
   (void)active_session_ready;

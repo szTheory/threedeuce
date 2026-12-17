@@ -4,11 +4,11 @@ cd "$(git rev-parse --show-toplevel)"
 
 mode=${1:-full}
 if [ "$#" -gt 2 ]; then
-  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--try-check|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--try-check|--write-play-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
   exit 2
 fi
 case "$mode" in
-  --write-play-fixture|--write-sector-fixture)
+  --write-play-fixture|--write-stock-fixture|--write-sector-fixture)
     if [ "$#" -ne 2 ]; then
       echo "fixture export requires one output path" >&2
       exit 2
@@ -400,8 +400,8 @@ trace_smoke() {
 trace_stock_control() {
   stock_repo="$task_dir/stock-repo"
   mkdir -p "$stock_repo/tools" "$stock_repo/src" "$stock_repo/images"
-  cp tools/trace-stock.sh tools/with-env.sh tools/trace-firmware.c \
-    "$stock_repo/tools/"
+  cp tools/trace-stock.sh tools/stock-slot.sh tools/with-env.sh \
+    tools/trace-firmware.c "$stock_repo/tools/"
   cp src/machine.c src/machine.h "$stock_repo/src/"
   cp "$task_dir/fixture.bin" "$stock_repo/images/authored image.bin"
   git init -q "$stock_repo"
@@ -550,21 +550,31 @@ try_preview_control() {
   mkdir -p "$try_repo/tools" "$try_repo/src" "$try_repo/fixtures" \
     "$try_repo/tests" "$try_repo/third_party/libretro"
   for file in tools/check.sh src/machine.c src/machine.h \
-    src/libretro_preview.c fixtures/play_image.h tests/play_witness.c \
+    src/libretro_preview.c fixtures/play_image.h fixtures/stock_image.h \
+    tests/play_witness.c \
     third_party/libretro/libretro.h; do
     cp "$file" "$try_repo/$file"
   done
   git init -q "$try_repo"
-  # Both rewrites are checked before anything runs: one launch line, replaced.
+  # Every rewrite is checked before anything runs: the two launch lines go to
+  # the stub, and the only other exec loads .env.
   # shellcheck disable=SC2016
-  sed -e 's|^exec "$program" |exec "$THREEDEUCE_TEST_STUB" "$program" |' \
+  sed -e 's|^\([[:space:]]*\)exec "$program" |\1exec "$THREEDEUCE_TEST_STUB" "$program" |' \
+    -e 's|^\([[:space:]]*\)"$program" \(.*&\)$|\1"$THREEDEUCE_TEST_STUB" "$program" \2|' \
     -e 's|/Applications/|$THREEDEUCE_TEST_ROOT/Applications/|g' \
     tools/try-preview.sh > "$try_repo/tools/try-preview.sh"
+  try_copy="$try_repo/tools/try-preview.sh"
   # shellcheck disable=SC2016
-  if [ "$(grep -c '^[[:space:]]*exec ' "$try_repo/tools/try-preview.sh")" != 1 ] ||
-    ! grep -qxF 'exec "$THREEDEUCE_TEST_STUB" "$program" "$@" -L "$core" "$content"' \
-      "$try_repo/tools/try-preview.sh"; then
-    echo "try preview control: the launch line changed, so nothing was run" >&2
+  if [ "$(grep -cE '^[[:space:]]*(exec )?"\$THREEDEUCE_TEST_STUB" "\$program" ' \
+    "$try_copy")" != 2 ] ||
+    grep -qE '^[[:space:]]*(exec )?"\$\{?program' "$try_copy" ||
+    ! grep -qxF '  exec "$THREEDEUCE_TEST_STUB" "$program" "$@" -L "$core" "$content"' \
+      "$try_copy" ||
+    ! grep -qE '^[[:space:]]*"\$THREEDEUCE_TEST_STUB" "\$program" .* &$' \
+      "$try_copy" ||
+    [ "$(grep -cE '(^|[;&|])[[:space:]]*exec ' "$try_copy")" != 2 ] ||
+    [ "$(grep -cE '^[[:space:]]*exec .*with-env\.sh' "$try_copy")" != 1 ]; then
+    echo "try preview control: a launch line changed, so nothing was run" >&2
     exit 1
   fi
   chmod +x "$try_repo/tools/try-preview.sh"
@@ -731,6 +741,252 @@ try_preview_control() {
     'The authored diagnostic was not written.'
   try_broken no-such-compiler 'The preview core did not build.'
   echo "try preview control: pass"
+  stock_preview_control
+}
+
+# tools/try-preview.sh --stock in the same copy, with its stub launch lines, a
+# made-up .env and an authored 1 MiB guest.
+stock_preview_control() {
+  stock_repo=$try_repo
+  cp tools/with-env.sh tools/stock-slot.sh "$stock_repo/tools/"
+  mkdir -p "$task_dir/stock images"
+  stock_image="$task_dir/stock images/authored stock.bin"
+  "$task_dir/play_witness" --write-stock-fixture "$stock_image"
+  stock_log="$task_dir/stock-preview.log"
+  stock_stub="$task_dir/stock-stub"
+  stock_slot="$stock_repo/.local/stock-runs/phase-14"
+  stock_copy="$stock_repo/.local/try/stock.td3diag"
+  # The stub records what it was given and prints it, paths included.
+  # shellcheck disable=SC2016
+  printf '%s\n' '#!/bin/sh' \
+    'printf '\''%s\n'\'' "$@" | tee "$0.args"' \
+    'printf '\''%s\n'\'' "$@" >&2' \
+    'echo "${THREEDEUCE_PREVIEW_STOCK-unset}" > "$0.stock"' \
+    'echo "${THREEDEUCE_CONTROL_PROBE-unset}" > "$0.probe"' \
+    'for last do :; done' \
+    'ls -l "$last" | cut -c1-10 > "$0.mode"' \
+    'cp "$last" "$0.content"' \
+    'echo $$ > "$0.pid"' \
+    '[ ! -e "$0.wait" ] || exec sleep 60' \
+    '[ ! -e "$0.fail" ] || exit 7' > "$stock_stub"
+  chmod +x "$stock_stub"
+  stock_setting() {
+    printf 'THREEDEUCE_FZ1_IMAGE="%s"\nTHREEDEUCE_CONTROL_PROBE=file\n' \
+      "$1" > "$stock_repo/.env"
+  }
+  # stock_exec ARGUMENT...: the script, without the shell's own settings.
+  # Run it in a subshell, which it replaces.
+  stock_exec() {
+    for name in $(env | sed -n 's/^\(THREEDEUCE_[A-Z0-9_]*\)=.*/\1/p'); do
+      unset "$name"
+    done
+    cd "$try_cwd"
+    if [ -n "${stock_exported:-}" ]; then
+      export THREEDEUCE_PREVIEW_STOCK="$stock_exported"
+    fi
+    exec env PATH="$try_bin:$PATH" HOME="$try_home" CC="$cc" \
+      THREEDEUCE_TEST_OS="$try_os" THREEDEUCE_TEST_STUB="$stock_stub" \
+      THREEDEUCE_TEST_ROOT="$try_root" THREEDEUCE_RETROARCH="$stock_stub" \
+      "$try_repo/tools/try-preview.sh" "$@"
+  }
+  stock_preview() {
+    rm -f "${stock_stub:?}.args"
+    stock_status=0
+    (stock_exec "$@") > "$stock_log" 2>&1 || stock_status=$?
+  }
+  stock_preview_fail() {
+    echo "stock preview control failed: $1" >&2
+    cat "$stock_log" >&2
+    exit 1
+  }
+  stock_count() {
+    if [ -d "$stock_slot" ]; then
+      find "$stock_slot" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' '
+    else
+      echo 0
+    fi
+  }
+  # No path in the output, and no image copy left.
+  stock_clean() {
+    ! grep -qF -e "${task_dir##*/}" -e 'authored stock' "$stock_log" &&
+      [ ! -e "$stock_copy" ] && [ ! -e "$stock_repo/.local/try/stock.lock" ]
+  }
+  # stock_refused MESSAGE NAME: no slot and no launch.
+  stock_refused() {
+    stock_before=$(stock_count)
+    stock_preview --stock
+    if [ "$stock_status" -eq 0 ] || [ -e "$stock_stub.args" ] ||
+      [ "$(stock_count)" != "$stock_before" ] || ! stock_clean ||
+      [ "$(cat "$stock_log")" != "$1" ]; then
+      stock_preview_fail "$2"
+    fi
+  }
+  # stock_ran SLOTS NAME: the program ran and the count of slots is SLOTS.
+  stock_ran() {
+    if [ "$stock_status" -ne 0 ] || [ ! -e "$stock_stub.args" ] ||
+      [ "$(stock_count)" != "$1" ] || ! stock_clean; then
+      stock_preview_fail "$2"
+    fi
+  }
+
+  stock_allow 'phase=14' 'runs=3'
+  stock_git add fixtures third_party
+  stock_git commit -qm sources
+
+  unset_message='THREEDEUCE_FZ1_IMAGE is not set; set it in .env (see .env.example).'
+  unreadable='THREEDEUCE_FZ1_IMAGE does not name a readable file.'
+  wrong_size='THREEDEUCE_FZ1_IMAGE does not name a 1 MiB file.'
+  stock_setting ''
+  stock_refused "$unset_message" 'unset image'
+  stock_setting "$task_dir/stock images/missing.bin"
+  stock_refused "$unreadable" 'missing image'
+  # The superuser reads a file whatever its permissions.
+  if [ "$(id -u)" -ne 0 ]; then
+    stock_setting "$stock_image"
+    chmod 000 "$stock_image"
+    stock_refused "$unreadable" 'unreadable image'
+    # Without the permission test the open itself fails, as privacy protection
+    # does after the test passed.
+    # shellcheck disable=SC2016
+    sed 's| && \[ -r "\$image" \]||' "$try_copy" > "$try_copy.open"
+    if cmp -s "$try_copy" "$try_copy.open"; then
+      stock_preview_fail 'readability test not found'
+    fi
+    cp "$try_copy" "$try_copy.kept"
+    cp "$try_copy.open" "$try_copy"
+    stock_refused "$unreadable" 'image that cannot be opened'
+    mv "$try_copy.kept" "$try_copy"
+    rm "$try_copy.open"
+    chmod 600 "$stock_image"
+  fi
+  head -c 1048575 "$stock_image" > "$task_dir/stock images/short.bin"
+  { cat "$stock_image" && printf x; } > "$task_dir/stock images/long.bin"
+  for size in short long; do
+    stock_setting "$task_dir/stock images/$size.bin"
+    stock_refused "$wrong_size" "$size image"
+  done
+
+  stock_setting "$stock_image"
+  # A source mode that a plain copy would keep.
+  chmod 644 "$stock_image"
+  if command -v shasum > /dev/null 2>&1; then
+    digest=$(shasum -a 256 < "$stock_image")
+  else
+    digest=$(sha256sum < "$stock_image")
+  fi
+  # stock_record SLOT STATUS
+  stock_record() {
+    printf 'revision=%s\nimage-sha256=%s\nstatus=%s\n' \
+      "$(stock_git rev-parse HEAD)" "${digest%% *}" "$2" |
+      cmp - "$stock_slot/$1/record"
+  }
+  stock_preview --stock --max-frames 1
+  stock_ran 1 'first stock run'
+  {
+    read -r _ && read -r verbose && read -r append && read -r config &&
+      read -r first && read -r second && read -r load && read -r core &&
+      read -r content && ! read -r _
+  } < "$stock_stub.args" || stock_preview_fail 'stock argument count'
+  if [ "$verbose $append $first $second $load" != \
+    '--verbose --appendconfig --max-frames 1 -L' ]; then
+    stock_preview_fail 'stock arguments'
+  fi
+  case "$config,$core,$content" in
+    /*/.local/try/stock.cfg,/*/.local/try/threedeuce_libretro.*,/*/.local/try/stock.td3diag) ;;
+    *) stock_preview_fail 'stock argument paths' ;;
+  esac
+  for setting in config_save_on_exit history_list_enable pause_nonactive \
+    content_runtime_log content_runtime_log_aggregate log_to_file \
+    savestate_auto_save; do
+    grep -qxF "$setting = \"false\"" "$config" ||
+      stock_preview_fail "setting $setting"
+  done
+  if ! stock_record 1 0 || [ "$(cat "$stock_stub.stock")" != 1 ] ||
+    [ "$(cat "$stock_stub.mode")" != '-rw-------' ] ||
+    ! cmp "$stock_image" "$stock_stub.content" ||
+    ! grep -qxF -- --verbose "$stock_slot/1/stock.log"; then
+    stock_preview_fail 'stock record, opt-in, content or log'
+  fi
+
+  for argument in --appendconfig=x --log-file; do
+    stock_preview --stock "$argument" x
+    if [ "$stock_status" -ne 2 ] || [ -e "$stock_stub.args" ] ||
+      [ "$(stock_count)" != 1 ] || ! stock_clean || [ "$(cat "$stock_log")" != \
+      '--appendconfig and --log-file are not taken with --stock.' ]; then
+      stock_preview_fail "refused argument $argument"
+    fi
+  done
+
+  # A person at the keyboard takes no slot.
+  stock_preview --stock --owner
+  stock_ran 1 'owner run'
+
+  : > "$stock_stub.fail"
+  stock_preview --stock
+  rm -f "${stock_stub:?}.fail"
+  if [ "$stock_status" -ne 7 ] || ! stock_record 2 7 || ! stock_clean; then
+    stock_preview_fail 'failing program'
+  fi
+
+  # TERM while the program runs.
+  : > "$stock_stub.wait"
+  rm -f "${stock_stub:?}.pid"
+  (stock_exec --stock) > "$stock_log" 2>&1 &
+  stock_child=$!
+  waited=0
+  while [ ! -s "$stock_stub.pid" ] && [ "$waited" -lt 90 ]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  [ -s "$stock_stub.pid" ] && [ -e "$stock_copy" ] ||
+    stock_preview_fail 'waiting program'
+  # A second stock run is refused and leaves the first one's files alone.
+  second_status=0
+  (stock_exec --stock --owner) > "$task_dir/second.log" 2>&1 ||
+    second_status=$?
+  if [ "$second_status" -ne 2 ] || [ ! -e "$stock_copy" ] ||
+    [ "$(cat "$task_dir/second.log")" != \
+      'Another stock run is active. If none is, remove .local/try/stock.lock.' ]
+  then
+    cat "$task_dir/second.log" >&2
+    stock_preview_fail 'second stock run'
+  fi
+  kill -TERM "$stock_child"
+  stock_status=0
+  wait "$stock_child" || stock_status=$?
+  rm -f "${stock_stub:?}.wait"
+  if [ "$stock_status" -ne 143 ] || ! stock_record 3 143 || ! stock_clean ||
+    kill -0 "$(cat "$stock_stub.pid")" 2> /dev/null; then
+    stock_preview_fail 'TERM'
+  fi
+
+  stock_refused 'Stock run refused: all 3 runs for phase 14 are used.' \
+    'run past the allowance'
+  stock_preview --stock --owner
+  stock_ran 3 'owner run with all slots used'
+
+  stock_allow 'phase=14' 'runs=4'
+  dirty='Stock run refused: src/, tools/, fixtures/ or third_party/ has uncommitted or untracked files.'
+  for directory in src tools fixtures third_party; do
+    : > "$stock_repo/$directory/untracked"
+    stock_refused "$dirty" "untracked file in $directory"
+    rm -f "${stock_repo:?}/${directory:?}/untracked"
+  done
+
+  # Without --stock neither the exported opt-in nor .env reaches the program.
+  stock_exported=1
+  stock_preview
+  stock_exported=
+  if [ "$stock_status" -ne 0 ] || [ "$(cat "$stock_stub.stock")" != unset ] ||
+    [ "$(cat "$stock_stub.probe")" != unset ] || [ "$(stock_count)" != 3 ]; then
+    stock_preview_fail 'plain run'
+  fi
+
+  if [ -n "$(find "$stock_slot" "$stock_repo/.local/try/stock.log" \
+    -perm -040 -o -perm -004)" ]; then
+    stock_preview_fail 'shared permissions'
+  fi
+  echo "stock preview control: pass"
 }
 
 case "$mode" in
@@ -789,6 +1045,14 @@ case "$mode" in
     compile_play
     "$task_dir/play_witness" --write-fixture "$2"
     ;;
+  --write-stock-fixture)
+    if [ "$#" -ne 2 ]; then
+      echo "usage: tools/check.sh --write-stock-fixture OUTPUT" >&2
+      exit 2
+    fi
+    compile_play
+    "$task_dir/play_witness" --write-stock-fixture "$2"
+    ;;
   --write-sector-fixture)
     if [ "$#" -ne 2 ]; then
       echo "usage: tools/check.sh --write-sector-fixture OUTPUT" >&2
@@ -842,6 +1106,21 @@ case "$mode" in
     ASAN_OPTIONS=halt_on_error=1 \
       UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
       "$task_dir/sector_witness-sanitized"
+    # The preview core and its ABI test, for the held frame, silence and
+    # admission paths that only the adapter has.
+    # shellcheck disable=SC2086
+    "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
+      -fsanitize=address,undefined -fPIC -shared src/machine.c \
+      src/libretro_preview.c -o "$task_dir/preview-sanitized.so"
+    # shellcheck disable=SC2086
+    "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
+      -fsanitize=address,undefined tests/libretro_preview_abi.c -ldl \
+      -o "$task_dir/preview-abi-sanitized"
+    "$task_dir/play_witness" --write-fixture "$task_dir/preview.td3diag"
+    ASAN_OPTIONS=halt_on_error=1 \
+      UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+      "$task_dir/preview-abi-sanitized" "$task_dir/preview-sanitized.so" \
+      "$task_dir/preview.td3diag"
 
     # Static analysis runs on the core and all host-side consumers. Analyzer
     # reports are confined to the task-owned temporary directory.
@@ -875,7 +1154,7 @@ case "$mode" in
     echo "gate-time-seconds=$((end_time - start_time))"
     ;;
   *)
-    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--try-check|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--try-check|--write-play-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
     exit 2
     ;;
 esac

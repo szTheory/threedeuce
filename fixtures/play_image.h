@@ -55,12 +55,13 @@ static const play_fixture_word play_image_words[] = {
     {(size_t)0x080, UINT32_C(0xe3a02a01)},
     {(size_t)0x084, UINT32_C(0xe3a0105a)},
     {(size_t)0x088, UINT32_C(0xe5821004)},
-    /* Initial 32-pixel blue startup marker in RGB555 VRAM. */
+    /* Initial 32-pixel blue startup marker: the upper halfword of each word is
+       the even line of a line pair, so only line 0 is written. */
     {(size_t)0x08c, UINT32_C(0xe59f80ec)},
     {(size_t)0x090, UINT32_C(0xe59f210c)},
     {(size_t)0x094, UINT32_C(0xe3a03010)},
-    {(size_t)0x098, UINT32_C(0xe5882000)},
-    {(size_t)0x09c, UINT32_C(0xe2888004)},
+    {(size_t)0x098, UINT32_C(0xe4882004)},
+    {(size_t)0x09c, UINT32_C(0xe4882004)},
     {(size_t)0x0a0, UINT32_C(0xe2533001)},
     {(size_t)0x0a4, UINT32_C(0x1afffffb)},
     /* Poll the field-latched four-byte pad packet and count a bounded cue. */
@@ -98,8 +99,8 @@ static const play_fixture_word play_image_words[] = {
     {(size_t)0x114, UINT32_C(0xe59f8064)},
     {(size_t)0x118, UINT32_C(0xe59f2090)},
     {(size_t)0x11c, UINT32_C(0xe3a03010)},
-    {(size_t)0x120, UINT32_C(0xe5882000)},
-    {(size_t)0x124, UINT32_C(0xe2888004)},
+    {(size_t)0x120, UINT32_C(0xe4882004)},
+    {(size_t)0x124, UINT32_C(0xe4882004)},
     {(size_t)0x128, UINT32_C(0xe2533001)},
     {(size_t)0x12c, UINT32_C(0x1afffffb)},
     {(size_t)0x130, UINT32_C(0xe3a02c11)},
@@ -113,8 +114,8 @@ static const play_fixture_word play_image_words[] = {
     {(size_t)0x14c, UINT32_C(0xe59f802c)},
     {(size_t)0x150, UINT32_C(0xe59f204c)},
     {(size_t)0x154, UINT32_C(0xe3a03010)},
-    {(size_t)0x158, UINT32_C(0xe5882000)},
-    {(size_t)0x15c, UINT32_C(0xe2888004)},
+    {(size_t)0x158, UINT32_C(0xe4882004)},
+    {(size_t)0x15c, UINT32_C(0xe4882004)},
     {(size_t)0x160, UINT32_C(0xe2533001)},
     {(size_t)0x164, UINT32_C(0x1afffffb)},
     {(size_t)0x168, UINT32_C(0xe3a02c11)},
@@ -129,14 +130,14 @@ static const play_fixture_word play_image_words[] = {
     {(size_t)0x188, UINT32_C(0x03301c88)},
     {(size_t)0x18c, UINT32_C(0x03301c8c)},
     {(size_t)0x190, UINT32_C(0x03301c04)},
-    {(size_t)0x194, UINT32_C(0x00258200)},
+    {(size_t)0x194, UINT32_C(0x002182f0)},
     {(size_t)0x198, UINT32_C(0x9bff8023)},
     {(size_t)0x19c, UINT32_C(0x9bfe8022)},
     {(size_t)0x1a0, UINT32_C(0x81c00000)},
-    {(size_t)0x1a4, UINT32_C(0x001f001f)},
+    {(size_t)0x1a4, UINT32_C(0x001f0000)},
     {(size_t)0x1a8, UINT32_C(0xfffff000)},
     {(size_t)0x1ac, UINT32_C(0xfffff800)},
-    {(size_t)0x1b0, UINT32_C(0x7c007c00)},
+    {(size_t)0x1b0, UINT32_C(0x7c000000)},
 };
 
 static void play_image_build(uint8_t *out_bytes, size_t capacity) {

@@ -1,4 +1,5 @@
 #include "../fixtures/play_image.h"
+#include "../fixtures/stock_image.h"
 #include "../src/machine.h"
 
 #include <stdio.h>
@@ -561,7 +562,7 @@ static void test_pulse_and_negative_controls(void) {
   }
 
   play_image_build(image, PLAY_IMAGE_SIZE);
-  mutation = UINT32_C(0xe3a00000);
+  mutation = UINT32_C(0xe3a01102); /* display word with top bits 10 */
   put_word(image, (size_t)0x050, mutation);
   instance = new_play_machine(image);
   if (instance != NULL) {
@@ -573,13 +574,15 @@ static void test_pulse_and_negative_controls(void) {
             "corrupt VDL remains bounded");
     REQUIRE(observations.frames == (size_t)0,
             "corrupt display-control payload suppresses frame callback");
+    REQUIRE(machine_video_status(instance) == MACHINE_VIDEO_CONTROL_CODE,
+            "corrupt display word names its refusal");
     machine_destroy(instance);
   } else {
     REQUIRE(0, "bad VDL machine admission");
   }
 
   play_image_build(image, PLAY_IMAGE_SIZE);
-  mutation = UINT32_C(0x00058200); /* supported fields with DMA-enable clear */
+  mutation = UINT32_C(0x000182f0); /* DMA-enable clear: a bounded self-link */
   put_word(image, (size_t)0x194, mutation);
   instance = new_play_machine(image);
   if (instance != NULL) {
@@ -589,6 +592,8 @@ static void test_pulse_and_negative_controls(void) {
                                      &sinks, &stop) == MACHINE_STATUS_BUDGET &&
                 observations.frames == (size_t)0,
             "VDL without DMA-enable is not published as a frame");
+    REQUIRE(machine_video_status(instance) == MACHINE_VIDEO_ENTRY_LIMIT,
+            "self-linked list without DMA hits the entry limit");
     machine_destroy(instance);
   } else {
     REQUIRE(0, "disabled-VDL machine admission");
@@ -605,6 +610,8 @@ static void test_pulse_and_negative_controls(void) {
                                      &sinks, &stop) == MACHINE_STATUS_BUDGET &&
                 observations.frames == (size_t)0,
             "out-of-range full bitmap span is rejected before scanout");
+    REQUIRE(machine_video_status(instance) == MACHINE_VIDEO_BITMAP_RANGE,
+            "bitmap past VRAM names its refusal");
     machine_destroy(instance);
   } else {
     REQUIRE(0, "out-of-range VDL machine admission");
@@ -632,6 +639,259 @@ static void test_pulse_and_negative_controls(void) {
   (void)free(image);
 }
 
+typedef struct frame_census {
+  size_t frames;
+  size_t lit;
+  size_t lit_outside_marker;
+} frame_census;
+
+static void count_lit(void *context, uint64_t tick, const uint32_t *pixels,
+                      uint32_t width, uint32_t height, size_t stride_pixels) {
+  frame_census *census = (frame_census *)context;
+  size_t x;
+  size_t y;
+  (void)tick;
+  census->frames += (size_t)1;
+  for (y = (size_t)0; y < (size_t)height; y += (size_t)1) {
+    for (x = (size_t)0; x < (size_t)width; x += (size_t)1) {
+      if (pixels[y * stride_pixels + x] != UINT32_C(0xff000000)) {
+        census->lit += (size_t)1;
+        if (y != (size_t)0 || x >= (size_t)32) {
+          census->lit_outside_marker += (size_t)1;
+        }
+      }
+    }
+  }
+}
+
+static void test_diagnostic_extent(void) {
+  uint8_t *image = (uint8_t *)malloc(PLAY_IMAGE_SIZE);
+  machine *instance = NULL;
+  frame_census census = {(size_t)0, (size_t)0, (size_t)0};
+  machine_sinks sinks = {count_lit, NULL, NULL};
+  machine_stop stop;
+  sinks.context = &census;
+  if (image != NULL) {
+    play_image_build(image, PLAY_IMAGE_SIZE);
+    instance = new_play_machine(image);
+  }
+  if (instance == NULL) {
+    REQUIRE(0, "diagnostic extent admission");
+    (void)free(image);
+    return;
+  }
+  REQUIRE(machine_advance_observed(instance, PLAY_FIRST_FIELD, NULL, NULL,
+                                   &sinks, &stop) == MACHINE_STATUS_BUDGET &&
+              census.frames == (size_t)1 && census.lit == (size_t)32 &&
+              census.lit_outside_marker == (size_t)0,
+          "diagnostic lights exactly the 32 line-0 marker pixels");
+  machine_destroy(instance);
+  (void)free(image);
+}
+
+/* Runs the authored stock-form guest and returns NULL if it cannot load. */
+static machine *new_stock_machine(uint8_t *image,
+                                  const stock_image_options *options) {
+  machine *instance = NULL;
+  stock_image_build(image, STOCK_IMAGE_SIZE, options);
+  if (machine_create(&instance) != MACHINE_STATUS_OK || instance == NULL) {
+    return NULL;
+  }
+  if (machine_load_firmware(instance, image, STOCK_IMAGE_SIZE) !=
+      MACHINE_STATUS_OK) {
+    machine_destroy(instance);
+    return NULL;
+  }
+  return instance;
+}
+
+/* One field of the stock-form guest with these overrides: the walker's result,
+   and a frame exactly when it drew. */
+static void stock_case(uint8_t *image, const char *label, uint32_t list_start,
+                       const stock_image_word *overrides, size_t count,
+                       machine_video_result expected) {
+  stock_image_options options = stock_image_default_options();
+  machine *instance;
+  play_observations observations;
+  size_t frames = expected == MACHINE_VIDEO_DRAWN ? (size_t)1 : (size_t)0;
+  options.list_start = list_start;
+  options.overrides = overrides;
+  options.override_count = count;
+  instance = new_stock_machine(image, &options);
+  if (instance == NULL) {
+    REQUIRE(0, label);
+    return;
+  }
+  (void)memset(&observations, 0, sizeof(observations));
+  REQUIRE(machine_video_status(instance) == MACHINE_VIDEO_NONE, label);
+  REQUIRE(advance_to(instance, PLAY_FIRST_FIELD, &observations) &&
+              machine_video_status(instance) == expected &&
+              observations.frames == frames,
+          label);
+  if (frames != (size_t)0) {
+    REQUIRE(observations.pixels[0][0] == UINT32_C(0xff17f524) &&
+                observations.pixels[0][1] == UINT32_C(0xff10ff03) &&
+                observations.pixels[0][4] == UINT32_C(0xff41d766),
+            label);
+  }
+  REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK &&
+              machine_video_status(instance) == MACHINE_VIDEO_NONE,
+          label);
+  machine_destroy(instance);
+}
+
+#define COUNT(array) (sizeof(array) / sizeof((array)[0]))
+#define STOCK_CASE(label, result, ...)                                         \
+  do {                                                                         \
+    const stock_image_word words[] = {__VA_ARGS__};                            \
+    stock_case(image, (label), STOCK_ENTRY_FIRST, words, COUNT(words),         \
+               (result));                                                      \
+  } while (0)
+
+/* Authored entries without video DMA, words or lines. */
+#define SPARE_A UINT32_C(0x00250300)
+#define SPARE_B UINT32_C(0x00250340)
+#define SPARE_C UINT32_C(0x00250380)
+#define SPARE(entry, next)                                                     \
+  {(entry), STOCK_LOADS}, {(entry) + UINT32_C(12), (next)}
+
+static void test_stock_list_rules(void) {
+  const uint32_t first_control = STOCK_ENTRY_FIRST;
+  const uint32_t first_next = STOCK_ENTRY_FIRST + UINT32_C(12);
+  const uint32_t first_word = STOCK_ENTRY_FIRST + UINT32_C(16);
+  const uint32_t picture = STOCK_ENTRY_PICTURE;
+  const uint32_t current = STOCK_ENTRY_PICTURE + UINT32_C(4);
+  const uint32_t previous = STOCK_ENTRY_PICTURE + UINT32_C(8);
+  const uint32_t plain = STOCK_LOADS | STOCK_WORDS(1) | UINT32_C(8);
+  const uint32_t at_end = UINT32_C(0x002ffff0); /* The last 16 VRAM bytes. */
+  uint8_t *image = (uint8_t *)malloc(STOCK_IMAGE_SIZE);
+  if (image == NULL) {
+    REQUIRE(0, "stock-form fixture allocation");
+    return;
+  }
+  stock_case(image, "authored list draws", STOCK_ENTRY_FIRST, NULL, (size_t)0,
+             MACHINE_VIDEO_DRAWN);
+
+  {
+    /* The guest's pointer store becomes a no-op; a written zero still refuses. */
+    stock_image_options options = stock_image_default_options();
+    play_observations observations;
+    machine *instance = NULL;
+    size_t stores = (size_t)0;
+    size_t at;
+    stock_image_build(image, STOCK_IMAGE_SIZE, &options);
+    for (at = (size_t)0x10; at < STOCK_CODE_LITERALS; at += (size_t)4) {
+      if (image[at] == 0xe5U && image[at + 1] == 0x83U &&
+          image[at + 2] == 0x40U && image[at + 3] == 0x00U) {
+        stores += (size_t)1;
+        if (stores == (size_t)2) { /* The first one is in the copy loop. */
+          put_word(image, at, UINT32_C(0xe1a00000));
+        }
+      }
+    }
+    (void)memset(&observations, 0, sizeof(observations));
+    REQUIRE(stores == (size_t)2 &&
+                machine_create(&instance) == MACHINE_STATUS_OK &&
+                machine_load_firmware(instance, image, STOCK_IMAGE_SIZE) ==
+                    MACHINE_STATUS_OK &&
+                advance_to(instance, PLAY_FIRST_FIELD, &observations) &&
+                machine_video_status(instance) == MACHINE_VIDEO_NONE &&
+                observations.frames == (size_t)0,
+            "no list pointer yet is not a refusal");
+    machine_destroy(instance);
+    stock_case(image, "written zero list pointer", UINT32_C(0), NULL, (size_t)0,
+               MACHINE_VIDEO_LIST_RANGE);
+  }
+
+  {
+    /* A refused header must not be read: the offset it would fall back to
+       holds a control word that refuses for another reason. */
+    const stock_image_word words[] = {
+        {MACHINE_VRAM_BASE, UINT32_C(0x00800000)}};
+    stock_case(image, "list pointer in DRAM", UINT32_C(0x00100000), words,
+               COUNT(words), MACHINE_VIDEO_LIST_RANGE);
+  }
+  stock_case(image, "list pointer not word aligned",
+             STOCK_ENTRY_FIRST + UINT32_C(2), NULL, (size_t)0,
+             MACHINE_VIDEO_LIST_RANGE);
+  STOCK_CASE("link into DRAM", MACHINE_VIDEO_LIST_RANGE,
+             {first_next, UINT32_C(0x00100000)});
+  {
+    const stock_image_word words[] = {{at_end, plain},
+                                      {at_end + UINT32_C(12), at_end}};
+    stock_case(image, "words past the end of VRAM", at_end, words,
+               COUNT(words), MACHINE_VIDEO_LIST_RANGE);
+  }
+
+  STOCK_CASE("35 following words", MACHINE_VIDEO_WORD_COUNT,
+             {first_control, STOCK_LOADS | STOCK_WORDS(35) | UINT32_C(8)});
+  STOCK_CASE("relative link bit", MACHINE_VIDEO_CONTROL_BITS,
+             {first_control, plain | UINT32_C(0x00040000)});
+  STOCK_CASE("mode bit", MACHINE_VIDEO_CONTROL_BITS,
+             {first_control, plain | UINT32_C(0x00800000)});
+  STOCK_CASE("colour channel selector", MACHINE_VIDEO_COLOUR_SELECTOR,
+             {picture + UINT32_C(16), UINT32_C(0x20000000)});
+  STOCK_CASE("unknown control code", MACHINE_VIDEO_CONTROL_CODE,
+             {first_word, UINT32_C(0x80000000)});
+
+  STOCK_CASE("self-linked entry without DMA", MACHINE_VIDEO_ENTRY_LIMIT,
+             {first_next, STOCK_ENTRY_FIRST});
+  STOCK_CASE("three entries before the picture", MACHINE_VIDEO_DRAWN,
+             {first_next, SPARE_A}, SPARE(SPARE_A, SPARE_B),
+             SPARE(SPARE_B, STOCK_ENTRY_PICTURE));
+  STOCK_CASE("four entries before the picture", MACHINE_VIDEO_ENTRY_LIMIT,
+             {first_next, SPARE_A}, SPARE(SPARE_A, SPARE_B),
+             SPARE(SPARE_B, SPARE_C), SPARE(SPARE_C, STOCK_ENTRY_PICTURE));
+
+  STOCK_CASE("current address not loaded", MACHINE_VIDEO_CURRENT_LOAD,
+             {picture, STOCK_PICTURE_CONTROL & ~STOCK_LOAD_CURRENT});
+  STOCK_CASE("239 lines", MACHINE_VIDEO_LINE_COUNT,
+             {picture, STOCK_PICTURE_CONTROL - UINT32_C(1)});
+  STOCK_CASE("0 lines", MACHINE_VIDEO_LINE_COUNT,
+             {picture, STOCK_PICTURE_CONTROL - UINT32_C(240)});
+  STOCK_CASE("previous word not loaded", MACHINE_VIDEO_DRAWN,
+             {picture, STOCK_PICTURE_CONTROL & ~STOCK_LOAD_PREVIOUS},
+             {previous, STOCK_BITMAP + UINT32_C(0x1000)});
+  STOCK_CASE("previous buffer differs", MACHINE_VIDEO_PREVIOUS_BUFFER,
+             {previous, STOCK_BITMAP + UINT32_C(0x1000)});
+  STOCK_CASE("bitmap not word aligned", MACHINE_VIDEO_BITMAP_ALIGNMENT,
+             {current, STOCK_BITMAP + UINT32_C(2)},
+             {previous, STOCK_BITMAP + UINT32_C(2)});
+  STOCK_CASE("bitmap past the end of VRAM", MACHINE_VIDEO_BITMAP_RANGE,
+             {current, UINT32_C(0x002f0000)},
+             {previous, UINT32_C(0x002f0000)});
+  (void)free(image);
+}
+
+/* The colour table starts over every field. */
+static void test_stock_colour_reset(void) {
+  uint8_t *image = (uint8_t *)malloc(STOCK_IMAGE_SIZE);
+  stock_image_options options = stock_image_default_options();
+  machine *instance = NULL;
+  play_observations observations;
+  options.first_delay = UINT32_C(150000); /* Ends between fields 1 and 2. */
+  options.late_address = STOCK_ENTRY_PICTURE;
+  options.late_value = STOCK_PICTURE_CONTROL - STOCK_WORDS(33);
+  options.end_in_stop = 0;
+  if (image != NULL) {
+    instance = new_stock_machine(image, &options);
+  }
+  if (instance == NULL) {
+    REQUIRE(0, "colour reset admission");
+    (void)free(image);
+    return;
+  }
+  (void)memset(&observations, 0, sizeof(observations));
+  REQUIRE(advance_to(instance, PLAY_SECOND_FIELD, &observations) &&
+              observations.frames == (size_t)2 &&
+              observations.pixels[0][0] == UINT32_C(0xff17f524) &&
+              observations.pixels[1][0] == UINT32_C(0xff081018) &&
+              observations.pixels[1][3] == UINT32_C(0xff000000),
+          "a list without colour words draws with bit repetition");
+  machine_destroy(instance);
+  (void)free(image);
+}
+
 static int write_fixture(const char *path) {
   uint8_t *image = (uint8_t *)malloc(PLAY_IMAGE_SIZE);
   FILE *file;
@@ -652,18 +912,46 @@ static int write_fixture(const char *path) {
   return written == PLAY_IMAGE_SIZE && close_status == 0;
 }
 
+static int write_stock_fixture(const char *path) {
+  stock_image_options options = stock_image_default_options();
+  uint8_t *image = (uint8_t *)malloc(STOCK_IMAGE_SIZE);
+  FILE *file;
+  size_t written;
+  int close_status;
+  if (image == NULL) {
+    return 0;
+  }
+  stock_image_build(image, STOCK_IMAGE_SIZE, &options);
+  file = fopen(path, "wb");
+  if (file == NULL) {
+    (void)free(image);
+    return 0;
+  }
+  written = fwrite(image, (size_t)1, STOCK_IMAGE_SIZE, file);
+  close_status = fclose(file);
+  (void)free(image);
+  return written == STOCK_IMAGE_SIZE && close_status == 0;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 3 && strcmp(argv[1], "--write-stock-fixture") == 0) {
+    return write_stock_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (argc == 3 && strcmp(argv[1], "--write-fixture") == 0) {
     return write_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (argc != 1) {
-    (void)fprintf(stderr, "usage: play_witness [--write-fixture PATH]\n");
+    (void)fprintf(stderr, "usage: play_witness [--write-fixture PATH|"
+                  "--write-stock-fixture PATH]\n");
     return EXIT_FAILURE;
   }
   test_timed_interaction();
   test_idle_split_and_reset_replay();
   test_two_instance_input_isolation();
   test_pulse_and_negative_controls();
+  test_diagnostic_extent();
+  test_stock_list_rules();
+  test_stock_colour_reset();
   if (failures != 0U) {
     (void)fprintf(stderr, "play witness: %u assertion(s) failed\n", failures);
     return EXIT_FAILURE;

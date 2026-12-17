@@ -46,7 +46,7 @@ worker_build() {
     "$source_root/tests/play_witness.c" -o "$build_dir/play_witness"
   "$build_dir/play_witness" --write-fixture "$build_dir/$fixture_name"
   actual_fixture_sha=$(sha256sum "$build_dir/$fixture_name" | awk '{print $1}')
-  [ "$actual_fixture_sha" = 7ac6ca92a891154dbe3ce46ce2ae801e0431b7a1fdbb71abd940b74ad8b3b837 ] ||
+  [ "$actual_fixture_sha" = 8ced648b2c86cabd4af36274044173815cf0843514684ad4cbeaf08a0ac35ca9 ] ||
     fail "Authored fixture digest mismatch"
 
   cp "$build_dir/$core_name" "$stage_dir/$core_name"
@@ -111,7 +111,7 @@ PY
     "$extract_dir/INSTALL.md" || fail "Header source provenance is missing"
   grep -Fq 'bd3398d29c3763d18617087020ff56b5450a48a63123403a4b674f8e79947acb' \
     "$extract_dir/INSTALL.md" || fail "Header digest provenance is missing"
-  grep -Fq '7ac6ca92a891154dbe3ce46ce2ae801e0431b7a1fdbb71abd940b74ad8b3b837' \
+  grep -Fq '8ced648b2c86cabd4af36274044173815cf0843514684ad4cbeaf08a0ac35ca9' \
     "$extract_dir/INSTALL.md" || fail "Fixture provenance is missing"
   readelf -h "$extract_dir/$core_name" | grep -Eq 'Class:[[:space:]]+ELF64' ||
     fail "Core is not ELF64"
@@ -469,7 +469,8 @@ PY
   else
     git archive HEAD | tar -x -C "$source_dir"
     for relative_path in src/machine.c src/machine.h src/libretro_preview.c \
-      fixtures/play_image.h tests/play_witness.c third_party/libretro/libretro.h \
+      fixtures/play_image.h fixtures/stock_image.h tests/play_witness.c \
+      third_party/libretro/libretro.h \
       packaging/threedeuce_libretro.info docs/libretro-preview.md \
       tools/check-libretro-preview.sh tests/libretro_preview_abi.c tools/check.sh; do
       [ -f "$repo_root/$relative_path" ] || fail "Required source input is missing: $relative_path"
