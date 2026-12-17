@@ -330,29 +330,58 @@ trace_stock_control() {
     "$stock_repo/tools/"
   cp src/machine.c src/machine.h "$stock_repo/src/"
   cp "$task_dir/fixture.bin" "$stock_repo/images/authored image.bin"
+  git init -q "$stock_repo"
+  stock_allow 'phase=12' 'runs=2'
+  # stock_run [COMPILER]
   stock_run() {
-    (cd "$task_dir" && env -u THREEDEUCE_FZ1_IMAGE CC="$cc" \
+    (cd "$task_dir" && env -u THREEDEUCE_FZ1_IMAGE CC="${1:-$cc}" \
       "$stock_repo/tools/trace-stock.sh") > "$task_dir/stock.log" 2>&1
+  }
+  stock_slots() {
+    find "$stock_repo/.local/stock-runs" -mindepth 2 -maxdepth 2 |
+      wc -l | tr -d ' '
+  }
+  stock_fail() {
+    echo "stock runner control failed: $1" >&2
+    cat "$task_dir/stock.log" >&2
+    exit 1
+  }
+  # The log names neither the image nor the directory that holds the copy.
+  stock_quiet() {
+    ! grep -qF -e 'authored image' -e 'image.bin' -e "${task_dir##*/}" \
+      "$task_dir/stock.log"
+  }
+  # stock_stops MESSAGE NAME: a refusal that uses no slot.
+  stock_stops() {
+    before=$(stock_slots)
+    if stock_run || ! grep -q "$1" "$task_dir/stock.log" || ! stock_quiet ||
+      [ "$(stock_slots)" != "$before" ]; then
+      stock_fail "$2"
+    fi
   }
 
   # A relative path, resolved against the copy, not the working directory.
-  printf '%s\n' 'THREEDEUCE_FZ1_IMAGE="images/authored image.bin"' \
-    > "$stock_repo/.env"
-  if ! stock_run ||
-    ! check_transcript tests/transcripts/fixture.txt \
-      "$stock_repo"/.local/trace.*/trace.out ||
-    grep -q 'authored image' "$task_dir/stock.log" ||
-    [ -n "$(find "$stock_repo/.local" -perm -040 -o -perm -004)" ]; then
-    echo "stock runner control failed" >&2
-    exit 1
+  image_setting='THREEDEUCE_FZ1_IMAGE="images/authored image.bin"'
+  printf '%s\n' "$image_setting" > "$stock_repo/.env"
+  # The other tool than the runner prefers, where both are installed.
+  if command -v shasum > /dev/null 2>&1; then
+    digest=$(shasum -a 256 < "$task_dir/fixture.bin")
+  else
+    digest=$(sha256sum < "$task_dir/fixture.bin")
   fi
+  slot="$stock_repo/.local/stock-runs/phase-12/1"
+  if ! stock_run || ! stock_quiet ||
+    ! check_transcript tests/transcripts/fixture.txt "$slot/trace.out" ||
+    ! printf 'revision=%s\nimage-sha256=%s\nstatus=0\n' \
+      "$(stock_git rev-parse HEAD)" "${digest%% *}" | cmp - "$slot/record" ||
+    [ ! -x "$slot/trace-firmware" ] || [ ! -f "$slot/trace.timing" ]; then
+    stock_fail 'first run'
+  fi
+
+  # stock_refuses VALUE MESSAGE
   stock_refuses() {
     printf 'THREEDEUCE_FZ1_IMAGE=%s\n' "$1" > "$stock_repo/.env"
-    if stock_run || ! grep -q "^THREEDEUCE_FZ1_IMAGE $2" "$task_dir/stock.log" ||
-      grep -q 'image\.bin' "$task_dir/stock.log"; then
-      echo "stock runner accepted or named a bad image setting" >&2
-      exit 1
-    fi
+    stock_stops "^THREEDEUCE_FZ1_IMAGE $2" 'bad image setting'
   }
   stock_refuses '' 'is not set'
   stock_refuses 'images/missing image.bin' 'does not name'
@@ -360,8 +389,51 @@ trace_stock_control() {
   if [ "$(id -u)" -ne 0 ]; then
     chmod 000 "$stock_repo/images/authored image.bin"
     stock_refuses 'images/authored image.bin' 'does not name'
+    chmod 600 "$stock_repo/images/authored image.bin"
+  fi
+  printf '%s\n' "$image_setting" > "$stock_repo/.env"
+
+  stock_run || stock_fail 'second run'
+  stock_stops '^Stock run refused: all 2 runs for phase 12 are used\.$' \
+    'run past the allowance'
+  if [ -e "$stock_repo/.local/stock-runs/phase-12/3" ]; then
+    stock_fail 'third slot'
+  fi
+
+  # A committed new phase starts a new count, and a compile failure uses none.
+  stock_allow 'phase=13' 'runs=2'
+  if stock_run false ||
+    [ -e "$stock_repo/.local/stock-runs/phase-13/1" ]; then
+    stock_fail 'compile failure'
+  fi
+  if ! stock_run || [ ! -f "$stock_repo/.local/stock-runs/phase-13/1/record" ]
+  then
+    stock_fail 'new phase'
+  fi
+
+  # The planted command substitution must stay literal text.
+  # shellcheck disable=SC2016
+  stock_allow 'phase=14' 'runs=$(echo 9)'
+  stock_stops '^Stock run refused: tools/stock-allowance is missing' \
+    'malformed allowance'
+
+  if [ -n "$(find "$stock_repo/.local" -name 'trace-build.*')" ] ||
+    [ -n "$(find "$stock_repo/.local" -perm -040 -o -perm -004)" ]; then
+    stock_fail 'leftover build or shared permissions'
   fi
   echo "stock runner control: pass"
+}
+
+stock_git() {
+  git -C "$stock_repo" -c user.name=control -c user.email=control@invalid \
+    -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"
+}
+
+# stock_allow LINE...: commit the copy's sources and this allowance.
+stock_allow() {
+  printf '%s\n' "$@" > "$stock_repo/tools/stock-allowance"
+  stock_git add src tools
+  stock_git commit -qm control
 }
 
 case "$mode" in
