@@ -2195,7 +2195,7 @@ static void test_operator_path(void) {
 
 /* The guest's own view of its mode changes, independent of the tracer: every
    DRAM fetch in user mode that follows a supervisor fetch, and every DRAM
-   fetch of 0x000210f0 in user mode. */
+   fetch of 0x000210f0 in user or supervisor mode. */
 #define RETURN_LOG 8U
 
 typedef struct return_log {
@@ -2205,6 +2205,9 @@ typedef struct return_log {
   uint32_t address[RETURN_LOG];
   size_t ram_count;
   uint64_t ram_tick[RETURN_LOG];
+  size_t svc_count;
+  uint64_t svc_tick[RETURN_LOG];
+  uint32_t svc_previous_mode[RETURN_LOG];
 } return_log;
 
 static void observe_returns(void *context, const machine_event *event) {
@@ -2223,6 +2226,12 @@ static void observe_returns(void *context, const machine_event *event) {
       log->ram_tick[log->ram_count] = event->tick;
       log->ram_count += 1U;
     }
+  }
+  if (event->fetch_from_dram && event->mode == 0x13U &&
+      event->address == UINT32_C(0x000210f0) && log->svc_count < RETURN_LOG) {
+    log->svc_tick[log->svc_count] = event->tick;
+    log->svc_previous_mode[log->svc_count] = log->last_mode;
+    log->svc_count += 1U;
   }
   log->last_mode = event->mode;
 }
@@ -2311,6 +2320,10 @@ static void test_ram_device_none_path(void) {
   REQUIRE(log.ram_count == 2U && log.ram_tick[0] == 8126U &&
               log.ram_tick[1] == 8158U,
           "user mode fetches 0x000210f0 before swi-return and by a branch");
+  /* Only the user-mode condition keeps this visit from printing the line. */
+  REQUIRE(log.svc_count == 1U && log.svc_tick[0] == 8154U &&
+              log.svc_previous_mode[0] == 0x13U,
+          "supervisor mode fetches 0x000210f0 once, after supervisor mode");
   REQUIRE(log.count == 5U && log.tick[2] == 8126U &&
               log.address[2] == UINT32_C(0x000210f0) && log.tick[3] == 8148U &&
               log.tick[4] == 8156U &&
