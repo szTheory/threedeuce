@@ -29,7 +29,7 @@ Copy `.env.example` to the ignored `.env`, set `THREEDEUCE_FZ1_IMAGE` to your
 own 1 MiB firmware image, and run:
 
 ```sh
-tools/try-preview.sh --stock --owner
+tools/try-preview.sh --stock
 ```
 
 The preview shows what the firmware puts in one 240-line picture and holds it
@@ -38,6 +38,8 @@ disc. Expect a still picture, not a working console: in one run watched on
 macOS, the boot logo was seen. Close RetroArch to end the command. Its output
 is in `.local/try/stock.log`; keep that file private.
 
-`--owner` is for a person at the keyboard. Without it, `--stock` takes one of
-the recorded runs granted by `tools/stock-allowance` and refuses uncommitted
-source changes.
+Each such launch takes one of the recorded runs granted by
+`tools/stock-allowance` and refuses uncommitted source changes.
+`tools/try-preview.sh --stock --owner` takes no run and skips that check. It is
+for a person only: agents and scripts must never pass `--owner`. The script does
+not enforce this.

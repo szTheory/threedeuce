@@ -5,8 +5,8 @@
 # Without --stock the content is the authored diagnostic and no .env is read.
 # With --stock it is the firmware image named by THREEDEUCE_FZ1_IMAGE in the
 # ignored .env file or the shell, and the launch takes one of the runs granted
-# by tools/stock-allowance. --stock --owner is for a person at the keyboard and
-# takes no run.
+# by tools/stock-allowance. --stock --owner is for a person only and takes no
+# run; agents and scripts never pass it.
 set -eu
 caller=$(pwd)
 # Follow links to this file, so a symlink to it still finds the sources.
@@ -21,7 +21,7 @@ done
 
 usage() {
   echo "Usage: tools/try-preview.sh [--stock [--owner]] [RetroArch argument...]"
-  echo "--owner is for a person at the keyboard; it takes no recorded run."
+  echo "--owner is for a person only, never an agent or script; it takes no recorded run."
 }
 
 stock=

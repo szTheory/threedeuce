@@ -63,4 +63,5 @@ about game performance. Measured on 2026-12-17 at revision a5c1a02 on a Mac17,9
 
 `tools/try-preview.sh --stock` counts against `tools/stock-allowance`, so an
 agent's stock preview launch takes a run. `--stock --owner` takes none and is
-only for a person at the keyboard.
+for a person only: agents and scripts never pass `--owner`. Nothing in the
+script enforces this.
