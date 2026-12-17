@@ -1967,6 +1967,7 @@ static void test_mode_lifetime(machine *instance, uint8_t *image) {
     run_to(other, observed[index]);
     REQUIRE(bank_reads(other, index, 0), "two machines keep separate banks");
   }
+  /* Load the reader before seeding, since a load clears saved statuses. */
   {
     program reader;
     uint32_t read;
@@ -1976,6 +1977,8 @@ static void test_mode_lifetime(machine *instance, uint8_t *image) {
       start_program(&reader, own);
       read = emit(&reader, UINT32_C(0xe14f0000)); /* MRS r0, SPSR. */
       load_fixture(other, own);
+      load_fixture(instance, image);
+      run_to(instance, seeded); /* Writes every saved status. */
       require_refused(other, read, UINT32_C(0xe14f0000));
       free(own);
     }
