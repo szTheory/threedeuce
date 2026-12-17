@@ -108,8 +108,9 @@ Block data transfer covers `LDM` and `STM`:
 - Partial transfers fail closed, which is a modeling choice. A load commits
   registers only after every word was read. A store classifies every word
   before the first write, so a failing word leaves memory, registers and the
-  mapping unchanged. A store accepts RAM only: ROM stops as read-only, and
-  device registers and every other address stop as unmapped.
+  mapping unchanged. A store accepts RAM and the NVRAM
+  window: ROM stops as read-only, and device registers and every other address
+  stop as unmapped.
 - An unaligned base stops as data-unaligned. A range that wraps below address
   zero stops at its first, unmapped word.
 - A store made before the remap with a low base remaps on its first word,
@@ -369,7 +370,7 @@ use this bounded procedure:
    remains available if the host alarm fires. The trace includes only fetch,
    remap, successful post-remap fetch, DRAM entry, kernel image and entry,
    faulting data address,
-   guest-work and first-stop fields; it
+   the memory configuration value after a DRAM entry, guest-work and first-stop fields; it
    omits the local path, raw ROM words, and other registers. Keep the trace,
    timing, and digest output files private.
 5. Preserve only the candidate identity, source and environment, local digest,
