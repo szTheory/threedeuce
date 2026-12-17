@@ -141,6 +141,21 @@ checker_controls() {
     done
   done
 
+  # The marks that a pasted line commonly carries: diff, grep, list and quote.
+  number=0
+  for prefix in '+' '-' '12:' '12-' 'trace.out:' 'trace.out:12:' '- ' '* ' \
+    '1. ' '1) ' '    12  ' '> - '; do
+    number=$((number + 1))
+    repo="$task_dir/planted-prefix-$number"
+    git init -q "$repo"
+    printf '%s%s value=%s\n' "$prefix" private-value 00000000 > "$repo/notes"
+    commit_planted "$repo"
+    for form in --index '--history HEAD'; do
+      expect_refusal "$repo" "$form" 'private firmware trace line' \
+        "trace line after '$prefix'"
+    done
+  done
+
   # A removed line is gone from the index and still public in history.
   repo="$task_dir/planted-trace-history"
   git init -q "$repo"
@@ -184,7 +199,11 @@ checker_controls() {
     # The backquotes are literal prose.
     # shellcheck disable=SC2016
     echo 'Lines that start with `private-` stay in the private output.'
-    printf 'authored %s value=%s\n' private-value 00000000
+    for prefix in '' '+' '-' '12:' 'trace.out:12:' '- ' '1. ' '> '; do
+      printf '%sauthored %s value=%s\n' "$prefix" private-value 00000000
+    done
+    echo '- private-value: the refused word'
+    echo '1. private-value lines give value=00000000'
   } > "$repo/notes"
   commit_planted "$repo"
   if ! (cd "$repo" && "$checker" --index && "$checker" --history HEAD); then

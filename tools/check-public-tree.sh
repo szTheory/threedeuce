@@ -51,8 +51,10 @@ if [ -n "$leaked" ]; then
 fi
 
 # A private trace line carries image content. Prose that only names a record
-# kind has no field, and authored transcripts carry their own prefix.
-trace_pattern='^[[:space:]>]*private-[a-z]+ [a-z]+=[0-9A-Fa-f]'
+# kind has no field, and authored transcripts carry their own prefix. A pasted
+# line may sit behind blanks, diff, quote or list marks, line numbers or file
+# names with a colon. Other prefixes are not matched.
+trace_pattern='^([[:space:]>+*-]|[0-9]+([.):-]|[[:space:]])|[^[:space:]:]+:)*private-[a-z]+ [a-z]+=[0-9A-Fa-f]'
 if [ "$mode" = --index ]; then
     status=0
     leaked=$(git grep --cached --text -lE "$trace_pattern") || status=$?

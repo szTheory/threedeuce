@@ -44,9 +44,12 @@ Edit it by hand; there is no option that writes it from tracer output.
 `Platforms` runs the transcripts on macOS and Windows.
 
 The public tree check also refuses a private firmware trace line, in the index
-and in reachable history, when it starts a line, after at most blanks or `>`.
-It does not catch a line pasted after other text, or behind another prefix such
-as a list dash or `authored`. Review staged content all the same.
+and in reachable history, when it starts a line, after at most blanks, diff,
+quote or list marks, line numbers or `file:` prefixes. It does not catch a line
+pasted after other text or behind another prefix, such as a table bar, a comment
+mark, a backtick or `authored`. It does not decode UTF-16 (the default of
+Windows PowerShell redirection), skip a byte order mark or read file names.
+Review staged content all the same.
 
 `tools/check.sh --rtf` prints how many times faster than guest time the core
 runs the authored fixture, with observers off. Record the figure with the
