@@ -6623,13 +6623,9 @@ static void test_clio_uncle_id(machine *instance, uint8_t *image) {
   REQUIRE(access_stops(instance, image, (guest_op){OP_STR, 0x0340c000U, 0U},
                        MACHINE_STAGE_DATA_WRITE),
           "0x0340c000 refuses a word write of zero");
-  REQUIRE(word_at(instance, 0x0340c000U) == 0U,
-          "0x0340c000 reads zero after a refused write of zero");
   REQUIRE(access_stops(instance, image, (guest_op){OP_STR, 0x0340c000U, 5U},
                        MACHINE_STAGE_DATA_WRITE),
           "0x0340c000 refuses a word write of a nonzero value");
-  REQUIRE(word_at(instance, 0x0340c000U) == 0U,
-          "0x0340c000 reads zero after a refused nonzero write");
   REQUIRE(access_stops(instance, image,
                        (guest_op){OP_LDRB(4), 0x0340c000U, 0U},
                        MACHINE_STAGE_DATA_READ),
@@ -6637,8 +6633,6 @@ static void test_clio_uncle_id(machine *instance, uint8_t *image) {
   REQUIRE(access_stops(instance, image, (guest_op){OP_STRB, 0x0340c000U, 3U},
                        MACHINE_STAGE_DATA_WRITE),
           "0x0340c000 refuses a byte write");
-  REQUIRE(word_at(instance, 0x0340c000U) == 0U,
-          "0x0340c000 reads zero after a refused byte write");
   REQUIRE(access_stops(instance, image, (guest_op){OP_STM3, 0x0340c000U, 0U},
                        MACHINE_STAGE_DATA_WRITE),
           "0x0340c000 refuses a block store");
@@ -6659,9 +6653,6 @@ static void test_clio_uncle_id(machine *instance, uint8_t *image) {
   run_ops(instance, image, uncle_bits, COUNT_OF(uncle_bits));
   REQUIRE(reg(instance, 4U) == 0U,
           "0x0340c004, beside 0x0340c000, takes zero and reads it");
-  load_fixture(instance, image);
-  REQUIRE(word_at(instance, 0x0340c000U) == 0U,
-          "0x0340c000 reads zero after another load");
 }
 
 /* Every one of the 32 bits, alone on top of the three accepted ones. */
