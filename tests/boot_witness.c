@@ -1370,7 +1370,9 @@ static void test_madam_configuration(void) {
       {0x03300008U, 0x00004000U, 0x0000005aU},
       {0x03300008U, 0x00006000U, 0x00000001U}, /* MCTL below bit 13. */
       {0x03300008U, 0x00002000U, 0x00001000U}, /* MCTL bit 12. */
-      {0x03300008U, 0x00004000U, 0x00010000U}, /* MCTL bit 16. */
+      {0x03300008U, 0x00004000U, 0x00020000U}, /* MCTL bit 17. */
+      {0x03300008U, 0x00010000U, 0x00020000U}, /* MCTL fence enable alone. */
+      {0x03300008U, 0x00016000U, 0x00008000U}, /* All three MCTL bits. */
       {0x03300008U, 0x00006000U, 0x80006000U}, /* MCTL bit 31. */
   };
   static const uint32_t refused_accesses[][2] = {
@@ -1522,7 +1524,7 @@ static void test_line_counter(void) {
   machine_destroy(instance);
 }
 
-/* MADAM control is per instance and accepts bits 13 and 14 only. */
+/* MADAM control is per instance. */
 static void test_madam_control(void) {
   machine *instance;
   machine *other = NULL;
@@ -3794,6 +3796,8 @@ static void test_failed_block_transfers(machine *instance, uint8_t *image) {
        MACHINE_STAGE_DATA_WRITE, 0x03300004U, MACHINE_BUS_UNMAPPED, 0U},
       {0xe8a0000eU, 0x03300580U, MACHINE_STATUS_DATA_UNMAPPED,
        MACHINE_STAGE_DATA_WRITE, 0x03300580U, MACHINE_BUS_UNMAPPED, 0U},
+      {0xe8a0000eU, 0x03400100U, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE, 0x03400100U, MACHINE_BUS_UNMAPPED, 0U},
       /* STMDB, LDMDB and STMDA that wrap below address zero. */
       {0xe9200006U, 0x00000004U, MACHINE_STATUS_DATA_UNMAPPED,
        MACHINE_STAGE_DATA_WRITE, 0xfffffffcU, MACHINE_BUS_UNMAPPED, 0U},
@@ -5074,6 +5078,175 @@ static void test_sport_lifetime(machine *instance, uint8_t *image) {
   machine_destroy(other);
 }
 
+enum { TIMER_WORDS = 32, STORED_OPS = TIMER_WORDS + 3 };
+
+/* The words the stored register guest writes: every timer word, then CSysBits,
+   VInt1 and slack, each with its own value. */
+static void stored_register_ops(guest_op ops[STORED_OPS]) {
+  uint32_t index;
+  for (index = 0U; index < (uint32_t)TIMER_WORDS; index += 1U) {
+    ops[index] = (guest_op){OP_STR, 0x03400100U + index * 4U,
+                            0x8001U + index * 0x101U};
+  }
+  ops[TIMER_WORDS] = (guest_op){OP_STR, 0x03400004U, 0x00abcdefU};
+  ops[TIMER_WORDS + 1] = (guest_op){OP_STR, 0x0340000cU, 0x5a5U};
+  ops[TIMER_WORDS + 2] = (guest_op){OP_STR, 0x03400220U, 0x2a5U};
+}
+
+static int stored_words_read(const machine *instance,
+                             const guest_op ops[STORED_OPS], int written) {
+  size_t index;
+  int okay = 1;
+  for (index = 0U; index < (size_t)STORED_OPS; index += 1U) {
+    uint32_t value = 0xffffffffU;
+    okay &= machine_inspect_word(instance, ops[index].address, &value) ==
+                MACHINE_STATUS_OK &&
+            value == (written ? ops[index].value : 0U);
+  }
+  return okay;
+}
+
+static void test_stored_lifetime(machine *instance, uint8_t *image) {
+  machine *other = NULL;
+  guest_op ops[STORED_OPS];
+  stored_register_ops(ops);
+  REQUIRE(machine_create(&other) == MACHINE_STATUS_OK,
+          "second stored register machine");
+  if (other == NULL) {
+    return;
+  }
+  build_access_image(image, ops, COUNT_OF(ops));
+  load_fixture(other, image);
+  run_ops(instance, image, ops, COUNT_OF(ops));
+  REQUIRE(stored_words_read(instance, ops, 1),
+          "every stored word holds its own value at once");
+  REQUIRE(stored_words_read(other, ops, 0),
+          "stored words are private to one instance");
+  REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK &&
+              stored_words_read(instance, ops, 0),
+          "a reset clears every stored word");
+  run_ops(instance, image, ops, COUNT_OF(ops));
+  load_fixture(instance, image);
+  REQUIRE(stored_words_read(instance, ops, 0),
+          "a reload clears every stored word");
+  machine_destroy(other);
+}
+
+/* A word access that must stop: loads leave r4 as the ROM word put it. */
+static void require_word_stops(machine *instance, uint8_t *image,
+                               guest_op attempt, machine_stage stage) {
+  guest_op ops[2] = {{OP_LDR(4), 0x03000000U, 0U}, {0U, 0U, 0U}};
+  machine_stop stop;
+  ops[1] = attempt;
+  build_access_image(image, ops, COUNT_OF(ops));
+  load_fixture(instance, image);
+  if (machine_advance(instance, 7U, NULL, NULL, &stop) !=
+          MACHINE_STATUS_DATA_UNMAPPED ||
+      stop.stage != stage || reg(instance, 4U) != 0xe59ff000U) {
+    (void)fprintf(stderr, "word %08x address %08x\n", (unsigned)attempt.word,
+                  (unsigned)attempt.address);
+    REQUIRE(0, "an access that was not added stops with a bus diagnostic");
+  }
+}
+
+static void test_stored_refusals(machine *instance, uint8_t *image) {
+  static const uint32_t neighbours[] = {
+      0x0330001cU, 0x03300024U, 0x03400008U, 0x03400050U, 0x03400060U,
+      0x03400064U, 0x03400070U, 0x034000fcU, 0x03400180U, 0x03400210U,
+      0x03400224U, 0x0340c000U, 0x0340c008U,
+  };
+  static const uint32_t singles[] = {
+      0x03300020U, 0x03400000U, 0x03400004U,
+      0x0340000cU, 0x03400220U, 0x0340c004U,
+  };
+  uint32_t added[COUNT_OF(singles) + TIMER_WORDS];
+  size_t index;
+  for (index = 0U; index < COUNT_OF(neighbours); index += 1U) {
+    require_word_stops(instance, image,
+                       (guest_op){OP_LDR(4), neighbours[index], 0U},
+                       MACHINE_STAGE_DATA_READ);
+    require_word_stops(instance, image,
+                       (guest_op){OP_STR, neighbours[index], 0U},
+                       MACHINE_STAGE_DATA_WRITE);
+  }
+  for (index = 0U; index < COUNT_OF(added); index += 1U) {
+    added[index] =
+        index < COUNT_OF(singles)
+            ? singles[index]
+            : 0x03400100U + (uint32_t)(index - COUNT_OF(singles)) * 4U;
+  }
+  for (index = 0U; index < COUNT_OF(added); index += 1U) {
+    require_word_stops(instance, image,
+                       (guest_op){OP_LDRB(4), added[index], 0U},
+                       MACHINE_STAGE_DATA_READ);
+    require_word_stops(instance, image, (guest_op){OP_STRB, added[index], 0U},
+                       MACHINE_STAGE_DATA_WRITE);
+  }
+}
+
+static void test_clio_revision(machine *instance, uint8_t *image) {
+  static const guest_op read[] = {{OP_LDR(4), 0x03400000U, 0U}};
+  run_ops(instance, image, read, COUNT_OF(read));
+  REQUIRE(reg(instance, 4U) == 0x02020000U, "the CLIO revision reads");
+  require_word_stops(instance, image,
+                     (guest_op){OP_STR, 0x03400000U, 0x02020000U},
+                     MACHINE_STAGE_DATA_WRITE);
+  REQUIRE(word_at(instance, 0x03400000U) == 0x02020000U,
+          "the CLIO revision cannot be written");
+}
+
+/* Every one of the 32 bits, alone on top of the three accepted ones. */
+static void test_mctl_bits(machine *instance, uint8_t *image) {
+  unsigned bit;
+  for (bit = 0U; bit < 32U; bit += 1U) {
+    uint32_t value = UINT32_C(1) << bit;
+    int accepted = bit == 13U || bit == 14U || bit == 16U;
+    machine_stop stop;
+    build_store_pair(image, 0x03300008U, 0x00016000U, value);
+    load_fixture(instance, image);
+    if (machine_advance(instance, 5U, NULL, NULL, &stop) !=
+            (accepted ? MACHINE_STATUS_BUDGET : MACHINE_STATUS_DATA_UNMAPPED) ||
+        word_at(instance, 0x03300008U) != (accepted ? value : 0x00016000U)) {
+      (void)fprintf(stderr, "MCTL bit %u\n", bit);
+      REQUIRE(0, "MCTL accepts bits 13, 14 and 16 only");
+    }
+  }
+}
+
+/* Timers never count. */
+static void test_timer_holds(machine *instance, uint8_t *image) {
+  static const guest_op write[] = {{OP_STR, 0x03400100U, 0x1234U}};
+  machine_stop stop;
+  run_ops(instance, image, write, COUNT_OF(write));
+  REQUIRE(machine_advance(instance, 500000U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              word_at(instance, 0x03400100U) == 0x1234U,
+          "a timer count keeps its value while the guest spins");
+}
+
+static void test_stored_registers(void) {
+  machine *instance;
+  uint8_t *image;
+
+  test_clio_config_word(0x03300020U, 0U, 0U, 1U); /* Abort bits. */
+  test_clio_config_word(0x0340c004U, 0U, 0U, 1U);
+  test_clio_config_word(0x03400004U, 0x00ffffffU, 0x00ffffffU, 0x01000000U);
+  test_clio_config_word(0x0340000cU, 0x7ffU, 0x7ffU, 0x800U);
+  test_clio_config_word(0x03400220U, 0x3ffU, 0x3ffU, 0x400U);
+  test_clio_config_word(0x03400100U, 0xffffU, 0xffffU, 0x10000U);
+  test_clio_config_word(0x0340017cU, 0xffffU, 0xffffU, 0x10000U);
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  test_stored_lifetime(instance, image);
+  test_stored_refusals(instance, image);
+  test_clio_revision(instance, image);
+  test_mctl_bits(instance, image);
+  test_timer_holds(instance, image);
+  free(image);
+  machine_destroy(instance);
+}
+
 static void test_stub_devices(void) {
   machine *instance;
   uint8_t *image;
@@ -5381,6 +5554,7 @@ int main(int argc, char **argv) {
   test_block_transfer();
   test_memory_configuration();
   test_stub_devices();
+  test_stored_registers();
   test_decoder_sweep();
   if (failures != 0U) {
     (void)fprintf(stderr, "boot witness: %u assertion(s) failed\n", failures);
