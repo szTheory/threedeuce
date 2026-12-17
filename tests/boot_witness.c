@@ -1838,13 +1838,16 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
     patch_kernel(image, patches, COUNT_OF(patches));
   }
   if (variant == KERNEL_OPERATOR) {
-    /* A supervisor visit of the operator entry, then a fence write, the user
-       bank load and the return into user mode. Only the loaded user r14
-       leads from the second visit to the operator code. */
+    /* From the C entry, a pass through the creation address, a supervisor
+       visit of the operator entry, then a fence write, the user bank load and
+       the return into user mode. Only the loaded user r14 leads from the
+       second visit to the operator code. */
     static const kernel_patch patches[] = {
         {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
         {0x00010108U, 0x00011928U},
-        {0x00011928U, 0xe3a02633U}, /* MOV r2, #0x03300000. */
+        {0x00011928U, 0xeaffffcaU}, /* B 0x00011858. */
+        {0x00011858U, 0xe3a02633U}, /* MOV r2, #0x03300000. */
+        {0x0001185cU, 0xea000032U}, /* B 0x0001192c. */
         {0x0001192cU, 0xe5822218U}, /* STR r2, [r2, #0x218]. */
         {0x00011930U, 0xeb0039b2U}, /* BL 0x00020000. */
         {0x00011934U, 0xe3a01010U}, /* MOV r1, #0x10. */
@@ -1996,7 +1999,7 @@ static void test_operator_path(void) {
   load_fixture(instance, image);
   REQUIRE(machine_advance(instance, 10000U, NULL, NULL, &stop) ==
                   MACHINE_STATUS_UNSUPPORTED &&
-              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 8017U &&
+              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 8025U &&
               stop.cpu_address == UINT32_C(0x00020100),
           "the operator guest reaches the operator code");
   REQUIRE(reg(instance, 14U) == UINT32_C(0x00020100) && reg(instance, 2U) == 0U,

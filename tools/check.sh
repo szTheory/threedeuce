@@ -509,8 +509,9 @@ trace_smoke() {
   cmp "$task_dir/kernel-create.expected" "$task_dir/kernel-create.out"
   cmp "$task_dir/kernel-create.expected" "$task_dir/kernel-create-repeat.out"
 
-  # The user bank load and the return into user mode. The supervisor visit of
-  # the operator entry prints nothing; the user visit and the code do.
+  # Operator creation, then the user bank load and the return into user mode.
+  # The supervisor visit of the operator entry prints nothing; the user visit
+  # and the code do.
   "$task_dir/trace-firmware" "$task_dir/kernel-operator.bin" > "$task_dir/kernel-operator.out"
   "$task_dir/trace-firmware" "$task_dir/kernel-operator.bin" > "$task_dir/kernel-operator-repeat.out"
   printf '%s\n' \
@@ -519,14 +520,17 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=8000 address=00010000 mode=13' \
-    'kernel-entry tick=8004 address=00010100 mode=13' \
-    'kernel-c-entry tick=8005 address=00011928 mode=13' \
-    'operator-entry tick=8016 address=00020000 mode=10' \
-    'operator-code tick=8017 address=00020100 mode=10' \
+    'kernel-image tick=8006 address=00010000 mode=13' \
+    'kernel-entry tick=8010 address=00010100 mode=13' \
+    'kernel-c-entry tick=8011 address=00011928 mode=13' \
+    'operator-create tick=8012 address=00011858 mode=13' \
+    'private-branch tick=8012 from=00011928 to=00011858' \
+    'private-branch tick=8014 from=0001185c to=0001192c' \
+    'operator-entry tick=8024 address=00020000 mode=10' \
+    'operator-code tick=8025 address=00020100 mode=10' \
     'private-instruction value=ef000000' \
-    'first-stop reason=unsupported stage=decode tick=8017 address=00020100' \
-    'guest-work attempted=8018' > "$task_dir/kernel-operator.expected"
+    'first-stop reason=unsupported stage=decode tick=8025 address=00020100' \
+    'guest-work attempted=8026' > "$task_dir/kernel-operator.expected"
   cmp "$task_dir/kernel-operator.expected" "$task_dir/kernel-operator.out"
   cmp "$task_dir/kernel-operator.expected" "$task_dir/kernel-operator-repeat.out"
 
