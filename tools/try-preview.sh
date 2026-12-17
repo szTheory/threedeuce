@@ -45,9 +45,17 @@ root=$(pwd -P)
 core=$root/.local/try/threedeuce_libretro.$extension
 content=$root/.local/try/threedeuce-diagnostic.td3diag
 mkdir -p .local/try
+# Compiler messages carry full paths, so they go to the log.
+log=.local/try/build.log
+build_failed() {
+  echo "$1 See .local/try/build.log in the checkout." >&2
+  exit 1
+}
 "${CC:-clang}" -std=c11 -O2 -fPIC -fvisibility=hidden -shared \
-  src/machine.c src/libretro_preview.c -o "$core"
-tools/check.sh --write-play-fixture "$content"
+  src/machine.c src/libretro_preview.c -o "$core" > "$log" 2>&1 ||
+  build_failed 'The preview core did not build.'
+tools/check.sh --write-play-fixture "$content" >> "$log" 2>&1 ||
+  build_failed 'The authored diagnostic was not written.'
 
 echo "Starting the authored preview. Hold RetroPad A (keyboard X by default) to turn the mark red with a short sound."
 # Relative paths among the extra arguments mean what they meant to the caller.

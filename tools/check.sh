@@ -653,18 +653,26 @@ try_preview_control() {
   try_compiler() {
     # shellcheck disable=SC2016
     printf '%s\n' '#!/bin/sh' 'for argument do' \
-      "  [ \"\$argument\" != '$2' ] || exit 1" 'done' \
+      "  [ \"\$argument\" != '$2' ] || { echo \"refused by \$0\" >&2; exit 1; }" \
+      'done' \
       'exec "$THREEDEUCE_TEST_CC" "$@"' > "$task_dir/$1"
     chmod +x "$task_dir/$1"
   }
   try_compiler try-no-core -shared
   try_compiler try-no-fixture tests/play_witness.c
-  for broken in try-no-core try-no-fixture; do
-    if THREEDEUCE_TEST_CC="$cc" try_run "$try_stub" "$task_dir/$broken" ||
-      [ -e "$try_args" ]; then
-      try_fail "$broken"
+  # try_broken COMPILER MESSAGE: one line, with no path to this host.
+  try_broken() {
+    if THREEDEUCE_TEST_CC="$cc" try_run "$try_stub" "$1" ||
+      [ -e "$try_args" ] || [ ! -s "$try_repo/.local/try/build.log" ] ||
+      [ "$(cat "$try_log")" != "$2 See .local/try/build.log in the checkout." ]
+    then
+      try_fail "broken build with ${1##*/}"
     fi
-  done
+  }
+  try_broken "$task_dir/try-no-core" 'The preview core did not build.'
+  try_broken "$task_dir/try-no-fixture" \
+    'The authored diagnostic was not written.'
+  try_broken no-such-compiler 'The preview core did not build.'
   echo "try preview control: pass"
 }
 
