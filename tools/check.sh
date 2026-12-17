@@ -99,7 +99,7 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-fault-block "$task_dir/fault-block.bin"
   for variant in entry other bypass vram rom twice calls skip skip-first \
     skip-second stale return modes c-skip c-loop c-away c-bounds create \
-    create-skip create-loop operator; do
+    create-skip create-loop operator operator-svc operator-skip; do
     "$task_dir/boot_witness" "--write-kernel-$variant" \
       "$task_dir/kernel-$variant.bin"
   done
@@ -528,6 +528,36 @@ trace_smoke() {
     'guest-work attempted=8018' > "$task_dir/kernel-operator.expected"
   cmp "$task_dir/kernel-operator.expected" "$task_dir/kernel-operator.out"
   cmp "$task_dir/kernel-operator.expected" "$task_dir/kernel-operator-repeat.out"
+
+  # The same addresses outside user mode, and user mode entered past the
+  # operator entry: neither guest prints an operator line.
+  "$task_dir/trace-firmware" "$task_dir/kernel-operator-svc.bin" > "$task_dir/kernel-operator-svc.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=7970 address=00010000 mode=13' \
+    'kernel-entry tick=7974 address=00010100 mode=13' \
+    'kernel-c-entry tick=7975 address=00011928 mode=13' \
+    'first-stop reason=unsupported stage=decode tick=7977 address=00020100' \
+    'guest-work attempted=7978' > "$task_dir/kernel-operator-svc.expected"
+  cmp "$task_dir/kernel-operator-svc.expected" "$task_dir/kernel-operator-svc.out"
+  "$task_dir/trace-firmware" "$task_dir/kernel-operator-skip.bin" > "$task_dir/kernel-operator-skip.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=7979 address=00010000 mode=13' \
+    'kernel-entry tick=7983 address=00010100 mode=13' \
+    'kernel-c-entry tick=7984 address=00011928 mode=13' \
+    'private-instruction value=ef000000' \
+    'first-stop reason=unsupported stage=decode tick=7989 address=00020100' \
+    'guest-work attempted=7990' > "$task_dir/kernel-operator-skip.expected"
+  cmp "$task_dir/kernel-operator-skip.expected" "$task_dir/kernel-operator-skip.out"
 
   # One refused access each: the width is observed, and only a write keeps
   # its value, on a private line.

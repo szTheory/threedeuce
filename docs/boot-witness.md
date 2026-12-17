@@ -114,8 +114,14 @@ Block data transfer covers `LDM` and `STM`:
   twelve.
 - Without writeback the base may be in the list: a load takes the memory value
   and a store writes the original base.
-- Refused at decode: the S bit, R15 as base, an empty list, and writeback with
-  the base in the list.
+- One S-bit form is accepted: a load from a privileged mode with R15 not in
+  the list and no writeback. It loads the listed registers of the user bank
+  instead of the current mode's. The base comes from the current mode. The
+  data sheet warns against reading a banked register in the following cycle;
+  that hazard is neither modelled nor refused.
+- Refused at decode: `STM` with the S bit; `LDM` with the S bit that has
+  writeback, lists R15 or runs in user mode; R15 as base; an empty list; and
+  writeback with the base in the list.
 - Partial transfers fail closed, which is a modeling choice. A load commits
   registers only after every word was read. A store classifies every word
   before the first write, so a failing word leaves memory, registers and the
@@ -161,8 +167,9 @@ Other supported forms:
 - These edge rules are unmeasured choices: a control-only write ignoring bits
   31:8, user mode ignoring an invalid control field, and the refusal of a
   partial first SPSR write.
-- User mode is checked on entry only, no round trip through user mode is
-  claimed, and nothing can leave it until exception entry exists.
+- `MOVS pc, lr` can enter user mode, where the user bank registers and the
+  restored status are read. Nothing returns from user mode until exception
+  entry exists, so no round trip is claimed.
 - Every PC write is word-aligned by dropping bits 1:0. This is inferred from
   data sheet section 3.3 and the memory interface description, which do not
   state it. It settles the v0.2 review item on unaligned branch targets.
@@ -331,8 +338,8 @@ The model has these open limits:
   task creation. That shows the guest accepts the devices it reaches there, not
   that they match a board.
 - The store that triggers the remap is discarded.
-- Swap, software interrupt and `LDM`/`STM` with the S bit stop at decode. No
-  exception or interrupt is entered.
+- Swap, software interrupt, `STM` with the S bit and the other refused S-bit
+  forms of `LDM` stop at decode. No exception or interrupt is entered.
 
 Other instruction encodings, unaligned
 data accesses, unsupported or unbacked addresses, and unsupported device
@@ -353,6 +360,8 @@ stores are refused for all of them. Cold reset and a load zero the stored ones.
 | --- | --- | --- | --- | --- |
 | `0x03300008` | MADAM control | bits 13, 14 and 16 | stored | 0 |
 | `0x03300020` | MADAM abort bits | 0 | 0 | 0 |
+| `0x03300218` / `0x0330021c` | MADAM fence 0, left / right | any | stored | 0 |
+| `0x03300238` / `0x0330023c` | MADAM fence 1, left / right | any | stored | 0 |
 | `0x03400000` | CLIO revision | none | `0x02020000` | fixed |
 | `0x03400004` | CSysBits | bits 23:0 | stored | 0 |
 | `0x0340000c` | Vertical interrupt line 1 | bits 10:0 | stored | 0 |
@@ -369,7 +378,7 @@ to a clear address turns them off. The CLIO pending word at `0x03400040` and
 its clear at `0x03400044` behave as before.
 
 **No interrupt is delivered, timers do not count and nothing is protected.**
-The masks, timer words and fence enable are only stored. Real hardware would
+The masks, timer words, fence enable and fence words are only stored. Real hardware would
 probably take vertical interrupts during this part of the boot.
 
 These are assumptions that no board measurement supports:
@@ -384,6 +393,8 @@ These are assumptions that no board measurement supports:
 - A mask read returns only the stored bits, without the hardwired bit 31 that
   an emulator adds to bank 0.
 - The fence enable bit can be stored with no fence effect.
+- The four fence words hold a full 32-bit word, reset to zero and protect no
+  memory. Their field widths and reset values are not established.
 
 Register facts (addresses, widths and set and clear behavior) were read from
 [opera-libretro](https://github.com/libretro/opera-libretro)
@@ -460,11 +471,14 @@ use this bounded procedure:
    budget is distinct from either host result. Line-buffered milestone output
    remains available if the host alarm fires. The trace includes only fetch,
    remap, successful post-remap fetch, DRAM entry, kernel image, entry and C
-   entry, operator creation, faulting data address with its direction and width,
+   entry, operator creation, operator entry and operator code in user mode, the
+   processor mode on the checkpoint lines, faulting data address with its
+   direction and width,
    the memory configuration value after a DRAM entry, guest-work and first-stop fields; it
-   omits the local path, raw ROM words, and other registers. Lines that start
-   with `private-` are the exception: they carry a refused write value and
-   branch edges. They stay in the private output and are never recorded.
+   omits the local path and other registers. Lines that start with `private-`
+   carry what comes from the image or describes it: a refused write value,
+   branch edges and one refused instruction word. They stay in the private
+   output and are never recorded.
    Keep the trace, timing, and digest output files private.
 5. Preserve only the candidate identity, source and environment, local digest,
    authorized scope, sanitized milestone/stop tuples, the separate host
@@ -492,7 +506,7 @@ line gives the address of the last refused data access, its direction
 (`read` or `write`) and its width (`word`, `byte` or `block`), just before a
 `first-stop` in a data stage. Neither line carries instruction or data words.
 
-Two lines are private. After a `data-fault` line for a write,
+Three lines are private. After a `data-fault` line for a write,
 `private-value` gives the refused word or byte; for a block store it is the
 first refused word. After `kernel-c-entry`, `private-branch` gives the tick,
 source and target of the first non-sequential DRAM fetch made from each source
@@ -500,7 +514,10 @@ address, where both are from `0x00010000` to below `0x00020000`. It follows any
 other line for the same fetch, and there are at most 16384 of them. The source
 is the fetch just before, so the line shows control flow without any
 instruction word. A fetch from outside DRAM makes no line, and neither does the
-next DRAM fetch after it.
+next DRAM fetch after it. `private-instruction` comes just before a
+`first-stop` in the decode stage when the last fetch was in user mode, or in any
+mode after `operator-create`. It carries that one instruction word, which is
+never recorded.
 
 A `kernel-image` line reports the first successful DRAM fetch of
 `0x00010000`, where the unpacked image starts. A `kernel-entry` line needs the
@@ -528,6 +545,16 @@ An `operator-create` line reports the first successful DRAM fetch of
 `0x00011858` after `kernel-c-entry`. It prints at most once. The address comes
 from static reading of where the kernel creates the operator task. The line is
 an address report: it does not show that a task was built.
+
+The `kernel-image`, `kernel-entry`, `kernel-c-entry`, `operator-create`,
+`operator-entry` and `operator-code` lines end with `mode=`, the processor mode
+of the fetch in hexadecimal (`13` is supervisor, `10` is user). An
+`operator-entry` line reports the first successful user-mode DRAM fetch of
+`0x00020000` after `kernel-c-entry`. An `operator-code` line reports the first
+successful user-mode DRAM fetch of `0x00020100` after `operator-entry`. A fetch
+of either address in another mode prints nothing and does not use up the line.
+Both addresses come from static reading. The lines are address reports: they do
+not show that the operator task works.
 
 The first-stop tick is the zero-based attempted instruction where a guest
 fault occurs. `guest-work attempted` is the total attempt count, including a

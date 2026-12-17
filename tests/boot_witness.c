@@ -1580,7 +1580,9 @@ typedef enum kernel_variant {
   KERNEL_CREATE_LOOP,
   KERNEL_C_AWAY,
   KERNEL_C_BOUNDS,
-  KERNEL_OPERATOR
+  KERNEL_OPERATOR,
+  KERNEL_OPERATOR_SVC,
+  KERNEL_OPERATOR_SKIP
 } kernel_variant;
 
 typedef struct kernel_patch {
@@ -1852,6 +1854,31 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
         {0x0001194cU, 0xe1b0f00eU}, /* MOVS pc, lr. */
         {0x00012038U, 0x00020100U}, /* The user r14 slot. */
         {0x00020000U, 0xe1a0f00eU}, /* MOV pc, lr. */
+        {0x00020100U, 0xef000000U}, /* SWI. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
+  if (variant == KERNEL_OPERATOR_SVC) {
+    /* Both operator addresses are reached without leaving supervisor mode. */
+    static const kernel_patch patches[] = {
+        {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
+        {0x00010108U, 0x00011928U},
+        {0x00011928U, 0xea0039b4U}, /* B 0x00020000. */
+        {0x00020000U, 0xea00003eU}, /* B 0x00020100. */
+        {0x00020100U, 0xef000000U}, /* SWI. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
+  if (variant == KERNEL_OPERATOR_SKIP) {
+    /* User mode is entered at the operator code, past the operator entry. */
+    static const kernel_patch patches[] = {
+        {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
+        {0x00010108U, 0x00011928U},
+        {0x00011928U, 0xe3a01010U}, /* MOV r1, #0x10. */
+        {0x0001192cU, 0xe169f001U}, /* MSR SPSR, r1. */
+        {0x00011930U, 0xe3a0e802U}, /* MOV lr, #0x20000. */
+        {0x00011934U, 0xe28eec01U}, /* ADD lr, lr, #0x100. */
+        {0x00011938U, 0xe1b0f00eU}, /* MOVS pc, lr. */
         {0x00020100U, 0xef000000U}, /* SWI. */
     };
     patch_kernel(image, patches, COUNT_OF(patches));
@@ -4049,6 +4076,57 @@ static void test_user_bank_load(void) {
   machine_destroy(instance);
 }
 
+/* Every fetch and data event carries the mode its instruction ran in. */
+static void test_event_mode(void) {
+  machine *instance;
+  uint8_t *image;
+  program code;
+  event_log log;
+  machine_stop stop;
+  uint32_t link;
+  uint32_t irq;
+  uint32_t user;
+  uint32_t end;
+  size_t index;
+  size_t reads = 0U;
+  int okay = 1;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  start_program(&code, image);
+  emit_load(&code, 3U, 0U); /* A supervisor data read. */
+  emit_mode(&code, 0xd2U);
+  irq = code.at;
+  emit_load(&code, 3U, 0U);
+  emit_load(&code, 1U, 0x10U);
+  (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+  link = code.pool;
+  emit_load(&code, 14U, 0U);
+  (void)emit(&code, UINT32_C(0xe1b0f00e)); /* MOVS pc, lr. */
+  user = code.at;
+  put_be32(image, link, user);
+  emit_load(&code, 3U, 0U);
+  end = code.at;
+  load_fixture(instance, image);
+  (void)memset(&log, 0, sizeof(log));
+  REQUIRE(machine_advance(instance, end / 4U, observe, &log, &stop) ==
+                  MACHINE_STATUS_BUDGET &&
+              !log.overflow,
+          "the event mode program runs");
+  for (index = 0U; index < log.count; index += 1U) {
+    const machine_event *event = &log.events[index];
+    uint32_t at = event->instruction_address;
+    okay &= event->mode == (at < irq ? 0x13U : at < user ? 0x12U : 0x10U);
+    reads += event->kind == MACHINE_EVENT_READ ? 1U : 0U;
+  }
+  REQUIRE(okay && reads == 5U &&
+              count_kind(&log, MACHINE_EVENT_FETCH) == end / 4U,
+          "fetch and data events carry the processor mode");
+  free(image);
+  machine_destroy(instance);
+}
+
 static void test_refused_block_transfers(machine *instance, uint8_t *image) {
   static const uint32_t refused[] = {
       0xe8c00006U, /* STM with the S bit. */
@@ -6221,6 +6299,14 @@ int main(int argc, char **argv) {
     return export_kernel_fixture(argv[2], KERNEL_OPERATOR) ? EXIT_SUCCESS
                                                            : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-operator-svc") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_OPERATOR_SVC) ? EXIT_SUCCESS
+                                                               : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-operator-skip") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_OPERATOR_SKIP) ? EXIT_SUCCESS
+                                                                : EXIT_FAILURE;
+  }
   if (argc == 3 && strcmp(argv[1], "--write-kernel-c-bounds") == 0) {
     return export_kernel_fixture(argv[2], KERNEL_C_BOUNDS) ? EXIT_SUCCESS
                                                            : EXIT_FAILURE;
@@ -6246,6 +6332,8 @@ int main(int argc, char **argv) {
                   "--write-kernel-create-loop PATH|"
                   "--write-kernel-c-away PATH|--write-kernel-c-bounds PATH|"
                   "--write-kernel-operator PATH|"
+                  "--write-kernel-operator-svc PATH|"
+                  "--write-kernel-operator-skip PATH|"
                   "--write-fault-read PATH|"
                   "--write-fault-byte PATH|--write-fault-block PATH]\n");
     return EXIT_FAILURE;
@@ -6299,6 +6387,7 @@ int main(int argc, char **argv) {
   test_kernel_create_path();
   test_operator_path();
   test_user_bank_load();
+  test_event_mode();
   test_processor_modes();
   test_saved_status_banks();
   test_aligned_pc_writes();
