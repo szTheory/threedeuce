@@ -52,7 +52,7 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
   if (event->kind != MACHINE_EVENT_FETCH) {
     return;
   }
-  from_dram = event->bus_status == MACHINE_BUS_OK && event->fetch_from_dram;
+  from_dram = event->fetch_from_dram;
   if (state->kernel_entry_pending) {
     state->kernel_entry_pending = 0;
     if (from_dram) {
