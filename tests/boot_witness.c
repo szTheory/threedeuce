@@ -2119,6 +2119,14 @@ static void refuse_word(machine *instance, uint8_t *image, uint32_t word,
   program code;
   uint32_t address;
   start_program(&code, image);
+  /* IRQ and the current svc bank differ, so a switch ahead of the refusal
+     shows in r13 and r14. */
+  emit_mode(&code, 0xd2U);
+  emit_mov(&code, 13U, 0x51U);
+  emit_mov(&code, 14U, 0x52U);
+  emit_mode(&code, 0xd3U);
+  emit_mov(&code, 13U, 0x61U);
+  emit_mov(&code, 14U, 0x62U);
   emit_load(&code, 1U, 0x000000d3U);
   (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
   emit_load(&code, 1U, source);
@@ -2138,7 +2146,9 @@ static void test_refused_status_forms(machine *instance, uint8_t *image) {
       0xe360f0d3U, 0xe362f0d3U, 0xe364f0d3U, 0xe36ff0d3U,
       0xe10f0001U, /* MRS with low bits. */
   };
-  static const uint32_t reserved[] = {0x400001d3U, 0x080000d3U, 0x000001d3U};
+  /* The last source names another modelled mode, IRQ. */
+  static const uint32_t reserved[] = {0x400001d3U, 0x080000d3U, 0x000001d3U,
+                                      0x400001d2U};
   static const uint32_t modes[] = {0x00U, 0x14U, 0x15U, 0x16U,
                                    0x1aU, 0x1fU, 0x33U};
   size_t index;
