@@ -206,9 +206,9 @@ specification](https://3dodev.com/_media/documentation/hardware/opera/opera_-_ha
 
 The model has these open limits:
 
-- The MSYSBits map is exercised by authored guests only. No supplied firmware
-  has been run with this behavior, and no board was measured. SLTime has no
-  timing effect.
+- The MSYSBits map is checked by authored guests. Supplied-firmware traces
+  report the configuration value held at the first stop after a DRAM entry.
+  No board was measured. SLTime has no timing effect.
 - Reads of the high part of the low overlay and accesses to the SVF range are
   refused.
 - The store that triggers the remap is discarded.

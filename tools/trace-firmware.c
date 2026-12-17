@@ -151,6 +151,14 @@ int main(int argc, char **argv) {
   }
   (void)puts("admission ok");
   status = machine_advance(instance, TRACE_BUDGET, trace_event, &trace, &stop);
+  /* Read after the run: observer callbacks must not re-enter the machine. */
+  if (trace.dram_entry_seen) {
+    uint32_t msysbits = 0U;
+    if (machine_inspect_word(instance, UINT32_C(0x03300004), &msysbits) ==
+        MACHINE_STATUS_OK) {
+      (void)printf("memory-config msysbits=%08" PRIx32 "\n", msysbits);
+    }
+  }
   if (trace.data_fault_seen && (stop.stage == MACHINE_STAGE_DATA_READ ||
                                 stop.stage == MACHINE_STAGE_DATA_WRITE)) {
     (void)printf("data-fault address=%08" PRIx32 "\n",

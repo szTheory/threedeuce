@@ -3234,6 +3234,19 @@ static int export_sizing_fixture(const char *path) {
   return okay;
 }
 
+/* Reaches DRAM with a wrong configuration, for the tracer's negative control. */
+static int export_sizing_wrong_fixture(const char *path) {
+  uint8_t *image = (uint8_t *)calloc(BOOT_IMAGE_SIZE, (size_t)1);
+  int okay;
+  if (image == NULL) {
+    return 0;
+  }
+  build_sizing_image(image, sizing_wrong, COUNT_OF(sizing_wrong));
+  okay = write_bytes(path, image, BOOT_IMAGE_SIZE);
+  free(image);
+  return okay;
+}
+
 static void check_sizing(machine *instance, uint8_t *image,
                          const sizing_candidate *candidates, size_t count,
                          uint32_t msys, uint64_t fault_tick,
@@ -3410,6 +3423,9 @@ int main(int argc, char **argv) {
     return export_dram_fixture(argv[2], DRAM_STAY) ? EXIT_SUCCESS
                                                    : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-sizing-wrong") == 0) {
+    return export_sizing_wrong_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (argc == 3 && strcmp(argv[1], "--write-sizing-entry") == 0) {
     return export_sizing_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -3422,7 +3438,8 @@ int main(int argc, char **argv) {
                   "--write-remap-fault PATH|--write-loop PATH|--write-full-rom PATH|"
                   "--write-config-remap PATH|--write-config-stop PATH|"
                   "--write-dram-entry PATH|--write-dram-stay PATH|"
-                  "--write-sizing-entry PATH|--write-vram-entry PATH]\n");
+                  "--write-sizing-entry PATH|--write-sizing-wrong PATH|"
+                  "--write-vram-entry PATH]\n");
     return EXIT_FAILURE;
   }
 

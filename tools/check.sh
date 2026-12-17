@@ -88,6 +88,7 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-dram-entry "$task_dir/dram-entry.bin"
   "$task_dir/boot_witness" --write-dram-stay "$task_dir/dram-stay.bin"
   "$task_dir/boot_witness" --write-sizing-entry "$task_dir/sizing-entry.bin"
+  "$task_dir/boot_witness" --write-sizing-wrong "$task_dir/sizing-wrong.bin"
   "$task_dir/boot_witness" --write-vram-entry "$task_dir/vram-entry.bin"
 
   positive_output=$("$task_dir/trace-firmware" "$task_dir/authored.bin")
@@ -182,6 +183,7 @@ trace_smoke() {
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
     'dram-entry tick=8 address=00000000' \
+    'memory-config msysbits=00000029' \
     'data-fault address=03300008' \
     'first-stop reason=data-unmapped stage=data-write tick=10 address=00000008' \
     'guest-work attempted=11' > "$task_dir/dram-entry.expected"
@@ -208,11 +210,17 @@ trace_smoke() {
     'low-remap tick=5 instruction=03000020 address=00000000' \
     'post-remap-fetch tick=6 address=03000024' \
     'dram-entry tick=308 address=00000000' \
+    'memory-config msysbits=00000029' \
     'data-fault address=03300008' \
     'first-stop reason=data-unmapped stage=data-write tick=310 address=00000008' \
     'guest-work attempted=311' > "$task_dir/sizing-entry.expected"
   cmp "$task_dir/sizing-entry.expected" "$task_dir/sizing-entry.out"
   cmp "$task_dir/sizing-entry.expected" "$task_dir/sizing-entry-repeat.out"
+
+  # A wrong size still reaches DRAM; only the configuration line tells it apart.
+  "$task_dir/trace-firmware" "$task_dir/sizing-wrong.bin" > "$task_dir/sizing-wrong.out"
+  grep -q '^dram-entry ' "$task_dir/sizing-wrong.out"
+  grep -qx 'memory-config msysbits=00000049' "$task_dir/sizing-wrong.out"
 
   # Address zero is VRAM here, so a fetch from it is not a DRAM entry.
   "$task_dir/trace-firmware" "$task_dir/vram-entry.bin" > "$task_dir/vram-entry.out"
