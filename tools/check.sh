@@ -60,15 +60,19 @@ compile_libretro_sources() {
   "$cc" $strict_flags -fsyntax-only tests/libretro_preview_abi.c
 }
 
-analyze_libretro_source() {
+# clang --analyze exits 0 when it reports findings, even with -Werror, so the
+# diagnostics decide.
+analyze_source() {
   source=$1
-  report="$task_dir/$(basename "$source").libretro.plist"
-  diagnostics="$task_dir/$(basename "$source").libretro.diagnostics"
+  report="$task_dir/$(basename "$source").plist"
+  diagnostics="$task_dir/$(basename "$source").diagnostics"
+  status=0
   # Intentional word splitting supplies the fixed compiler flag list.
   # shellcheck disable=SC2086
   "$analyzer" --analyze $strict_flags -Xanalyzer -analyzer-output=text \
-    -o "$report" "$source" 2>"$diagnostics"
-  if grep -Eq '(^|[[:space:]])(warning|error):' "$diagnostics"; then
+    -o "$report" "$source" 2>"$diagnostics" || status=$?
+  if [ "$status" -ne 0 ] ||
+    grep -Eq '(^|[[:space:]])(warning|error):' "$diagnostics"; then
     cat "$diagnostics" >&2
     echo "static analysis reported diagnostics for $source" >&2
     exit 1
@@ -536,15 +540,10 @@ case "$mode" in
     # Static analysis runs on the core and all host-side consumers. Analyzer
     # reports are confined to the task-owned temporary directory.
     for source in src/machine.c tests/boot_witness.c tests/play_witness.c \
-      tests/sector_witness.c tools/trace-firmware.c; do
-      report="$task_dir/$(basename "$source").plist"
-      # Intentional word splitting supplies the compiler flag list.
-      # shellcheck disable=SC2086
-      "$analyzer" --analyze $strict_flags -Xanalyzer -analyzer-output=text \
-        -o "$report" "$source"
+      tests/sector_witness.c tools/trace-firmware.c src/libretro_preview.c \
+      tests/libretro_preview_abi.c; do
+      analyze_source "$source"
     done
-    analyze_libretro_source src/libretro_preview.c
-    analyze_libretro_source tests/libretro_preview_abi.c
     trace_smoke
     if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
       tools/check-libretro-preview.sh --abi-only
