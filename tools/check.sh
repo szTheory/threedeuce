@@ -766,6 +766,48 @@ trace_smoke() {
   echo "boot trace smoke: pass"
 }
 
+# The stock runner takes its image from .env alone, here an authored one in a
+# throwaway copy of the files it needs, and never from this checkout's .env.
+trace_stock_control() {
+  stock_repo="$task_dir/stock-repo"
+  mkdir -p "$stock_repo/tools" "$stock_repo/src" "$stock_repo/images"
+  cp tools/trace-stock.sh tools/with-env.sh tools/trace-firmware.c \
+    "$stock_repo/tools/"
+  cp src/machine.c src/machine.h "$stock_repo/src/"
+  cp "$task_dir/authored.bin" "$stock_repo/images/authored image.bin"
+  stock_run() {
+    (cd "$task_dir" && env -u THREEDEUCE_FZ1_IMAGE CC="$cc" \
+      "$stock_repo/tools/trace-stock.sh") > "$task_dir/stock.log" 2>&1
+  }
+
+  # A relative path, resolved against the copy, not the working directory.
+  printf '%s\n' 'THREEDEUCE_FZ1_IMAGE="images/authored image.bin"' \
+    > "$stock_repo/.env"
+  if ! stock_run ||
+    ! cmp "$task_dir/positive.expected" "$stock_repo"/.local/trace.*/trace.out ||
+    grep -q 'authored image' "$task_dir/stock.log" ||
+    [ -n "$(find "$stock_repo/.local" -perm -040 -o -perm -004)" ]; then
+    echo "stock runner control failed" >&2
+    exit 1
+  fi
+  stock_refuses() {
+    printf 'THREEDEUCE_FZ1_IMAGE=%s\n' "$1" > "$stock_repo/.env"
+    if stock_run || ! grep -q "^THREEDEUCE_FZ1_IMAGE $2" "$task_dir/stock.log" ||
+      grep -q 'image\.bin' "$task_dir/stock.log"; then
+      echo "stock runner accepted or named a bad image setting" >&2
+      exit 1
+    fi
+  }
+  stock_refuses '' 'is not set'
+  stock_refuses 'images/missing image.bin' 'does not name'
+  # The superuser reads a file whatever its permissions.
+  if [ "$(id -u)" -ne 0 ]; then
+    chmod 000 "$stock_repo/images/authored image.bin"
+    stock_refuses 'images/authored image.bin' 'does not name'
+  fi
+  echo "stock runner control: pass"
+}
+
 case "$mode" in
   --platform)
     # The portable subset for hosts that pull requests do not cover. Windows
@@ -801,6 +843,7 @@ case "$mode" in
     ;;
   --boot-trace-check)
     trace_smoke
+    trace_stock_control
     ;;
   --play-quick)
     compile_play
@@ -879,6 +922,7 @@ case "$mode" in
       analyze_source "$source"
     done
     trace_smoke
+    trace_stock_control
     # The branch table is indexed by guest addresses, so its two controls also
     # run under both sanitizers, against the transcripts just checked.
     # shellcheck disable=SC2086

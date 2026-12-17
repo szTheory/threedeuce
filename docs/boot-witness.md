@@ -460,10 +460,6 @@ use this bounded procedure:
      -Wshadow -Wstrict-prototypes -Werror -O2 src/machine.c \
      tools/trace-firmware.c -o "$TRACE_EXE"
    ```
-   The image path may instead come from `THREEDEUCE_FZ1_IMAGE`. Copy
-   `.env.example` to the ignored `.env`, set the path there, and prefix a
-   command with `tools/with-env.sh` to load it. A variable already set in the
-   shell takes priority.
 4. With the previous checks complete, set `TRACE_OUTPUT` and `TRACE_TIMING`
    to private local paths. Run the trace once:
 
@@ -503,6 +499,18 @@ use this bounded procedure:
    branch edges and one refused instruction word. They stay in the private
    output and are never recorded.
    Keep the trace, timing, and digest output files private.
+
+   `tools/trace-stock.sh` does steps 3 and 4 in one command. Copy
+   `.env.example` to the ignored `.env` and set `THREEDEUCE_FZ1_IMAGE` there;
+   a relative path is taken from the repository root, and a variable already
+   set in the shell takes priority. The script builds the tracer, runs it once
+   under the same alarm and keeps the binary, `trace.out` and `trace.timing`
+   in a new owner-only `.local/trace.*` directory, without printing the image
+   path. It times the run only where `/usr/bin/time` exists. It does not check
+   extent, digests or authorization, so steps 1 and 2 still come first. To
+   load the same setting for step 2, run its commands through the loader, for
+   example `tools/with-env.sh sh -c 'wc -c < "$THREEDEUCE_FZ1_IMAGE"'`, from
+   the repository root.
 5. Preserve only the candidate identity, source and environment, local digest,
    authorized scope, sanitized milestone/stop tuples, the separate host
    elapsed result, and disposition in ignored local or external storage.
