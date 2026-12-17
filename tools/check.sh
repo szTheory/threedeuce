@@ -4,7 +4,7 @@ cd "$(git rev-parse --show-toplevel)"
 
 mode=${1:-full}
 if [ "$#" -gt 2 ]; then
-  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--try-check|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
   exit 2
 fi
 case "$mode" in
@@ -533,6 +533,82 @@ stock_allow() {
   stock_git commit -qm control
 }
 
+# tools/try-preview.sh in a throwaway copy of the files it needs. Every case
+# sets THREEDEUCE_RETROARCH to a stub or a missing file, so no window opens.
+try_preview_control() {
+  try_repo="$task_dir/try-repo"
+  try_stub="$task_dir/try-stub"
+  try_args="$task_dir/try-stub.args"
+  try_log="$task_dir/try.log"
+  mkdir -p "$try_repo/tools" "$try_repo/src" "$try_repo/fixtures" \
+    "$try_repo/tests" "$try_repo/third_party/libretro"
+  for file in tools/check.sh tools/try-preview.sh src/machine.c src/machine.h \
+    src/libretro_preview.c fixtures/play_image.h tests/play_witness.c \
+    third_party/libretro/libretro.h; do
+    cp "$file" "$try_repo/$file"
+  done
+  git init -q "$try_repo"
+  # The stub must expand its own variables.
+  # shellcheck disable=SC2016
+  printf '%s\n' '#!/bin/sh' 'printf '\''%s\n'\'' "$@" > "$0.args"' > "$try_stub"
+  chmod +x "$try_stub"
+  # try_run PROGRAM COMPILER [ARGUMENT...], from outside the copy.
+  try_run() {
+    try_program=$1
+    try_compiler=$2
+    shift 2
+    (cd "$task_dir" && THREEDEUCE_RETROARCH="$try_program" CC="$try_compiler" \
+      "$try_repo/tools/try-preview.sh" "$@") > "$try_log" 2>&1
+  }
+  try_fail() {
+    echo "try preview control failed: $1" >&2
+    cat "$try_log" >&2
+    exit 1
+  }
+
+  if try_run "$task_dir/no-such-program" "$cc" ||
+    ! grep -q '^RetroArch was not found\.' "$try_log" ||
+    grep -qF "${task_dir##*/}" "$try_log" || [ -e "$try_repo/.local" ]; then
+    try_fail 'missing program'
+  fi
+
+  if try_run "$try_stub" false || [ -e "$try_args" ]; then
+    try_fail 'failed build'
+  fi
+
+  try_run "$try_stub" "$cc" --max-frames 1 || try_fail 'launch'
+  extension=so
+  if [ "$(uname -s)" = Darwin ]; then
+    extension=dylib
+  fi
+  core="$try_repo/.local/try/threedeuce_libretro.$extension"
+  content="$try_repo/.local/try/threedeuce-diagnostic.td3diag"
+  {
+    read -r first && read -r second && read -r third &&
+      read -r core_argument && read -r content_argument && ! read -r _
+  } < "$try_args" || try_fail 'argument count'
+  if [ "$first $second $third" != '--max-frames 1 -L' ]; then
+    try_fail 'arguments'
+  fi
+  case "$core_argument" in
+    /*/.local/try/"${core##*/}") ;;
+    *) try_fail 'core argument' ;;
+  esac
+  case "$content_argument" in
+    /*/.local/try/"${content##*/}") ;;
+    *) try_fail 'content argument' ;;
+  esac
+  "$task_dir/play_witness" --write-fixture "$task_dir/try-expected.bin"
+  cmp "$task_dir/try-expected.bin" "$content" || try_fail 'exported diagnostic'
+  # Intentional word splitting supplies the compiler flag list.
+  # shellcheck disable=SC2086
+  "$cc" $strict_flags -O2 tests/libretro_preview_abi.c -ldl \
+    -o "$task_dir/try-abi"
+  "$task_dir/try-abi" "$core_argument" "$content_argument" > "$try_log" 2>&1 ||
+    try_fail 'built core and content'
+  echo "try preview control: pass"
+}
+
 case "$mode" in
   --platform)
     # The portable subset for hosts that pull requests do not cover.
@@ -548,6 +624,9 @@ case "$mode" in
     "$task_dir/play_witness"
     "$task_dir/sector_witness"
     trace_smoke
+    if [ "$(uname -s)" = Darwin ]; then
+      try_preview_control
+    fi
     echo "platform gate: pass"
     ;;
   --rtf)
@@ -573,6 +652,10 @@ case "$mode" in
   --sector-quick)
     compile_sector
     "$task_dir/sector_witness"
+    ;;
+  --try-check)
+    compile_play
+    try_preview_control
     ;;
   --write-play-fixture)
     if [ "$#" -ne 2 ]; then
@@ -645,6 +728,7 @@ case "$mode" in
     done
     trace_smoke
     trace_stock_control
+    try_preview_control
     # The branch table is indexed by guest addresses, so its two controls also
     # run under both sanitizers, against the transcripts just checked.
     # shellcheck disable=SC2086
@@ -667,7 +751,7 @@ case "$mode" in
     echo "gate-time-seconds=$((end_time - start_time))"
     ;;
   *)
-    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--try-check|--write-play-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
     exit 2
     ;;
 esac
