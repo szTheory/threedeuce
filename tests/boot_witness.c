@@ -5126,7 +5126,10 @@ static void expect_refused(machine *instance, uint8_t *image,
   uint32_t at = UINT32_C(0x03000048) + (uint32_t)count * 12U;
   size_t index;
   int okay;
-  (void)memcpy(ops, seeds, count * sizeof(seeds[0]));
+  /* memcpy rejects a null source even for no bytes. */
+  if (count != 0U) {
+    (void)memcpy(ops, seeds, count * sizeof(seeds[0]));
+  }
   ops[count] = attempt;
   okay = run_session(instance, image, ops, count + 1U, &stop) == status &&
          stop.stage == stage && stop.cpu_address == at &&
