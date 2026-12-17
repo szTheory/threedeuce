@@ -920,6 +920,33 @@ static void check_stock_held_frame(void) {
   api.unload_game();
 }
 
+static bool RETRO_CALLCONV quiet_environment(unsigned command, void *data) {
+  (void)command;
+  (void)data;
+  return false;
+}
+
+/* RetroArch on macOS sets such an environment again while a game is loaded. */
+static void check_stock_environment_swap(void) {
+  stock_image_options options = stock_image_default_options();
+  size_t run;
+  if (!load_stock(&options)) {
+    REQUIRE(0, "admission for the environment swap");
+    return;
+  }
+  api.set_environment(quiet_environment);
+  for (run = (size_t)0; run < (size_t)5; run += (size_t)1) {
+    api.run();
+  }
+  REQUIRE(log_count("THREEDEUCE_STOP reason=data-unmapped ") == (size_t)1,
+          "stop logged after an environment without a logger");
+  REQUIRE(log_count("THREEDEUCE_VIDEO frames=3 last=drawn refusal=none\n") ==
+              (size_t)1,
+          "video line logged after an environment without a logger");
+  api.unload_game();
+  api.set_environment(environment);
+}
+
 static void check_stock_no_frame(void) {
   stock_image_options options = stock_image_default_options();
   size_t run;
@@ -1003,6 +1030,7 @@ int main(int argc, char **argv) {
   check_short_batch_consumption(argv[2]);
   check_stock_admission(argv[2]);
   check_stock_held_frame();
+  check_stock_environment_swap();
   check_stock_no_frame();
   check_stock_late_refusal();
   api.deinit();
