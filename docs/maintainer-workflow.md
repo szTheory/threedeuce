@@ -18,5 +18,11 @@ Pull-request CI runs on Linux only. A Linux pass proves nothing about macOS or
 Windows. The `Platforms` workflow runs `tools/check.sh --platform` on both,
 weekly when `main` has changed and on manual dispatch. Dispatch it for changes
 to platform-specific code. Before publishing anything, the publishing workflow
-must call `Platforms` and list that job in `needs`; `tools/check-ci-policy.sh`
-checks this.
+must call `Platforms`, list that job in `needs`, grant it `actions: read` and
+`contents: read`, and run `tools/check.sh` itself. `tools/check-ci-policy.sh`
+checks the `needs` and the gate run.
+
+`tools/check.sh --rtf` prints how many times faster than guest time the core
+runs the authored fixture, with observers off. Record the figure with the
+machine and its load. It is a floor for a small authored guest and says nothing
+about game performance.

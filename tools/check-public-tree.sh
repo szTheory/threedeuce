@@ -31,3 +31,15 @@ if [ -n "$blocked" ]; then
     printf '%s\n' 'Public Git contains a reserved private path (.planning, .local or .gsd).' >&2
     exit 1
 fi
+
+# A home directory names its owner. The pattern does not match its own text.
+home_pattern='/(Users|home)/[A-Za-z0-9._-]+/'
+if [ "$mode" = --index ]; then
+    leaked=$(git grep --cached -lE "$home_pattern" || true)
+else
+    leaked=$(git log --full-history -1 --format=%H -G"$home_pattern" "$revision")
+fi
+if [ -n "$leaked" ]; then
+    printf '%s\n' 'Public Git contains an absolute home directory path.' >&2
+    exit 1
+fi
