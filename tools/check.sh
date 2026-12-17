@@ -603,10 +603,6 @@ try_preview_control() {
     try_fail 'missing program'
   fi
 
-  if try_run "$try_stub" false || [ -e "$try_args" ]; then
-    try_fail 'failed build'
-  fi
-
   try_run "$try_stub" "$cc" --max-frames 1 || try_fail 'launch'
   extension=so
   if [ "$(uname -s)" = Darwin ]; then
@@ -638,6 +634,24 @@ try_preview_control() {
     -o "$task_dir/try-abi"
   "$task_dir/try-abi" "$core_argument" "$content_argument" > "$try_log" 2>&1 ||
     try_fail 'built core and content'
+
+  # Each build step fails alone, with the last good outputs still in place.
+  # try_compiler NAME ARGUMENT: the compiler, refusing one argument.
+  try_compiler() {
+    # shellcheck disable=SC2016
+    printf '%s\n' '#!/bin/sh' 'for argument do' \
+      "  [ \"\$argument\" != '$2' ] || exit 1" 'done' \
+      'exec "$THREEDEUCE_TEST_CC" "$@"' > "$task_dir/$1"
+    chmod +x "$task_dir/$1"
+  }
+  try_compiler try-no-core -shared
+  try_compiler try-no-fixture tests/play_witness.c
+  for broken in try-no-core try-no-fixture; do
+    if THREEDEUCE_TEST_CC="$cc" try_run "$try_stub" "$task_dir/$broken" ||
+      [ -e "$try_args" ]; then
+      try_fail "$broken"
+    fi
+  done
   echo "try preview control: pass"
 }
 
