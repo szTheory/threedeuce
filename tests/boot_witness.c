@@ -2283,6 +2283,73 @@ static void test_saved_status_banks(void) {
   machine_destroy(instance);
 }
 
+/* Every PC write form, with each low-bit value, continues at 0x40. */
+static void test_aligned_pc_writes(void) {
+  enum { BY_MOV, BY_ADD, BY_LDR, BY_LDM, BY_MOVS, FORMS };
+  machine *instance;
+  uint8_t *image;
+  uint32_t low;
+  int form;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  for (form = 0; form < FORMS; form += 1) {
+    for (low = 1U; low <= 3U; low += 1U) {
+      uint32_t target = 0x40U + low;
+      program code;
+      event_log log;
+      machine_stop stop;
+      size_t index;
+      int fetched = 0;
+      int okay;
+
+      start_program(&code, image);
+      if (form == BY_MOV || form == BY_ADD) {
+        emit_load(&code, 1U, target);
+        /* MOV pc, r1 or ADD pc, r1, #0. */
+        (void)emit(&code, form == BY_MOV ? UINT32_C(0xe1a0f001)
+                                         : UINT32_C(0xe281f000));
+      } else if (form == BY_LDR) {
+        emit_load(&code, 15U, target);
+      } else if (form == BY_LDM) {
+        put_be32(image, 0x900U, 0x33U);
+        put_be32(image, 0x904U, target);
+        emit_load(&code, 2U, MACHINE_ROM_BASE + 0x900U);
+        (void)emit(&code, UINT32_C(0xe8b28008)); /* LDMIA r2!, {r3, pc}. */
+      } else {
+        emit_load(&code, 1U, 0xd3U);
+        (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+        emit_load(&code, 14U, target);
+        (void)emit(&code, UINT32_C(0xe1b0f00e)); /* MOVS pc, lr. */
+      }
+      put_be32(image, 0x40U, UINT32_C(0xe3a0705a)); /* MOV r7, #0x5a. */
+      put_be32(image, 0x44U, UINT32_C(0xef000000)); /* SWI. */
+      load_fixture(instance, image);
+      (void)memset(&log, 0, sizeof(log));
+      okay = machine_advance(instance, 16U, observe, &log, &stop) ==
+                 MACHINE_STATUS_UNSUPPORTED &&
+             stop.stage == MACHINE_STAGE_DECODE && stop.cpu_address == 0x44U &&
+             reg(instance, 7U) == 0x5aU && !log.overflow;
+      for (index = 0U; index < log.count; index += 1U) {
+        fetched |= log.events[index].kind == MACHINE_EVENT_FETCH &&
+                   log.events[index].address == 0x40U;
+      }
+      okay &= fetched;
+      if (form == BY_LDM) {
+        okay &= reg(instance, 2U) == MACHINE_ROM_BASE + 0x908U &&
+                reg(instance, 3U) == 0x33U;
+      }
+      if (!okay) {
+        (void)fprintf(stderr, "form %d low %u\n", form, (unsigned)low);
+        REQUIRE(0, "an unaligned PC write continues at the aligned word");
+      }
+    }
+  }
+  free(image);
+  machine_destroy(instance);
+}
+
 static void test_kernel_handoff(void) {
   machine *instance;
   uint8_t *image;
@@ -4999,6 +5066,7 @@ int main(int argc, char **argv) {
   test_mode_switch_path();
   test_processor_modes();
   test_saved_status_banks();
+  test_aligned_pc_writes();
   test_byte_store_to_rom_is_read_only();
   test_condition_field();
   test_data_processing();
