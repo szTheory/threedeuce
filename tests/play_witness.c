@@ -561,7 +561,7 @@ static void test_pulse_and_negative_controls(void) {
   }
 
   play_image_build(image, PLAY_IMAGE_SIZE);
-  mutation = UINT32_C(0xe3a00000);
+  mutation = UINT32_C(0xe3a01102); /* display word with top bits 10 */
   put_word(image, (size_t)0x050, mutation);
   instance = new_play_machine(image);
   if (instance != NULL) {
@@ -579,7 +579,7 @@ static void test_pulse_and_negative_controls(void) {
   }
 
   play_image_build(image, PLAY_IMAGE_SIZE);
-  mutation = UINT32_C(0x00058200); /* supported fields with DMA-enable clear */
+  mutation = UINT32_C(0x000182f0); /* DMA-enable clear: a bounded self-link */
   put_word(image, (size_t)0x194, mutation);
   instance = new_play_machine(image);
   if (instance != NULL) {

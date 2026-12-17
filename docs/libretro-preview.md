@@ -39,7 +39,7 @@ saves, or external assets.
 | Component | Provenance | License and rights |
 | --- | --- | --- |
 | `libretro.h` used to build the core | RetroArch commit `69a4f0ea1e8aaf442ae4858f2e7f2b31a1776576`; SHA-256 `bd3398d29c3763d18617087020ff56b5450a48a63123403a4b674f8e79947acb` | The upstream header's MIT-style notice below applies to this header only. |
-| `threedeuce-diagnostic.td3diag` | Generated from this repository's original `fixtures/play_image.h` by `tools/check.sh --write-play-fixture`; SHA-256 `7ac6ca92a891154dbe3ce46ce2ae801e0431b7a1fdbb71abd940b74ad8b3b837` | Authored Threedeuce reset guest; contains no OEM firmware, retail software, or third-party guest assets. |
+| `threedeuce-diagnostic.td3diag` | Generated from this repository's original `fixtures/play_image.h` by `tools/check.sh --write-play-fixture`; SHA-256 `8ced648b2c86cabd4af36274044173815cf0843514684ad4cbeaf08a0ac35ca9` | Authored Threedeuce reset guest; contains no OEM firmware, retail software, or third-party guest assets. |
 | Core adapter, core info, and install notes | This repository | Threedeuce project source. The package is a local preview artifact, not a public release. |
 
 The diagnostic is an original test program created for Threedeuce. Its known

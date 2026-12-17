@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define PREVIEW_AUDIO_BATCH_FRAMES ((size_t)736)
@@ -231,6 +232,14 @@ static int fixture_matches(const uint8_t *bytes) {
   return memcmp(bytes, expected, sizeof(expected)) == 0;
 }
 
+/* A 1 MiB image is the player's own firmware. It is taken only when the
+   launcher opted in, and its content is not compared with anything. */
+static int stock_admitted(size_t size) {
+  const char *setting = getenv("THREEDEUCE_PREVIEW_STOCK");
+  return size == (size_t)MACHINE_FZ1_ROM_SIZE && setting != NULL &&
+         strcmp(setting, "1") == 0;
+}
+
 void retro_set_environment(retro_environment_t callback) {
   if (environment_callback != callback) {
     log_callback = NULL;
@@ -300,15 +309,17 @@ bool retro_load_game(const struct retro_game_info *game) {
   enum retro_pixel_format pixel_format = RETRO_PIXEL_FORMAT_XRGB8888;
   machine *candidate = NULL;
   machine_status load_status;
+  int stock;
   if (game == NULL || game->data == NULL) {
     log_admission("absent");
     return false;
   }
-  if (game->size != MACHINE_ROM_SIZE) {
+  stock = stock_admitted(game->size);
+  if (!stock && game->size != MACHINE_ROM_SIZE) {
     log_admission("invalid-length");
     return false;
   }
-  if (!fixture_matches((const uint8_t *)game->data)) {
+  if (!stock && !fixture_matches((const uint8_t *)game->data)) {
     log_admission("invalid-content");
     return false;
   }
