@@ -783,11 +783,40 @@ static void test_supervisor_return(void) {
   put_be32(image, 28U, UINT32_C(0x400000d2)); /* Saved IRQ mode. */
   REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
               MACHINE_STATUS_OK,
-          "unsupported return fixture admission");
+          "return to IRQ fixture admission");
+  REQUIRE(machine_advance(instance, 5U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET && stop.cpu_address == 32U,
+          "supervisor return into another mode resumes at the link address");
+
+  put_be32(image, 28U, UINT32_C(0x400000df)); /* Unmodelled saved mode. */
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "unmodelled saved mode fixture admission");
+  REQUIRE(machine_advance(instance, 5U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_UNSUPPORTED && stop.stage == MACHINE_STAGE_DECODE &&
+              stop.cpu_address == 4U,
+          "an unmodelled processor mode is refused when it is saved");
+
+  put_be32(image, 28U, UINT32_C(0x400000d3));
+  put_be32(image, 4U, UINT32_C(0xe1a00000)); /* No saved status. */
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "unwritten return fixture admission");
   REQUIRE(machine_advance(instance, 5U, NULL, NULL, &stop) ==
               MACHINE_STATUS_UNSUPPORTED && stop.stage == MACHINE_STAGE_DECODE &&
               stop.cpu_address == 24U,
-          "return to an unmodeled processor mode stops at decode");
+          "return without a saved status stops at decode");
+
+  put_be32(image, 4U, UINT32_C(0xe169f004));  /* MSR SPSR, r4. */
+  put_be32(image, 8U, UINT32_C(0xe321f0d0));  /* MSR CPSR_c, user. */
+  put_be32(image, 12U, UINT32_C(0xe1b0f00e)); /* MOVS pc, lr. */
+  REQUIRE(machine_load_firmware(instance, image, BOOT_IMAGE_SIZE) ==
+              MACHINE_STATUS_OK,
+          "user return fixture admission");
+  REQUIRE(machine_advance(instance, 5U, NULL, NULL, &stop) ==
+              MACHINE_STATUS_UNSUPPORTED && stop.stage == MACHINE_STAGE_DECODE &&
+              stop.cpu_address == 12U,
+          "return from user mode stops at decode");
   free(image);
   machine_destroy(instance);
 }
@@ -1743,6 +1772,500 @@ static void test_mode_switch_path(void) {
           "status reads show the mode before and after the switch");
   REQUIRE(reg(instance, 2U) == 2U && reg(instance, 13U) == 1U,
           "each mode keeps its own stack pointer");
+  free(image);
+  machine_destroy(instance);
+}
+
+/* Straight-line processor mode programs, run from ROM address zero. */
+#define PROGRAM_POOL UINT32_C(0x800)
+
+typedef struct program {
+  uint8_t *image;
+  uint32_t at;
+  uint32_t pool;
+} program;
+
+static void start_program(program *code, uint8_t *image) {
+  (void)memset(image, 0, BOOT_IMAGE_SIZE);
+  code->image = image;
+  code->at = 0U;
+  code->pool = PROGRAM_POOL;
+}
+
+/* Returns the address of the emitted word. */
+static uint32_t emit(program *code, uint32_t word) {
+  uint32_t address = code->at;
+  put_be32(code->image, address, word);
+  code->at += 4U;
+  return address;
+}
+
+static void emit_load(program *code, unsigned destination, uint32_t value) {
+  put_be32(code->image, code->pool, value);
+  (void)emit(code, UINT32_C(0xe59f0000) | ((uint32_t)destination << 12U) |
+                       (code->pool - code->at - 8U));
+  code->pool += 4U;
+}
+
+static void emit_mov(program *code, unsigned destination, uint32_t value) {
+  (void)emit(code,
+             UINT32_C(0xe3a00000) | ((uint32_t)destination << 12U) | value);
+}
+
+/* MSR CPSR_c, #control. */
+static void emit_mode(program *code, uint32_t control) {
+  (void)emit(code, UINT32_C(0xe321f000) | control);
+}
+
+/* Run the straight line from the current PC up to, not including, address. */
+static void run_to(machine *instance, uint32_t address) {
+  machine_stop stop;
+  REQUIRE(machine_advance(instance, (address - reg(instance, 15U)) / 4U, NULL,
+                          NULL, &stop) == MACHINE_STATUS_BUDGET &&
+              stop.cpu_address == address,
+          "a processor mode program runs to its checkpoint");
+}
+
+/* The word at address stops at decode and changes no register. */
+static void require_refused(machine *instance, uint32_t address,
+                            uint32_t word) {
+  uint32_t before[16];
+  machine_stop stop;
+  unsigned index;
+  int okay;
+  run_to(instance, address);
+  for (index = 0U; index < 16U; index += 1U) {
+    before[index] = reg(instance, index);
+  }
+  okay = machine_advance(instance, 1U, NULL, NULL, &stop) ==
+             MACHINE_STATUS_UNSUPPORTED &&
+         stop.stage == MACHINE_STAGE_DECODE && stop.cpu_address == address;
+  for (index = 0U; index < 16U; index += 1U) {
+    okay &= reg(instance, index) == before[index];
+  }
+  if (!okay) {
+    (void)fprintf(stderr, "word %08x\n", (unsigned)word);
+    REQUIRE(0, "a refused status form stops at decode without effect");
+  }
+}
+
+enum { FIQ_SLOT = 4, PRIVILEGED_MODES = 5 };
+/* svc, irq, abt, und and fiq, each with I and F set. */
+static const uint32_t privileged[PRIVILEGED_MODES] = {0xd3U, 0xd2U, 0xd7U,
+                                                      0xdbU, 0xd1U};
+
+/* Give every privileged mode its own r13, r14 and SPSR, and each register set
+   its own r8 to r12. Ends in FIQ mode. */
+static void emit_seed(program *code) {
+  size_t index;
+  unsigned number;
+  for (index = 0U; index < PRIVILEGED_MODES; index += 1U) {
+    emit_mode(code, privileged[index]);
+    emit_mov(code, 13U, 0x10U + (uint32_t)index);
+    emit_mov(code, 14U, 0x20U + (uint32_t)index);
+    emit_load(code, 1U, (0x10000000U * (uint32_t)(index + 1U)) | 0xd0U);
+    (void)emit(code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+    if (index == 0U || index == FIQ_SLOT) {
+      for (number = 8U; number <= 12U; number += 1U) {
+        emit_mov(code, number, (index == 0U ? 0x30U : 0x40U) + number);
+      }
+    }
+  }
+  emit_mov(code, 7U, 0x77U);
+}
+
+static int bank_reads(const machine *instance, size_t slot, int seeded) {
+  uint32_t high = slot == FIQ_SLOT ? 0x40U : 0x30U;
+  int okay = reg(instance, 13U) == (seeded ? 0x10U + (uint32_t)slot : 0U) &&
+             reg(instance, 14U) == (seeded ? 0x20U + (uint32_t)slot : 0U) &&
+             reg(instance, 7U) == (seeded ? 0x77U : 0U);
+  unsigned number;
+  for (number = 8U; number <= 12U; number += 1U) {
+    okay &= reg(instance, number) == (seeded ? high + number : 0U);
+  }
+  return okay;
+}
+
+static void test_register_banks(machine *instance, uint8_t *image) {
+  /* Revisiting in this order crosses the FIQ boundary twice. */
+  static const size_t order[] = {0U, FIQ_SLOT, 1U, FIQ_SLOT, 2U, 3U, 0U};
+  program code;
+  uint32_t visits[COUNT_OF(order)];
+  uint32_t user;
+  size_t index;
+
+  start_program(&code, image);
+  emit_seed(&code);
+  for (index = 0U; index < COUNT_OF(order); index += 1U) {
+    emit_mode(&code, privileged[order[index]]);
+    visits[index] = code.at;
+  }
+  /* User mode is entered last: nothing can leave it, so no round trip. */
+  emit_mode(&code, 0xd0U);
+  user = code.at;
+  load_fixture(instance, image);
+  for (index = 0U; index < COUNT_OF(order); index += 1U) {
+    run_to(instance, visits[index]);
+    REQUIRE(bank_reads(instance, order[index], 1),
+            "each privileged mode reads back its own registers");
+  }
+  run_to(instance, user);
+  REQUIRE(reg(instance, 13U) == 0U && reg(instance, 14U) == 0U &&
+              reg(instance, 8U) == 0x38U && reg(instance, 7U) == 0x77U,
+          "user mode has its own stack pointer and link register");
+}
+
+static void test_mode_lifetime(machine *instance, uint8_t *image) {
+  machine *other = NULL;
+  program code;
+  uint32_t observed[PRIVILEGED_MODES];
+  uint32_t reset_status;
+  uint32_t seeded;
+  size_t index;
+  int pass;
+
+  /* Observe every bank first, then seed them all. */
+  start_program(&code, image);
+  (void)emit(&code, UINT32_C(0xe10f0000)); /* MRS r0, CPSR. */
+  reset_status = code.at;
+  for (index = 0U; index < PRIVILEGED_MODES; index += 1U) {
+    emit_mode(&code, privileged[index]);
+    observed[index] = code.at;
+  }
+  emit_seed(&code);
+  seeded = code.at;
+
+  REQUIRE(machine_create(&other) == MACHINE_STATUS_OK, "second mode machine");
+  if (other == NULL) {
+    return;
+  }
+  load_fixture(instance, image);
+  load_fixture(other, image);
+  run_to(instance, seeded);
+  for (index = 0U; index < PRIVILEGED_MODES; index += 1U) {
+    run_to(other, observed[index]);
+    REQUIRE(bank_reads(other, index, 0), "two machines keep separate banks");
+  }
+  machine_destroy(other);
+
+  for (pass = 0; pass < 2; pass += 1) {
+    load_fixture(instance, image);
+    run_to(instance, seeded);
+    if (pass == 0) {
+      REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK, "mode reset");
+    } else {
+      load_fixture(instance, image);
+    }
+    run_to(instance, reset_status);
+    REQUIRE(reg(instance, 0U) == 0xd3U, "reset and reload restore the mode");
+    for (index = 0U; index < PRIVILEGED_MODES; index += 1U) {
+      run_to(instance, observed[index]);
+      REQUIRE(bank_reads(instance, index, 0), "reset and reload clear banks");
+    }
+  }
+
+  /* A new image resets too: every saved status is unwritten again. */
+  for (index = 0U; index < PRIVILEGED_MODES; index += 1U) {
+    uint32_t read;
+    start_program(&code, image);
+    emit_seed(&code);
+    load_fixture(instance, image);
+    run_to(instance, code.at);
+    start_program(&code, image);
+    emit_mode(&code, privileged[index]);
+    read = emit(&code, UINT32_C(0xe14f0000)); /* MRS r0, SPSR. */
+    load_fixture(instance, image);
+    require_refused(instance, read, UINT32_C(0xe14f0000));
+  }
+}
+
+static void test_status_forms(machine *instance, uint8_t *image) {
+  static const struct {
+    uint32_t source; /* Loaded into r1 before the word. */
+    uint32_t word;
+    uint32_t status;
+  } steps[] = {
+      {0U, 0xe1a00000U, 0x000000d3U},          /* Reset. */
+      {0U, 0xe321f013U, 0x00000013U},          /* I and F clear. */
+      {0U, 0xe321f093U, 0x00000093U},          /* I set. */
+      {0U, 0xe321f053U, 0x00000053U},          /* F set. */
+      {0U, 0xe321f0d3U, 0x000000d3U},          /* Both set. */
+      {0U, 0xe328f20fU, 0xf00000d3U},          /* Immediate flags. */
+      {0x9fffff3fU, 0xe128f001U, 0x900000d3U}, /* Flags ignore the rest. */
+      {0U, 0xe321f0d2U, 0x900000d2U},
+      {0xffffff13U, 0xe121f001U, 0x90000013U}, /* Control ignores the rest. */
+      {0x200000d2U, 0xe129f001U, 0x200000d2U}, /* Register both. */
+      {0U, 0xe329f0d7U, 0x000000d7U},          /* Immediate both. */
+  };
+  program code;
+  uint32_t checks[COUNT_OF(steps)];
+  size_t index;
+
+  start_program(&code, image);
+  for (index = 0U; index < COUNT_OF(steps); index += 1U) {
+    emit_load(&code, 1U, steps[index].source);
+    (void)emit(&code, steps[index].word);
+    (void)emit(&code, UINT32_C(0xe10f0000)); /* MRS r0, CPSR. */
+    checks[index] = code.at;
+  }
+  load_fixture(instance, image);
+  for (index = 0U; index < COUNT_OF(steps); index += 1U) {
+    run_to(instance, checks[index]);
+    REQUIRE(reg(instance, 0U) == steps[index].status,
+            "a status write reads back");
+  }
+}
+
+static void test_user_status(machine *instance, uint8_t *image) {
+  static const struct {
+    uint32_t source;
+    uint32_t word;
+    uint32_t status;
+  } steps[] = {
+      {0xa00000d3U, 0xe129f001U, 0xa00000d0U}, /* Flags only change. */
+      {0U, 0xe321f0d3U, 0xa00000d0U},          /* Control has no effect. */
+      {0x400000dfU, 0xe129f001U, 0x400000d0U}, /* Control is ignored. */
+      {0x00000033U, 0xe121f001U, 0x400000d0U},
+      {0U, 0xe328f20fU, 0xf00000d0U},
+      {0x10000000U, 0xe128f001U, 0x100000d0U},
+  };
+  static const uint32_t refused[] = {
+      0xe14f0000U, /* MRS r0, SPSR. */
+      0xe169f001U, 0xe168f001U, 0xe161f001U, 0xe368f20fU, /* MSR SPSR. */
+      0xe1b0f00eU, /* MOVS pc, lr. */
+  };
+  program code;
+  uint32_t checks[COUNT_OF(steps)];
+  size_t index;
+
+  start_program(&code, image);
+  emit_mode(&code, 0xd0U);
+  for (index = 0U; index < COUNT_OF(steps); index += 1U) {
+    emit_load(&code, 1U, steps[index].source);
+    (void)emit(&code, steps[index].word);
+    (void)emit(&code, UINT32_C(0xe10f0000)); /* MRS r0, CPSR. */
+    checks[index] = code.at;
+  }
+  load_fixture(instance, image);
+  for (index = 0U; index < COUNT_OF(steps); index += 1U) {
+    run_to(instance, checks[index]);
+    REQUIRE(reg(instance, 0U) == steps[index].status,
+            "a user mode status write changes flags only");
+  }
+
+  for (index = 0U; index < COUNT_OF(refused); index += 1U) {
+    uint32_t address;
+    start_program(&code, image);
+    emit_load(&code, 1U, 0x000000d3U);
+    (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+    emit_mode(&code, 0xd0U);
+    address = emit(&code, refused[index]);
+    load_fixture(instance, image);
+    require_refused(instance, address, refused[index]);
+  }
+}
+
+/* One refused word after a valid SPSR write, with source in r1. */
+static void refuse_word(machine *instance, uint8_t *image, uint32_t word,
+                        uint32_t source) {
+  program code;
+  uint32_t address;
+  start_program(&code, image);
+  emit_load(&code, 1U, 0x000000d3U);
+  (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+  emit_load(&code, 1U, source);
+  address = emit(&code, word);
+  load_fixture(instance, image);
+  require_refused(instance, address, word);
+}
+
+static void test_refused_status_forms(machine *instance, uint8_t *image) {
+  static const uint32_t words[] = {
+      0xe10ff000U, 0xe14ff000U, /* MRS with R15. */
+      0xe129f00fU, 0xe128f00fU, 0xe121f00fU, /* MSR from R15. */
+      0xe169f00fU, 0xe168f00fU, 0xe161f00fU,
+      0xe120f001U, 0xe122f001U, 0xe124f001U, 0xe12ff001U, /* Field values. */
+      0xe160f001U, 0xe162f001U, 0xe164f001U, 0xe16ff001U,
+      0xe320f0d3U, 0xe322f0d3U, 0xe324f0d3U, 0xe32ff0d3U,
+      0xe360f0d3U, 0xe362f0d3U, 0xe364f0d3U, 0xe36ff0d3U,
+      0xe10f0001U, /* MRS with low bits. */
+  };
+  static const uint32_t reserved[] = {0x400001d3U, 0x080000d3U, 0x000001d3U};
+  static const uint32_t modes[] = {0x00U, 0x14U, 0x15U, 0x16U,
+                                   0x1aU, 0x1fU, 0x33U};
+  size_t index;
+  unsigned bit;
+  for (index = 0U; index < COUNT_OF(words); index += 1U) {
+    refuse_word(instance, image, words[index], 0x400000d2U);
+  }
+  for (bit = 4U; bit <= 11U; bit += 1U) {
+    refuse_word(instance, image, 0xe129f001U | (1U << bit), 0x400000d2U);
+    refuse_word(instance, image, 0xe169f001U | (1U << bit), 0x400000d2U);
+  }
+  for (index = 0U; index < COUNT_OF(reserved); index += 1U) {
+    refuse_word(instance, image, 0xe129f001U, reserved[index]);
+    refuse_word(instance, image, 0xe169f001U, reserved[index]);
+  }
+  for (index = 0U; index < COUNT_OF(modes); index += 1U) {
+    uint32_t control = 0xc0U | modes[index];
+    refuse_word(instance, image, 0xe121f001U, control);
+    refuse_word(instance, image, 0xe129f001U, control);
+    refuse_word(instance, image, 0xe321f000U | control, 0U);
+    refuse_word(instance, image, 0xe161f001U, control);
+    refuse_word(instance, image, 0xe169f001U, control);
+  }
+}
+
+static void test_processor_modes(void) {
+  machine *instance;
+  uint8_t *image;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  test_register_banks(instance, image);
+  test_mode_lifetime(instance, image);
+  test_status_forms(instance, image);
+  test_user_status(instance, image);
+  test_refused_status_forms(instance, image);
+  free(image);
+  machine_destroy(instance);
+}
+
+static void test_saved_status_values(machine *instance, uint8_t *image) {
+  /* Indexed like privileged[]. Partial writes then replace one field. */
+  static const uint32_t full[PRIVILEGED_MODES] = {
+      0x10000010U, 0x20000051U, 0x30000092U, 0x400000d3U, 0x50000017U};
+  program code;
+  uint32_t reads[3][PRIVILEGED_MODES];
+  size_t index;
+  int round;
+
+  start_program(&code, image);
+  for (index = 0U; index < PRIVILEGED_MODES; index += 1U) {
+    emit_mode(&code, privileged[index]);
+    emit_load(&code, 1U, full[index]);
+    (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+  }
+  for (round = 0; round < 3; round += 1) {
+    for (index = 0U; index < PRIVILEGED_MODES; index += 1U) {
+      emit_mode(&code, privileged[index]);
+      if (round == 1) {
+        (void)emit(&code, UINT32_C(0xe368f20f)); /* Flags only, immediate. */
+      } else if (round == 2) {
+        emit_load(&code, 1U, 0xffffff1bU);
+        (void)emit(&code, UINT32_C(0xe161f001)); /* Control only. */
+      }
+      (void)emit(&code, UINT32_C(0xe14f0000)); /* MRS r0, SPSR. */
+      reads[round][index] = code.at;
+    }
+  }
+  load_fixture(instance, image);
+  for (index = 0U; index < PRIVILEGED_MODES; index += 1U) {
+    run_to(instance, reads[0][index]);
+    REQUIRE(reg(instance, 0U) == full[index],
+            "each exception mode holds its own saved status");
+  }
+  for (index = 0U; index < PRIVILEGED_MODES; index += 1U) {
+    run_to(instance, reads[1][index]);
+    REQUIRE(reg(instance, 0U) == (0xf0000000U | (full[index] & 0xffU)),
+            "a flags-only write keeps the saved control bits");
+  }
+  for (index = 0U; index < PRIVILEGED_MODES; index += 1U) {
+    run_to(instance, reads[2][index]);
+    REQUIRE(reg(instance, 0U) == 0xf000001bU,
+            "a control-only write keeps the saved flags");
+  }
+}
+
+static void test_unwritten_saved_status(machine *instance, uint8_t *image) {
+  static const uint32_t refused[] = {
+      0xe14f0000U, /* MRS r0, SPSR. */
+      0xe168f001U, 0xe368f20fU, /* Flags only. */
+      0xe161f001U, /* Control only. */
+      0xe1b0f00eU, /* MOVS pc, lr. */
+  };
+  size_t mode;
+  size_t index;
+  for (mode = 0U; mode < PRIVILEGED_MODES; mode += 1U) {
+    for (index = 0U; index < COUNT_OF(refused); index += 1U) {
+      program code;
+      uint32_t address;
+      start_program(&code, image);
+      /* Another mode's saved status is written. */
+      emit_mode(&code, privileged[(mode + 1U) % PRIVILEGED_MODES]);
+      emit_load(&code, 1U, 0x000000d3U);
+      (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+      emit_mode(&code, privileged[mode]);
+      emit_mov(&code, 14U, 0x40U);
+      address = emit(&code, refused[index]);
+      load_fixture(instance, image);
+      require_refused(instance, address, refused[index]);
+    }
+  }
+}
+
+static void test_saved_status_restores(machine *instance, uint8_t *image) {
+  static const struct {
+    uint32_t from; /* Control byte of the returning mode. */
+    uint32_t saved;
+  } rows[] = {
+      {0xd3U, 0x90000050U}, /* To usr. */
+      {0xd3U, 0xa0000091U}, /* To fiq. */
+      {0xd3U, 0x60000012U}, /* To irq. */
+      {0xd2U, 0x500000d3U}, /* From irq to svc. */
+      {0xd3U, 0x30000017U}, /* To abt. */
+      {0xd3U, 0xc000005bU}, /* To und. */
+  };
+  size_t index;
+  for (index = 0U; index < COUNT_OF(rows); index += 1U) {
+    uint32_t to = rows[index].saved & 0x1fU;
+    int user = to == 0x10U;
+    program code;
+    uint32_t movs;
+    machine_stop stop;
+
+    start_program(&code, image);
+    if (!user) {
+      emit_mode(&code, 0xc0U | to);
+      emit_mov(&code, 8U, 0x18U);
+      emit_mov(&code, 13U, 0x51U);
+      emit_mov(&code, 14U, 0x52U);
+    }
+    emit_mode(&code, rows[index].from);
+    emit_mov(&code, 13U, 0x61U);
+    emit_load(&code, 1U, rows[index].saved);
+    (void)emit(&code, UINT32_C(0xe169f001)); /* MSR SPSR, r1. */
+    /* The target is past the SWI that follows the return. */
+    emit_mov(&code, 14U, code.at + 12U);
+    movs = emit(&code, UINT32_C(0xe1b0f00e)); /* MOVS pc, lr. */
+    (void)emit(&code, UINT32_C(0xef000000));
+    (void)emit(&code, UINT32_C(0xe10f0000)); /* MRS r0, CPSR. */
+    load_fixture(instance, image);
+    run_to(instance, movs);
+    REQUIRE(machine_advance(instance, 2U, NULL, NULL, &stop) ==
+                    MACHINE_STATUS_BUDGET &&
+                stop.cpu_address == movs + 12U,
+            "MOVS returns to the old mode's link address");
+    REQUIRE(reg(instance, 0U) == rows[index].saved,
+            "MOVS restores flags, masks and mode");
+    REQUIRE(reg(instance, 13U) == (user ? 0U : 0x51U) &&
+                reg(instance, 14U) == (user ? 0U : 0x52U) &&
+                reg(instance, 8U) == (to == 0x11U ? 0x18U : 0U),
+            "MOVS shows the destination mode's registers");
+  }
+}
+
+static void test_saved_status_banks(void) {
+  machine *instance;
+  uint8_t *image;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  test_saved_status_values(instance, image);
+  test_unwritten_saved_status(instance, image);
+  test_saved_status_restores(instance, image);
   free(image);
   machine_destroy(instance);
 }
@@ -4461,6 +4984,8 @@ int main(int argc, char **argv) {
   test_line_counter();
   test_kernel_handoff();
   test_mode_switch_path();
+  test_processor_modes();
+  test_saved_status_banks();
   test_byte_store_to_rom_is_read_only();
   test_condition_field();
   test_data_processing();
