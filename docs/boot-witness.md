@@ -361,8 +361,8 @@ The model has these open limits:
 - Reads of the high part of the low overlay are refused. In the SVF range only
   the SPORT accesses above and the two refresh reads are accepted.
 - Supplied-firmware traces continue past operator task creation and the
-  operator task's first software interrupt to the return from the RAM device
-  creation, and stop on a word write to a device address the machine does not
+  operator task's first software interrupt to a user-mode fetch of the address
+  where the RAM device creation returns, and stop on a word write to a device address the machine does not
   map. That shows the addresses were reached, not that the kernel handler, the
   operator task or the RAM driver works or that any device matches a board.
 - The store that triggers the remap is discarded.
@@ -637,11 +637,12 @@ kernel handler works or did the right thing.
 
 A `ram-device-return` line reports the first fetch of `0x000210f0` that meets
 all four conditions: a successful DRAM fetch, in user mode, after `swi-return`,
-whose previous fetch was in supervisor mode. The last condition makes the line
-mean a return and not a branch or fall-through that reaches the address. The
-address comes from static reading of where the RAM device's `CreateItem`
-software interrupt returns. The line shows that the call returned. It does not
-show that it returned a valid item or that a driver works.
+whose previous fetch was in supervisor mode. The address comes from static
+reading of where the RAM device's `CreateItem` software interrupt returns. The
+line shows a user-mode fetch of that address straight after supervisor mode. It
+does not show that this call returned: any other return from supervisor mode to
+the address, or an `MSR` to user mode in the instruction before it, meets the
+same conditions. Nor does it show a valid item or a working driver.
 
 The first-stop tick is the zero-based attempted instruction where a guest
 fault occurs. `guest-work attempted` is the total attempt count, including a

@@ -196,10 +196,10 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
                  " mode=%02" PRIx32 "\n",
                  event->tick, event->address, event->mode);
   }
-  /* last_fetch_mode still holds the previous fetch here. Requiring it to be a
-     supervisor fetch makes the line mean a return, not a branch or a
-     fall-through that reaches the address. It does not show what the returned
-     value was. */
+  /* last_fetch_mode still holds the previous fetch here. The line means a
+     user-mode fetch of the address straight after supervisor mode, no more: it
+     does not show which call, if any, returned there, or with what value. A
+     supervisor MSR that falls through into user mode meets it too. */
   if (swi_return_before && !state->ram_return_seen &&
       event->mode == TRACE_USER_MODE &&
       state->last_fetch_mode == TRACE_SUPERVISOR_MODE &&
