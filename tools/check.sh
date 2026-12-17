@@ -251,6 +251,7 @@ expect_refusal() {
 # check_transcript EXPECTED ACTUAL. Transcripts are public, so their private
 # records carry an authored prefix that tracer output never has.
 check_transcript() {
+  ! grep -q '^authored ' "$2" || return 1
   sed 's/^private-/authored private-/' "$2" | cmp "$1" -
 }
 
@@ -348,6 +349,14 @@ trace_smoke() {
   if check_transcript "$task_dir/altered.txt" "$task_dir/config-stop.out" \
     > /dev/null; then
     echo "transcript control: an altered transcript passed" >&2
+    exit 1
+  fi
+  # Output that carries the authored prefix itself matches nothing.
+  sed 's/^private-/authored private-/' "$task_dir/config-stop.out" \
+    > "$task_dir/prefixed.out"
+  if check_transcript tests/transcripts/config-stop.txt \
+    "$task_dir/prefixed.out" > /dev/null; then
+    echo "transcript control: output with an authored prefix passed" >&2
     exit 1
   fi
   echo "transcript control: pass"
