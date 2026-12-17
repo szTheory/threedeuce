@@ -1,6 +1,12 @@
 #!/bin/sh
-# Build the preview core and the authored diagnostic into ignored .local/try and
-# start RetroArch with them. Extra arguments go to RetroArch. No firmware.
+# Build the preview core and start RetroArch with it. Extra arguments go to
+# RetroArch.
+#
+# Without --stock the content is the authored diagnostic and no .env is read.
+# With --stock it is the firmware image named by THREEDEUCE_FZ1_IMAGE in the
+# ignored .env file or the shell, and the launch takes one of the runs granted
+# by tools/stock-allowance. --stock --owner is for a person at the keyboard and
+# takes no run.
 set -eu
 caller=$(pwd)
 # Follow links to this file, so a symlink to it still finds the sources.
@@ -12,6 +18,41 @@ while [ -L "$self" ]; do
     *) self=$(dirname -- "$self")/$link ;;
   esac
 done
+
+usage() {
+  echo "Usage: tools/try-preview.sh [--stock [--owner]] [RetroArch argument...]"
+  echo "--owner is for a person at the keyboard; it takes no recorded run."
+}
+
+stock=
+owner=
+case "${1:-}" in
+  --stock)
+    # Run once more under the .env loader.
+    shift
+    exec "$(dirname -- "$self")/with-env.sh" \
+      "$(dirname -- "$self")/$(basename -- "$self")" --stock-loaded "$@"
+    ;;
+  --stock-loaded)
+    stock=yes
+    shift
+    case "${1:-}" in
+      --owner)
+        owner=yes
+        shift
+        ;;
+      --help)
+        usage
+        exit 0
+        ;;
+    esac
+    ;;
+  --owner)
+    usage >&2
+    exit 2
+    ;;
+  *) unset THREEDEUCE_PREVIEW_STOCK ;;
+esac
 # An exported CDPATH would print the directory, or pick another one.
 CDPATH='' cd -- "$(dirname -- "$self")/.."
 
@@ -59,6 +100,33 @@ fi
 root=$(pwd -P)
 core=$root/.local/try/threedeuce_libretro.$extension
 content=$root/.local/try/threedeuce-diagnostic.td3diag
+
+if [ -n "$stock" ]; then
+  # The messages never name the path.
+  image_refused() {
+    echo "THREEDEUCE_FZ1_IMAGE $1" >&2
+    exit 2
+  }
+  image=${THREEDEUCE_FZ1_IMAGE:-}
+  [ -n "$image" ] ||
+    image_refused 'is not set; set it in .env (see .env.example).'
+  case "$image" in
+    /*) ;;
+    *) image=$root/$image ;;
+  esac
+  [ -f "$image" ] && [ -r "$image" ] ||
+    image_refused 'does not name a readable file.'
+  size=$(wc -c < "$image" | tr -d ' ')
+  [ "$size" = 1048576 ] || image_refused 'does not name a 1 MiB file.'
+  # Everything written from here is private.
+  umask 077
+  if [ -z "$owner" ]; then
+    # shellcheck source=tools/stock-slot.sh
+    . tools/stock-slot.sh
+    stock_check src tools fixtures third_party
+  fi
+fi
+
 mkdir -p .local/try
 # Compiler messages carry full paths, so they go to the log.
 log=.local/try/build.log
@@ -69,10 +137,69 @@ build_failed() {
 "${CC:-clang}" -std=c11 -O2 -fPIC -fvisibility=hidden -shared \
   src/machine.c src/libretro_preview.c -o "$core" > "$log" 2>&1 ||
   build_failed 'The preview core did not build.'
-tools/check.sh --write-play-fixture "$content" >> "$log" 2>&1 ||
-  build_failed 'The authored diagnostic was not written.'
 
-echo "Starting the authored preview. Hold RetroPad A (keyboard X by default) to turn the mark red with a short sound."
-# Relative paths among the extra arguments mean what they meant to the caller.
+if [ -z "$stock" ]; then
+  tools/check.sh --write-play-fixture "$content" >> "$log" 2>&1 ||
+    build_failed 'The authored diagnostic was not written.'
+
+  echo "Starting the authored preview. Hold RetroPad A (keyboard X by default) to turn the mark red with a short sound."
+  # Relative paths among the extra arguments mean what they meant to the caller.
+  cd "$caller"
+  exec "$program" "$@" -L "$core" "$content"
+fi
+
+copy=$root/.local/try/stock.td3diag
+config=$root/.local/try/stock.cfg
+run_log=$root/.local/try/stock.log
+run=
+child=
+if [ -z "$owner" ]; then
+  stock_reserve < "$image"
+  run=$root/$stock_slot
+fi
+
+# However the script ends, the image copy goes and the slot gets its status.
+# shellcheck disable=SC2329
+finish() {
+  status=$?
+  rm -f "$copy" 2> /dev/null || :
+  if [ -n "$run" ]; then
+    printf 'status=%s\n' "$status" >> "$run/record"
+    cp "$run_log" "$run/stock.log" 2> /dev/null || :
+  fi
+}
+# A background child ignores INT in a script, so it is sent TERM.
+# shellcheck disable=SC2329
+stop() {
+  if [ -n "$child" ]; then
+    kill "$child" 2> /dev/null || :
+    wait "$child" 2> /dev/null || :
+  fi
+  exit "$1"
+}
+trap finish EXIT
+trap 'stop 129' HUP
+trap 'stop 130' INT
+trap 'stop 143' TERM
+
+# A log left by an earlier run must not pass for this one.
+rm -f "$copy" "$run_log" 2> /dev/null || :
+if ! cp "$image" "$copy" 2> /dev/null || ! chmod 600 "$copy" 2> /dev/null; then
+  echo 'The image could not be copied into .local/try.' >&2
+  exit 1
+fi
+# No settings or history are saved, and an unfocused window keeps running.
+printf '%s = "false"\n' config_save_on_exit history_list_enable \
+  pause_nonactive content_runtime_log content_runtime_log_aggregate \
+  log_to_file savestate_auto_save > "$config"
+
+echo "Starting the stock preview. Close RetroArch to end it."
+export THREEDEUCE_PREVIEW_STOCK=1
 cd "$caller"
-exec "$program" "$@" -L "$core" "$content"
+"$program" --verbose --appendconfig "$config" "$@" -L "$core" "$copy" > "$run_log" 2>&1 &
+child=$!
+result=0
+wait "$child" || result=$?
+child=
+echo "RetroArch ended with status $result; its output is in .local/try/stock.log."
+exit "$result"

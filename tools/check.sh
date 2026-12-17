@@ -568,7 +568,7 @@ try_preview_control() {
   if [ "$(grep -cE '^[[:space:]]*(exec )?"\$THREEDEUCE_TEST_STUB" "\$program" ' \
     "$try_copy")" != 2 ] ||
     grep -qE '^[[:space:]]*(exec )?"\$\{?program' "$try_copy" ||
-    ! grep -qxF 'exec "$THREEDEUCE_TEST_STUB" "$program" "$@" -L "$core" "$content"' \
+    ! grep -qxF '  exec "$THREEDEUCE_TEST_STUB" "$program" "$@" -L "$core" "$content"' \
       "$try_copy" ||
     ! grep -qE '^[[:space:]]*"\$THREEDEUCE_TEST_STUB" "\$program" .* &$' \
       "$try_copy" ||
