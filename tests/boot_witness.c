@@ -5206,6 +5206,35 @@ static void require_word_stops(machine *instance, uint8_t *image,
   }
 }
 
+/* A byte store of 3 that must stop and leave the word at expected. A nonzero
+   seed is first stored at seed_address. The seed 5 and the byte differ under
+   overwrite, AND, OR and AND NOT. */
+#define BYTE_SEED 0x00000005U
+#define BYTE_ATTEMPT 0x00000003U
+
+static void require_byte_store_keeps(machine *instance, uint8_t *image,
+                                     uint32_t address, uint32_t seed_address,
+                                     uint32_t expected) {
+  guest_op ops[3];
+  size_t count = 0U;
+  machine_stop stop;
+  if (seed_address != 0U) {
+    ops[count++] = (guest_op){OP_STR, seed_address, BYTE_SEED};
+  }
+  ops[count++] = (guest_op){OP_LDR(4), 0x03000000U, 0U};
+  ops[count++] = (guest_op){OP_STRB, address, BYTE_ATTEMPT};
+  build_access_image(image, ops, count);
+  load_fixture(instance, image);
+  if (machine_advance(instance, 1U + 3U * count, NULL, NULL, &stop) !=
+          MACHINE_STATUS_DATA_UNMAPPED ||
+      stop.stage != MACHINE_STAGE_DATA_WRITE ||
+      reg(instance, 4U) != 0xe59ff000U ||
+      word_at(instance, address) != expected) {
+    (void)fprintf(stderr, "byte store address %08x\n", (unsigned)address);
+    REQUIRE(0, "a refused byte store stops and changes no word");
+  }
+}
+
 static void test_stored_refusals(machine *instance, uint8_t *image) {
   static const uint32_t neighbours[] = {
       0x0330001cU, 0x03300024U, 0x03400008U, 0x03400050U, 0x03400060U,
@@ -5236,8 +5265,16 @@ static void test_stored_refusals(machine *instance, uint8_t *image) {
     require_word_stops(instance, image,
                        (guest_op){OP_LDRB(4), added[index], 0U},
                        MACHINE_STAGE_DATA_READ);
-    require_word_stops(instance, image, (guest_op){OP_STRB, added[index], 0U},
-                       MACHINE_STAGE_DATA_WRITE);
+    /* The abort bits and Uncle words hold only zero, and the revision is
+       read only. None of them can be seeded. */
+    if (added[index] == 0x03300020U || added[index] == 0x0340c004U) {
+      require_byte_store_keeps(instance, image, added[index], 0U, 0U);
+    } else if (added[index] == 0x03400000U) {
+      require_byte_store_keeps(instance, image, added[index], 0U, 0x02020000U);
+    } else {
+      require_byte_store_keeps(instance, image, added[index], added[index],
+                               BYTE_SEED);
+    }
   }
 }
 
@@ -5390,8 +5427,8 @@ static void test_set_clear_refusals(machine *instance, uint8_t *image) {
       require_word_stops(instance, image,
                          (guest_op){OP_LDRB(4), address, 0U},
                          MACHINE_STAGE_DATA_READ);
-      require_word_stops(instance, image, (guest_op){OP_STRB, address, 0U},
-                         MACHINE_STAGE_DATA_WRITE);
+      require_byte_store_keeps(instance, image, address,
+                               set_clear_pairs[bank][0], BYTE_SEED);
     }
   }
 }
