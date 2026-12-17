@@ -47,6 +47,19 @@
 #define MACHINE_CLIO_ADBIO_PINS UINT32_C(0x00000003)
 #define MACHINE_CLIO_ADBIO_DIRS UINT32_C(0x00000030)
 #define MACHINE_CLIO_ADBCTL UINT32_C(0x03400088)
+#define MACHINE_CLIO_HDELAY UINT32_C(0x03400080)
+#define MACHINE_CLIO_HDELAY_FIELDS UINT32_C(0x000000ff)
+/* Byte-wide NVRAM: one byte in each word of the window. */
+#define MACHINE_NVRAM_BASE UINT32_C(0x03140000)
+#define MACHINE_NVRAM_SIZE UINT32_C(32768)
+/* SPORT page operations. Each word of a range selects one VRAM page. */
+#define MACHINE_SPORT_LATCH UINT32_C(0x03200000)
+#define MACHINE_SPORT_COLOR UINT32_C(0x03202000)
+#define MACHINE_SPORT_FLASH UINT32_C(0x03204000)
+#define MACHINE_SPORT_PAGE_SIZE UINT32_C(2048)
+#define MACHINE_SPORT_PAGES UINT32_C(512)
+/* Only the whole-word store mask is modeled. */
+#define MACHINE_SPORT_MASK UINT32_C(0xffffffff)
 #define MACHINE_XBUS_SELECT UINT32_C(0x03400500)
 #define MACHINE_XBUS_POLL UINT32_C(0x03400540)
 #define MACHINE_XBUS_COMMAND UINT32_C(0x03400580)
@@ -97,6 +110,13 @@ struct machine {
   uint32_t madam_msysbits;
   uint32_t madam_sltime;
   uint32_t madam_mctl;
+  /* Volatile. There is no persistence or save-memory export. */
+  uint8_t nvram[MACHINE_NVRAM_SIZE];
+  /* A copy of one VRAM page, taken when it was latched. */
+  uint8_t sport_latch[MACHINE_SPORT_PAGE_SIZE];
+  int sport_latched;
+  uint32_t sport_color;
+  int sport_color_written;
   uint16_t dsp_nmem[512];
   uint16_t dsp_ei[128];
   uint64_t dsp_samples;
@@ -268,6 +288,11 @@ static void reset_device_state(machine *instance) {
   instance->madam_msysbits = MACHINE_MADAM_MSYSBITS_RESET;
   instance->madam_sltime = MACHINE_MADAM_SLTIME_FIELDS;
   instance->madam_mctl = UINT32_C(0);
+  (void)memset(instance->nvram, 0, sizeof(instance->nvram));
+  (void)memset(instance->sport_latch, 0, sizeof(instance->sport_latch));
+  instance->sport_latched = 0;
+  instance->sport_color = UINT32_C(0);
+  instance->sport_color_written = 0;
   (void)memset(instance->dsp_nmem, 0, sizeof(instance->dsp_nmem));
   (void)memset(instance->dsp_ei, 0, sizeof(instance->dsp_ei));
   instance->dsp_samples = UINT64_C(0);
@@ -375,6 +400,27 @@ static uint32_t video_line(uint64_t ticks) {
               : UINT32_C(0));
 }
 
+/* One NVRAM byte per word. The range is checked before the subtraction is
+   used as an index. */
+static int nvram_index(uint32_t address, uint32_t *out_index) {
+  if (!contained_word(address, MACHINE_NVRAM_BASE,
+                      MACHINE_NVRAM_SIZE * UINT32_C(4))) {
+    return 0;
+  }
+  *out_index = (address - MACHINE_NVRAM_BASE) >> 2U;
+  return 1;
+}
+
+/* The VRAM offset of the page that an aligned address selects in one SPORT
+   range. The pages cover the fitted VRAM whatever MSYSBits says. */
+static int sport_page(uint32_t address, uint32_t base, uint32_t *out_offset) {
+  if (!contained_word(address, base, MACHINE_SPORT_PAGES * UINT32_C(4))) {
+    return 0;
+  }
+  *out_offset = ((address - base) >> 2U) * MACHINE_SPORT_PAGE_SIZE;
+  return 1;
+}
+
 static machine_status read_word_at(const machine *instance, uint32_t address,
                                    uint32_t *out_value) {
   uint32_t offset;
@@ -403,6 +449,10 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
   if (contained_word(address, MACHINE_ROM_BASE, instance->firmware_extent)) {
     offset = address - MACHINE_ROM_BASE;
     *out_value = assemble_be32(&instance->firmware[(size_t)offset]);
+    return MACHINE_STATUS_OK;
+  }
+  if (nvram_index(address, &offset)) {
+    *out_value = (uint32_t)instance->nvram[(size_t)offset];
     return MACHINE_STATUS_OK;
   }
   if (address >= MACHINE_DSP_N_BASE &&
@@ -491,6 +541,7 @@ static machine_status write_word_at(machine *instance, uint32_t address,
                                     void *observer_context, uint64_t tick,
                                     uint32_t instruction_address) {
   ram_location ram;
+  uint32_t offset = UINT32_C(0);
   if (!aligned_word(address)) {
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_UNALIGNED,
@@ -503,6 +554,51 @@ static machine_status write_word_at(machine *instance, uint32_t address,
       disassemble_be32(&instance->dram[(size_t)ram.offset], value);
     } else if (ram.region == RAM_VRAM) {
       disassemble_be32(&instance->vram[(size_t)ram.offset], value);
+    }
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (nvram_index(address, &offset)) {
+    instance->nvram[(size_t)offset] = (uint8_t)value;
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  /* The horizontal delay has no modeled effect. */
+  if (address == MACHINE_CLIO_HDELAY &&
+      (value & ~MACHINE_CLIO_HDELAY_FIELDS) == 0U) {
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (value == MACHINE_SPORT_MASK && instance->sport_latched &&
+      sport_page(address, MACHINE_SPORT_LATCH, &offset)) {
+    (void)memcpy(&instance->vram[(size_t)offset], instance->sport_latch,
+                 sizeof(instance->sport_latch));
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (address == MACHINE_SPORT_COLOR) {
+    instance->sport_color = value;
+    instance->sport_color_written = 1;
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  if (value == MACHINE_SPORT_MASK && instance->sport_color_written &&
+      sport_page(address, MACHINE_SPORT_FLASH, &offset)) {
+    uint32_t word;
+    for (word = UINT32_C(0); word < MACHINE_SPORT_PAGE_SIZE;
+         word += UINT32_C(4)) {
+      disassemble_be32(&instance->vram[(size_t)(offset + word)],
+                       instance->sport_color);
     }
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
@@ -576,7 +672,6 @@ static machine_status write_word_at(machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_MADAM_PBUS_LENGTH) {
-    uint32_t offset = UINT32_C(0);
     instance->pbus_length = value;
     instance->pbus_armed = value == UINT32_C(4) &&
                            instance->pbus_destination_written != 0 &&
@@ -1354,10 +1449,20 @@ static machine_status execute_single_transfer(
   address = pre != 0U ? indexed : base;
   *out_stage = load != 0U ? MACHINE_STAGE_DATA_READ : MACHINE_STAGE_DATA_WRITE;
   if (load != 0U) {
+    uint32_t page = UINT32_C(0);
     if (byte != 0U) {
       uint8_t byte_value = UINT8_C(0);
       access_status = read_byte_at(instance, address, &byte_value);
       value = (uint32_t)byte_value;
+    } else if (aligned_word(address) &&
+               sport_page(address, MACHINE_SPORT_LATCH, &page)) {
+      /* A page load changes the latch, so only this path performs it. Fetch,
+         block load and inspection refuse the range. The latch holds the data
+         as it was now, which is an assumption. */
+      (void)memcpy(instance->sport_latch, &instance->vram[(size_t)page],
+                   sizeof(instance->sport_latch));
+      instance->sport_latched = 1;
+      access_status = MACHINE_STATUS_OK;
     } else {
       access_status = read_word_at(instance, address, &value);
     }
@@ -1415,17 +1520,22 @@ static machine_status execute_single_transfer(
 }
 
 /* A block store word is acceptable when it lands in RAM under the mapping in
-   force when it would be written, or in the low window that the first such
-   word remaps. Everything else is refused, device registers included. */
+   force when it would be written, in the low window that the first such word
+   remaps, or in NVRAM. Everything else is refused, device registers
+   included. */
 static machine_status classify_block_store(const machine *instance,
                                            uint32_t address,
                                            machine_mapping *mapping) {
+  uint32_t index = UINT32_C(0);
   if (cpu_ram(instance, *mapping, address).region != RAM_NONE) {
     return MACHINE_STATUS_OK;
   }
   if (*mapping == MACHINE_MAPPING_LOW_ROM &&
       contained_word(address, UINT32_C(0), MACHINE_FZ1_ROM_SIZE)) {
     *mapping = MACHINE_MAPPING_LOW_DRAM;
+    return MACHINE_STATUS_OK;
+  }
+  if (nvram_index(address, &index)) {
     return MACHINE_STATUS_OK;
   }
   if (contained_word(address, MACHINE_ROM_BASE, instance->firmware_extent)) {
