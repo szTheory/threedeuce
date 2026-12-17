@@ -29,13 +29,15 @@ int main(int argc, char **argv) {
   FILE *file;
   clock_t start;
   double cpu_seconds;
+  size_t length;
   int field;
 
   if (argc != 2 || (file = fopen(argv[1], "rb")) == NULL) {
     return EXIT_FAILURE;
   }
-  if (fread(image, 1, sizeof(image), file) != sizeof(image) ||
-      fclose(file) != 0 || machine_create(&instance) != MACHINE_STATUS_OK ||
+  length = fread(image, 1, sizeof(image), file);
+  if (fclose(file) != 0 || length != sizeof(image) ||
+      machine_create(&instance) != MACHINE_STATUS_OK ||
       machine_load_firmware(instance, image, sizeof(image)) !=
           MACHINE_STATUS_OK) {
     return EXIT_FAILURE;

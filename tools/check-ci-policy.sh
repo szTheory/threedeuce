@@ -30,16 +30,24 @@ violations() {
 
 controls=$(mktemp -d "${TMPDIR:-/tmp}/threedeuce-ci-policy.XXXXXX")
 trap 'rm -rf "$controls"' EXIT HUP INT TERM
-mkdir "$controls/pr" "$controls/call" "$controls/publish" "$controls/empty"
-printf 'on: pull_request\njobs: {a: {uses: ./.github/workflows/platforms.yml}}\n' >"$controls/call/a.yml"
-printf 'on: pull_request\njobs: {a: {runs-on: macos-15}}\n' >"$controls/pr/a.yml"
-printf 'on: push\njobs: {a: {steps: [{run: gh release create v1}]}}\n' >"$controls/publish/a.yml"
-for planted in pr call publish empty; do
-  if [ -z "$(violations "$controls/$planted")" ]; then
-    echo "CI policy control passed a planted failure: $planted" >&2
+# Each planted file breaks exactly one rule, and the finding must name it.
+plant() {
+  mkdir "$controls/$1"
+  [ -z "$2" ] || printf '%b' "$2" >"$controls/$1/a.yml"
+  if ! violations "$controls/$1" | grep -q "$3"; then
+    echo "CI policy control passed a planted failure: $1" >&2
     exit 1
   fi
-done
+}
+release='jobs:\n  a:\n    steps:\n      - run: gh release create v1\n'
+gate='      - run: tools/check.sh\n'
+call='  p:\n    uses: ./.github/workflows/platforms.yml\n  b:\n    needs: platforms\n'
+plant mac 'on: pull_request\njobs: {a: {runs-on: macos-15}}\n' 'pull-request workflow'
+plant windows 'on: pull_request\njobs: {a: {runs-on: windows-2025}}\n' 'pull-request workflow'
+plant call 'on: pull_request\njobs: {a: {uses: ./.github/workflows/platforms.yml}}\n' 'pull-request workflow'
+plant no-platforms "on: push\n$release$gate" 'platform gate'
+plant no-linux "on: push\n$release$call" 'Linux gate'
+plant empty '' 'no workflows found'
 
 found=$(violations .github/workflows)
 if [ -n "$found" ]; then
