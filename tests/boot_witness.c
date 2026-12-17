@@ -1579,7 +1579,8 @@ typedef enum kernel_variant {
   KERNEL_CREATE_SKIP,
   KERNEL_CREATE_LOOP,
   KERNEL_C_AWAY,
-  KERNEL_C_BOUNDS
+  KERNEL_C_BOUNDS,
+  KERNEL_OPERATOR
 } kernel_variant;
 
 typedef struct kernel_patch {
@@ -1832,6 +1833,29 @@ static void build_kernel_image(uint8_t *image, kernel_variant variant) {
     };
     patch_kernel(image, patches, COUNT_OF(patches));
   }
+  if (variant == KERNEL_OPERATOR) {
+    /* A supervisor visit of the operator entry, then a fence write, the user
+       bank load and the return into user mode. Only the loaded user r14
+       leads from the second visit to the operator code. */
+    static const kernel_patch patches[] = {
+        {0x00010100U, 0xe59ff000U}, /* LDR pc, [pc]. */
+        {0x00010108U, 0x00011928U},
+        {0x00011928U, 0xe3a02633U}, /* MOV r2, #0x03300000. */
+        {0x0001192cU, 0xe5822218U}, /* STR r2, [r2, #0x218]. */
+        {0x00011930U, 0xeb0039b2U}, /* BL 0x00020000. */
+        {0x00011934U, 0xe3a01010U}, /* MOV r1, #0x10. */
+        {0x00011938U, 0xe169f001U}, /* MSR SPSR, r1. */
+        {0x0001193cU, 0xe3a02a12U}, /* MOV r2, #0x12000. */
+        {0x00011940U, 0xe3a0e802U}, /* MOV lr, #0x20000. */
+        {0x00011944U, 0xe8d27fffU}, /* LDMIA r2, {r0-r14}^. */
+        {0x00011948U, 0xe1a00000U}, /* MOV r0, r0. */
+        {0x0001194cU, 0xe1b0f00eU}, /* MOVS pc, lr. */
+        {0x00012038U, 0x00020100U}, /* The user r14 slot. */
+        {0x00020000U, 0xe1a0f00eU}, /* MOV pc, lr. */
+        {0x00020100U, 0xef000000U}, /* SWI. */
+    };
+    patch_kernel(image, patches, COUNT_OF(patches));
+  }
   put_be32(image, 0xc0U, UINT32_C(0xe1a00000)); /* MOV r0, r0. */
   put_be32(image, 0xc4U, header_exit);
   put_be32(image, 0xc8U, UINT32_C(0x0001000c));
@@ -1897,6 +1921,32 @@ static void test_kernel_create_path(void) {
                   MACHINE_STATUS_OK &&
               value == 0U,
           "the abort bits word stores zero and reads back");
+  free(image);
+  machine_destroy(instance);
+}
+
+static void test_operator_path(void) {
+  machine *instance;
+  uint8_t *image;
+  machine_stop stop;
+  uint32_t value = 0U;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  build_kernel_image(image, KERNEL_OPERATOR);
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 10000U, NULL, NULL, &stop) ==
+                  MACHINE_STATUS_UNSUPPORTED &&
+              stop.stage == MACHINE_STAGE_DECODE && stop.tick == 8017U &&
+              stop.cpu_address == UINT32_C(0x00020100),
+          "the operator guest reaches the operator code");
+  REQUIRE(reg(instance, 14U) == UINT32_C(0x00020100) && reg(instance, 2U) == 0U,
+          "the operator guest runs on the loaded user registers");
+  REQUIRE(machine_inspect_word(instance, UINT32_C(0x03300218), &value) ==
+                  MACHINE_STATUS_OK &&
+              value == UINT32_C(0x03300000),
+          "the fence word reads back the stored word");
   free(image);
   machine_destroy(instance);
 }
@@ -5861,6 +5911,10 @@ int main(int argc, char **argv) {
     return export_kernel_fixture(argv[2], KERNEL_C_AWAY) ? EXIT_SUCCESS
                                                          : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-kernel-operator") == 0) {
+    return export_kernel_fixture(argv[2], KERNEL_OPERATOR) ? EXIT_SUCCESS
+                                                           : EXIT_FAILURE;
+  }
   if (argc == 3 && strcmp(argv[1], "--write-kernel-c-bounds") == 0) {
     return export_kernel_fixture(argv[2], KERNEL_C_BOUNDS) ? EXIT_SUCCESS
                                                            : EXIT_FAILURE;
@@ -5885,6 +5939,7 @@ int main(int argc, char **argv) {
                   "--write-kernel-create-skip PATH|"
                   "--write-kernel-create-loop PATH|"
                   "--write-kernel-c-away PATH|--write-kernel-c-bounds PATH|"
+                  "--write-kernel-operator PATH|"
                   "--write-fault-read PATH|"
                   "--write-fault-byte PATH|--write-fault-block PATH]\n");
     return EXIT_FAILURE;
@@ -5936,6 +5991,7 @@ int main(int argc, char **argv) {
   test_kernel_handoff();
   test_mode_switch_path();
   test_kernel_create_path();
+  test_operator_path();
   test_processor_modes();
   test_saved_status_banks();
   test_aligned_pc_writes();

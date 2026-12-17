@@ -99,7 +99,7 @@ trace_smoke() {
   "$task_dir/boot_witness" --write-fault-block "$task_dir/fault-block.bin"
   for variant in entry other bypass vram rom twice calls skip skip-first \
     skip-second stale return modes c-skip c-loop c-away c-bounds create \
-    create-skip create-loop; do
+    create-skip create-loop operator; do
     "$task_dir/boot_witness" "--write-kernel-$variant" \
       "$task_dir/kernel-$variant.bin"
   done
@@ -116,9 +116,9 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=16327 address=00010000' \
-    'kernel-entry tick=16331 address=00010010' \
-    'kernel-c-entry tick=17937 address=00011928' \
+    'kernel-image tick=16327 address=00010000 mode=13' \
+    'kernel-entry tick=16331 address=00010010 mode=13' \
+    'kernel-c-entry tick=17937 address=00011928 mode=13' \
     'first-stop reason=fetch-unmapped stage=fetch tick=786375 address=00300000' \
     'guest-work attempted=786376' > "$task_dir/positive.expected"
   cmp "$task_dir/positive.expected" "$task_dir/positive.out"
@@ -264,8 +264,8 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7954 address=00010000' \
-    'kernel-entry tick=7958 address=00010100' \
+    'kernel-image tick=7954 address=00010000 mode=13' \
+    'kernel-entry tick=7958 address=00010100 mode=13' \
     'first-stop reason=unsupported stage=decode tick=7958 address=00010100' \
     'guest-work attempted=7959' > "$task_dir/kernel-entry.expected"
   cmp "$task_dir/kernel-entry.expected" "$task_dir/kernel-entry.out"
@@ -280,8 +280,8 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7954 address=00010000' \
-    'kernel-entry tick=7958 address=00010120' \
+    'kernel-image tick=7954 address=00010000 mode=13' \
+    'kernel-entry tick=7958 address=00010120 mode=13' \
     'first-stop reason=unsupported stage=decode tick=7958 address=00010120' \
     'guest-work attempted=7959' > "$task_dir/kernel-other.expected"
   cmp "$task_dir/kernel-other.expected" "$task_dir/kernel-other.out"
@@ -306,7 +306,7 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7954 address=00010000' \
+    'kernel-image tick=7954 address=00010000 mode=13' \
     'first-stop reason=unsupported stage=decode tick=7958 address=00200000' \
     'guest-work attempted=7959' > "$task_dir/kernel-vram.expected"
   cmp "$task_dir/kernel-vram.expected" "$task_dir/kernel-vram.out"
@@ -328,7 +328,7 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7961 address=00010000' \
+    'kernel-image tick=7961 address=00010000 mode=13' \
     'first-stop reason=unsupported stage=decode tick=7966 address=00010100' \
     'guest-work attempted=7967' > "$task_dir/kernel-return.expected"
   cmp "$task_dir/kernel-return.expected" "$task_dir/kernel-return.out"
@@ -342,8 +342,8 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7954 address=00010000' \
-    'kernel-entry tick=7958 address=00010100' \
+    'kernel-image tick=7954 address=00010000 mode=13' \
+    'kernel-entry tick=7958 address=00010100 mode=13' \
     'first-stop reason=budget stage=budget tick=10000000 address=00010004' \
     'guest-work attempted=10000000' > "$task_dir/kernel-twice.expected"
   cmp "$task_dir/kernel-twice.expected" "$task_dir/kernel-twice.out"
@@ -357,8 +357,8 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7967 address=00010000' \
-    'kernel-entry tick=7974 address=00010100' \
+    'kernel-image tick=7967 address=00010000 mode=13' \
+    'kernel-entry tick=7974 address=00010100 mode=13' \
     'first-stop reason=unsupported stage=decode tick=7974 address=00010100' \
     'guest-work attempted=7975' > "$task_dir/kernel-calls.expected"
   cmp "$task_dir/kernel-calls.expected" "$task_dir/kernel-calls.out"
@@ -369,7 +369,7 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7961 address=00010000' \
+    'kernel-image tick=7961 address=00010000 mode=13' \
     'first-stop reason=unsupported stage=decode tick=7964 address=00010100' \
     'guest-work attempted=7965' > "$task_dir/kernel-skip.expected"
   cmp "$task_dir/kernel-skip.expected" "$task_dir/kernel-skip.out"
@@ -380,7 +380,7 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7958 address=00010000' \
+    'kernel-image tick=7958 address=00010000 mode=13' \
     'first-stop reason=unsupported stage=decode tick=7961 address=00010100' \
     'guest-work attempted=7962' > "$task_dir/kernel-skip-first.expected"
   cmp "$task_dir/kernel-skip-first.expected" "$task_dir/kernel-skip-first.out"
@@ -391,7 +391,7 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7958 address=00010000' \
+    'kernel-image tick=7958 address=00010000 mode=13' \
     'first-stop reason=unsupported stage=decode tick=7961 address=00010100' \
     'guest-work attempted=7962' > "$task_dir/kernel-skip-second.expected"
   cmp "$task_dir/kernel-skip-second.expected" "$task_dir/kernel-skip-second.out"
@@ -403,7 +403,7 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7970 address=00010000' \
+    'kernel-image tick=7970 address=00010000 mode=13' \
     'first-stop reason=unsupported stage=decode tick=7978 address=00010100' \
     'guest-work attempted=7979' > "$task_dir/kernel-stale.expected"
   cmp "$task_dir/kernel-stale.expected" "$task_dir/kernel-stale.out"
@@ -417,9 +417,9 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7985 address=00010000' \
-    'kernel-entry tick=7989 address=00010100' \
-    'kernel-c-entry tick=7997 address=00011928' \
+    'kernel-image tick=7985 address=00010000 mode=13' \
+    'kernel-entry tick=7989 address=00010100 mode=13' \
+    'kernel-c-entry tick=7997 address=00011928 mode=13' \
     'first-stop reason=unsupported stage=decode tick=7997 address=00011928' \
     'guest-work attempted=7998' > "$task_dir/kernel-modes.expected"
   cmp "$task_dir/kernel-modes.expected" "$task_dir/kernel-modes.out"
@@ -433,7 +433,7 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7967 address=00010000' \
+    'kernel-image tick=7967 address=00010000 mode=13' \
     'first-stop reason=unsupported stage=decode tick=7971 address=00011928' \
     'guest-work attempted=7972' > "$task_dir/kernel-c-skip.expected"
   cmp "$task_dir/kernel-c-skip.expected" "$task_dir/kernel-c-skip.out"
@@ -444,9 +444,9 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7964 address=00010000' \
-    'kernel-entry tick=7968 address=00010100' \
-    'kernel-c-entry tick=7969 address=00011928' \
+    'kernel-image tick=7964 address=00010000 mode=13' \
+    'kernel-entry tick=7968 address=00010100 mode=13' \
+    'kernel-c-entry tick=7969 address=00011928 mode=13' \
     'private-branch tick=7970 from=00011928 to=00011928' \
     'first-stop reason=budget stage=budget tick=10000000 address=00011928' \
     'guest-work attempted=10000000' > "$task_dir/kernel-c-loop.expected"
@@ -461,9 +461,9 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7979 address=00010000' \
-    'kernel-entry tick=7983 address=00010100' \
-    'kernel-c-entry tick=7984 address=00011928' \
+    'kernel-image tick=7979 address=00010000 mode=13' \
+    'kernel-entry tick=7983 address=00010100 mode=13' \
+    'kernel-c-entry tick=7984 address=00011928 mode=13' \
     'private-branch tick=7989 from=00011904 to=0001192c' \
     'private-branch tick=7990 from=0001192c to=00011800' \
     'first-stop reason=unsupported stage=decode tick=7990 address=00011800' \
@@ -479,9 +479,9 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7982 address=00010000' \
-    'kernel-entry tick=7986 address=00010100' \
-    'kernel-c-entry tick=7987 address=00011928' \
+    'kernel-image tick=7982 address=00010000 mode=13' \
+    'kernel-entry tick=7986 address=00010100 mode=13' \
+    'kernel-c-entry tick=7987 address=00011928 mode=13' \
     'private-branch tick=7992 from=00011800 to=0001fffc' \
     'private-branch tick=7993 from=0001fffc to=00010200' \
     'first-stop reason=unsupported stage=decode tick=7993 address=00010200' \
@@ -497,15 +497,37 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7991 address=00010000' \
-    'kernel-entry tick=7995 address=00010100' \
-    'kernel-c-entry tick=7996 address=00011928' \
-    'operator-create tick=8005 address=00011858' \
+    'kernel-image tick=7991 address=00010000 mode=13' \
+    'kernel-entry tick=7995 address=00010100 mode=13' \
+    'kernel-c-entry tick=7996 address=00011928 mode=13' \
+    'operator-create tick=8005 address=00011858 mode=13' \
     'private-branch tick=8005 from=00011948 to=00011858' \
+    'private-instruction value=ef000000' \
     'first-stop reason=unsupported stage=decode tick=8005 address=00011858' \
     'guest-work attempted=8006' > "$task_dir/kernel-create.expected"
   cmp "$task_dir/kernel-create.expected" "$task_dir/kernel-create.out"
   cmp "$task_dir/kernel-create.expected" "$task_dir/kernel-create-repeat.out"
+
+  # The user bank load and the return into user mode. The supervisor visit of
+  # the operator entry prints nothing; the user visit and the code do.
+  "$task_dir/trace-firmware" "$task_dir/kernel-operator.bin" > "$task_dir/kernel-operator.out"
+  "$task_dir/trace-firmware" "$task_dir/kernel-operator.bin" > "$task_dir/kernel-operator-repeat.out"
+  printf '%s\n' \
+    'admission ok' \
+    'first-fetch tick=0 address=00000000 bus=ok' \
+    'permanent-rom-fetch tick=1 address=03000010' \
+    'low-remap tick=2 instruction=03000014 address=00000000' \
+    'post-remap-fetch tick=3 address=03000018' \
+    'kernel-image tick=8000 address=00010000 mode=13' \
+    'kernel-entry tick=8004 address=00010100 mode=13' \
+    'kernel-c-entry tick=8005 address=00011928 mode=13' \
+    'operator-entry tick=8016 address=00020000 mode=10' \
+    'operator-code tick=8017 address=00020100 mode=10' \
+    'private-instruction value=ef000000' \
+    'first-stop reason=unsupported stage=decode tick=8017 address=00020100' \
+    'guest-work attempted=8018' > "$task_dir/kernel-operator.expected"
+  cmp "$task_dir/kernel-operator.expected" "$task_dir/kernel-operator.out"
+  cmp "$task_dir/kernel-operator.expected" "$task_dir/kernel-operator-repeat.out"
 
   # One refused access each: the width is observed, and only a write keeps
   # its value, on a private line.
@@ -547,8 +569,8 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7964 address=00010000' \
-    'kernel-entry tick=7968 address=00010100' \
+    'kernel-image tick=7964 address=00010000 mode=13' \
+    'kernel-entry tick=7968 address=00010100 mode=13' \
     'first-stop reason=unsupported stage=decode tick=7969 address=00011858' \
     'guest-work attempted=7970' > "$task_dir/kernel-create-skip.expected"
   cmp "$task_dir/kernel-create-skip.expected" "$task_dir/kernel-create-skip.out"
@@ -559,10 +581,10 @@ trace_smoke() {
     'permanent-rom-fetch tick=1 address=03000010' \
     'low-remap tick=2 instruction=03000014 address=00000000' \
     'post-remap-fetch tick=3 address=03000018' \
-    'kernel-image tick=7967 address=00010000' \
-    'kernel-entry tick=7971 address=00010100' \
-    'kernel-c-entry tick=7972 address=00011928' \
-    'operator-create tick=7973 address=00011858' \
+    'kernel-image tick=7967 address=00010000 mode=13' \
+    'kernel-entry tick=7971 address=00010100 mode=13' \
+    'kernel-c-entry tick=7972 address=00011928 mode=13' \
+    'operator-create tick=7973 address=00011858 mode=13' \
     'private-branch tick=7973 from=00011928 to=00011858' \
     'private-branch tick=7974 from=00011858 to=00011858' \
     'first-stop reason=budget stage=budget tick=10000000 address=00011858' \
