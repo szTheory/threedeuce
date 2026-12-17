@@ -43,7 +43,12 @@ case "$set_of_programs" in
     ;;
 esac
 if [ ! -f "$program" ] || [ ! -x "$program" ]; then
-  echo "RetroArch was not found. Install RetroArch for macOS in an Applications folder, or set THREEDEUCE_RETROARCH to its program." >&2
+  if [ "$(uname -s)" = Darwin ]; then
+    remedy='Install RetroArch for macOS in an Applications folder, or set'
+  else
+    remedy='Set'
+  fi
+  echo "RetroArch was not found. $remedy THREEDEUCE_RETROARCH to its program." >&2
   exit 1
 fi
 

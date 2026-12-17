@@ -539,6 +539,7 @@ stock_allow() {
 # under the task directory.
 try_preview_control() {
   try_repo="$task_dir/try-repo"
+  try_os=$(uname -s)
   try_stub="$task_dir/try-stub"
   try_args="$task_dir/try-stub.args"
   try_root="$task_dir/try-system"
@@ -581,6 +582,11 @@ try_preview_control() {
   [ -e "$try_bin/RetroArch" ] || cp "$try_bin/retroarch" "$try_bin/RetroArch"
   cp "$try_bin/retroarch" "$try_bin/open"
   cp "$try_bin/retroarch" "$try_root/$try_app"
+  # The script asks uname which host it is on; the search cases answer for it.
+  # shellcheck disable=SC2016
+  printf '%s\n' '#!/bin/sh' 'echo "$THREEDEUCE_TEST_OS"' > "$try_bin/uname"
+  chmod +x "$try_bin/uname"
+  export THREEDEUCE_TEST_OS="$try_os"
   # The directory the launch cases run from, outside the copy.
   try_cwd="$task_dir/try caller"
   mkdir -p "$try_cwd"
@@ -603,7 +609,7 @@ try_preview_control() {
     exit 1
   }
 
-  if try_run "$task_dir/no-such-program" "$cc" ||
+  if THREEDEUCE_TEST_OS=Darwin try_run "$task_dir/no-such-program" "$cc" ||
     ! grep -q '^RetroArch was not found\.' "$try_log" ||
     grep -qF "${task_dir##*/}" "$try_log" || [ -e "$try_repo/.local" ]; then
     try_fail 'missing program'
@@ -679,6 +685,37 @@ try_preview_control() {
     "try links/absolute") > "$try_log" 2>&1 || [ ! -f "$try_args" ]; then
     try_fail 'symlink'
   fi
+
+  # try_refused OS PROGRAM MESSAGE NAME
+  try_refused() {
+    if THREEDEUCE_TEST_OS=$1 try_run "$2" "$cc" || [ -e "$try_args" ] ||
+      [ "$(cat "$try_log")" != "RetroArch was not found. $3" ]; then
+      try_fail "$4"
+    fi
+  }
+  mac_refusal='Install RetroArch for macOS in an Applications folder, or set THREEDEUCE_RETROARCH to its program.'
+  other_refusal='Set THREEDEUCE_RETROARCH to its program.'
+  # An override that cannot run is refused, with an installed one to fall to.
+  printf '%s\n' '#!/bin/sh' > "$try_cwd/not-executable"
+  try_refused Darwin not-executable "$mac_refusal" 'non-executable override'
+  try_refused Darwin "$try_bin" "$mac_refusal" 'directory override'
+  # Only macOS searches the Applications folders.
+  try_refused Linux '' "$other_refusal" 'search off macOS'
+
+  # try_found PROGRAM NAME: what the search selects with no override.
+  try_found() {
+    if ! THREEDEUCE_TEST_OS=Darwin try_run '' "$cc" ||
+      [ "$(head -n 1 "$try_args")" != "$1" ]; then
+      try_fail "$2"
+    fi
+  }
+  mkdir -p "$try_home$try_root/${try_app%/*}"
+  cp "$try_bin/retroarch" "$try_home$try_root/$try_app"
+  try_found "$try_root/$try_app" 'system Applications folder first'
+  chmod -x "$try_root/$try_app"
+  try_found "$try_home$try_root/$try_app" 'home Applications folder'
+  rm "$try_home$try_root/$try_app"
+  try_refused Darwin '' "$mac_refusal" 'nothing installed'
 
   # try_broken COMPILER MESSAGE: one line, with no path to this host.
   try_broken() {
