@@ -878,12 +878,37 @@ static int write_fixture(const char *path) {
   return written == PLAY_IMAGE_SIZE && close_status == 0;
 }
 
+static int write_stock_fixture(const char *path) {
+  stock_image_options options = stock_image_default_options();
+  uint8_t *image = (uint8_t *)malloc(STOCK_IMAGE_SIZE);
+  FILE *file;
+  size_t written;
+  int close_status;
+  if (image == NULL) {
+    return 0;
+  }
+  stock_image_build(image, STOCK_IMAGE_SIZE, &options);
+  file = fopen(path, "wb");
+  if (file == NULL) {
+    (void)free(image);
+    return 0;
+  }
+  written = fwrite(image, (size_t)1, STOCK_IMAGE_SIZE, file);
+  close_status = fclose(file);
+  (void)free(image);
+  return written == STOCK_IMAGE_SIZE && close_status == 0;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 3 && strcmp(argv[1], "--write-stock-fixture") == 0) {
+    return write_stock_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (argc == 3 && strcmp(argv[1], "--write-fixture") == 0) {
     return write_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (argc != 1) {
-    (void)fprintf(stderr, "usage: play_witness [--write-fixture PATH]\n");
+    (void)fprintf(stderr, "usage: play_witness [--write-fixture PATH|"
+                  "--write-stock-fixture PATH]\n");
     return EXIT_FAILURE;
   }
   test_timed_interaction();
