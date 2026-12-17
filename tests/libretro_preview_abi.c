@@ -1010,6 +1010,40 @@ static void check_stock_late_refusal(void) {
   api.unload_game();
 }
 
+/* The guest changes one pixel pair between fields 1 and 2, then stops, so the
+   held picture has to be the latest good one. */
+static void check_stock_held_latest(void) {
+  static uint32_t first[(size_t)EXPECTED_FRAME_WIDTH *
+                        (size_t)EXPECTED_FRAME_HEIGHT];
+  stock_image_options options = stock_image_default_options();
+  size_t run;
+  options.first_delay = UINT32_C(150000); /* Between fields 1 and 2. */
+  options.second_delay = STOCK_DEFAULT_DELAY - options.first_delay;
+  options.late_address = STOCK_BITMAP;
+  options.late_value = (stock_image_pixel(13U, 14U, 15U) << 16U) |
+                       stock_image_pixel(7U, 8U, 9U);
+  if (!load_stock(&options)) {
+    REQUIRE(0, "admission for the changed picture");
+    return;
+  }
+  api.run();
+  REQUIRE(stock_picture_shown(), "picture before the late write");
+  (void)memcpy(first, last_frame, sizeof(first));
+  api.run();
+  REQUIRE(!frame_is_blank() &&
+              memcmp(first, last_frame, sizeof(first)) != 0 &&
+              log_count("THREEDEUCE_STOP ") == (size_t)0,
+          "the second field shows the changed picture");
+  keep_frame();
+  for (run = (size_t)2; run < (size_t)6; run += (size_t)1) {
+    api.run();
+    REQUIRE(frame_is_kept(), "the latest good picture is held");
+  }
+  REQUIRE(log_count("THREEDEUCE_STOP reason=data-unmapped ") == (size_t)1,
+          "the changed-picture guest stopped");
+  api.unload_game();
+}
+
 int main(int argc, char **argv) {
   void *module;
   int active_session_ready;
@@ -1049,6 +1083,7 @@ int main(int argc, char **argv) {
   check_stock_environment_swap();
   check_stock_no_frame();
   check_stock_late_refusal();
+  check_stock_held_latest();
   api.deinit();
   REQUIRE(dlclose(module) == 0, "module unloads cleanly");
   (void)active_session_ready;
