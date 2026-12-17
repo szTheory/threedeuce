@@ -22,6 +22,15 @@ must call `Platforms`, list that job in `needs`, grant it `actions: read` and
 `contents: read`, and run `tools/check.sh` itself. `tools/check-ci-policy.sh`
 checks the `needs` and the gate run.
 
+Each authored trace fixture has one transcript file in `tests/transcripts`.
+Edit it by hand; there is no option that writes it from tracer output.
+`Platforms` runs the transcripts on macOS and Windows.
+
+The public tree check also refuses a private firmware trace line, in the index
+and in reachable history, when it starts a line, after at most blanks or `>`.
+It does not catch a line pasted after other text, or behind another prefix such
+as a list dash or `authored`. Review staged content all the same.
+
 `tools/check.sh --rtf` prints how many times faster than guest time the core
 runs the authored fixture, with observers off. Record the figure with the
 machine and its load. It is a floor for a small authored guest and says nothing

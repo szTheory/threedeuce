@@ -488,8 +488,8 @@ use this bounded procedure:
    failure, and a `first-stop` tuple after successful admission is the guest
    outcome. Treat alarm evidence as a host timeout; other abnormal process
    failures are host execution failures. A guest fault or exhausted guest
-   budget is distinct from either host result. Line-buffered milestone output
-   remains available if the host alarm fires. The trace includes only fetch,
+   budget is distinct from either host result. Milestone output is unbuffered
+   and LF on every host, so it remains if the host alarm fires. The trace includes only fetch,
    remap, successful post-remap fetch, DRAM entry, kernel image, entry and C
    entry, operator creation, operator entry and operator code in user mode,
    software interrupt vector and return, the
@@ -521,7 +521,8 @@ use this bounded procedure:
    milestone, budget-stopped, or reached. Do not retry automatically; resolve
    the first result before any separately authorized follow-up run.
 
-The source trace smoke repeats the authored positive trace, checks a remap
+The authored transcripts live in `tests/transcripts`. The source trace smoke
+repeats the authored positive trace, checks a remap
 followed by an unbacked fetch, and checks a loop at the guest-work limit. It
 exercises a generated 1 MiB image through the upper reset alias and last
 permanent ROM word. Short, oversized, absent and unreadable inputs exercise

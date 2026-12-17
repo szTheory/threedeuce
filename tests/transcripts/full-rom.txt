@@ -1,0 +1,7 @@
+admission ok
+first-fetch tick=0 address=00000000 bus=ok
+permanent-rom-fetch tick=3 address=030ffff4
+low-remap tick=4 instruction=030ffff8 address=00000000
+post-remap-fetch tick=5 address=030ffffc
+first-stop reason=fetch-unmapped stage=fetch tick=6 address=03100000
+guest-work attempted=7

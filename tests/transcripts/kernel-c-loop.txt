@@ -1,0 +1,11 @@
+admission ok
+first-fetch tick=0 address=00000000 bus=ok
+permanent-rom-fetch tick=1 address=03000010
+low-remap tick=2 instruction=03000014 address=00000000
+post-remap-fetch tick=3 address=03000018
+kernel-image tick=7964 address=00010000 mode=13
+kernel-entry tick=7968 address=00010100 mode=13
+kernel-c-entry tick=7969 address=00011928 mode=13
+authored private-branch tick=7970 from=00011928 to=00011928
+first-stop reason=budget stage=budget tick=10000000 address=00011928
+guest-work attempted=10000000

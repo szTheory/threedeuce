@@ -1,0 +1,11 @@
+admission ok
+first-fetch tick=0 address=00000000 bus=ok
+permanent-rom-fetch tick=1 address=03000010
+low-remap tick=2 instruction=03000014 address=00000000
+post-remap-fetch tick=3 address=03000018
+dram-entry tick=8 address=00000000
+memory-config msysbits=00000029
+data-fault address=03300008 access=write width=word
+authored private-value value=0000005a
+first-stop reason=data-unmapped stage=data-write tick=10 address=00000008
+guest-work attempted=11
