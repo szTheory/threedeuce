@@ -125,9 +125,7 @@
 #define MACHINE_SPORT_PAGES UINT32_C(512)
 /* Only the whole-word store mask is modeled. */
 #define MACHINE_SPORT_MASK UINT32_C(0xffffffff)
-#define MACHINE_XBUS_SELECT UINT32_C(0x03400500)
-#define MACHINE_XBUS_POLL UINT32_C(0x03400540)
-#define MACHINE_XBUS_COMMAND UINT32_C(0x03400580)
+/* The expansion bus windows are in machine.h. */
 #define MACHINE_DSP_N_BASE UINT32_C(0x03301800)
 #define MACHINE_DSP_EI_BASE UINT32_C(0x03301c00)
 #define MACHINE_DSP_SAMPLE_COUNT UINT32_C(0x03301c04)
@@ -1131,7 +1129,7 @@ static machine_status write_byte_at(machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   if (address >= MACHINE_XBUS_COMMAND &&
-      address - MACHINE_XBUS_COMMAND < UINT32_C(64)) {
+      address < MACHINE_XBUS_END) {
     if (instance->xbus_command_length >= MACHINE_SECTOR_COMMAND_SIZE) {
       instance->sector_result = MACHINE_SECTOR_REJECTED;
       return MACHINE_STATUS_OK;

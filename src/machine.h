@@ -14,6 +14,12 @@
 #define MACHINE_FRAME_HEIGHT UINT32_C(240)
 #define MACHINE_AUDIO_RATE UINT32_C(44100)
 #define MACHINE_SECTOR_SIZE ((size_t)2048)
+/* The expansion bus select, poll and command windows, sixteen words each.
+   MACHINE_XBUS_END is the first word after the command window. */
+#define MACHINE_XBUS_SELECT UINT32_C(0x03400500)
+#define MACHINE_XBUS_POLL UINT32_C(0x03400540)
+#define MACHINE_XBUS_COMMAND UINT32_C(0x03400580)
+#define MACHINE_XBUS_END UINT32_C(0x034005c0)
 
 typedef struct machine machine;
 

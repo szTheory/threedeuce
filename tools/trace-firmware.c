@@ -30,16 +30,19 @@
    static reading. */
 #define TRACE_SWI_VECTOR UINT32_C(0x00000008)
 #define TRACE_SWI_RETURN UINT32_C(0x00020a30)
+/* The software interrupt opcode bits of an ARM word. */
+#define TRACE_SWI_OPCODE_MASK UINT32_C(0x0f000000)
 #define TRACE_SUPERVISOR_MODE UINT32_C(0x13)
 /* Where the RAM device's software interrupt returns. The address is from static
    reading and is unobserved. */
 #define TRACE_RAM_DEVICE_RETURN UINT32_C(0x000210f0)
 /* The public select, poll and command windows of the expansion bus, sixteen
-   words each. The data window after them is not one. */
-#define TRACE_XBUS_SELECT UINT32_C(0x03400500)
-#define TRACE_XBUS_POLL UINT32_C(0x03400540)
-#define TRACE_XBUS_COMMAND UINT32_C(0x03400580)
-#define TRACE_XBUS_END UINT32_C(0x034005c0)
+   words each. The data window after them is not one. The bounds are the
+   machine's own. */
+#define TRACE_XBUS_SELECT MACHINE_XBUS_SELECT
+#define TRACE_XBUS_POLL MACHINE_XBUS_POLL
+#define TRACE_XBUS_COMMAND MACHINE_XBUS_COMMAND
+#define TRACE_XBUS_END MACHINE_XBUS_END
 /* How many returns from supervisor to user mode after swi-return are listed. */
 #define TRACE_PRIVATE_RETURN_LIMIT 256U
 /* Branch edges are kept for the first 64 KiB of the unpacked image, one per
@@ -214,16 +217,16 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
      its work. The software-interrupt-word clause has no reachable negative
      today, because a software interrupt is the only way from user to
      supervisor mode. It stays as defence for the next exception type and is
-     not counted as controlled. The address clause is what the MSR and other
-     software interrupt guests control. */
+     not a controlled condition: four conditions are controlled. The address
+     clause is what the MSR and other software interrupt guests control. */
   if (swi_return_before && !state->ram_return_seen &&
       event->mode == TRACE_USER_MODE &&
       state->last_fetch_mode == TRACE_SUPERVISOR_MODE &&
       event->address == TRACE_RAM_DEVICE_RETURN &&
       state->last_user_seen &&
       state->last_user_address == TRACE_RAM_DEVICE_RETURN - UINT32_C(4) &&
-      (state->last_user_word & UINT32_C(0x0f000000)) ==
-          UINT32_C(0x0f000000)) {
+      (state->last_user_word & TRACE_SWI_OPCODE_MASK) ==
+          TRACE_SWI_OPCODE_MASK) {
     state->ram_return_seen = 1;
     (void)printf("ram-device-return tick=%" PRIu64 " address=%08" PRIx32
                  " mode=%02" PRIx32 "\n",
