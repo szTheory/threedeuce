@@ -1107,7 +1107,10 @@ deck_helper_control() {
       deck_fail "$deck_case refused with the wrong message"
   }
 
-  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR -u THREEDEUCE_RETROARCH \
+  # Force the native task-local core directory so a host with Flatpak RetroArch
+  # cannot steer install into a Flatpak path the assertions do not check.
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_RETROARCH \
+      THREEDEUCE_CORE_DIR="$deck_home/.config/retroarch/cores" \
       HOME="$deck_home" sh "$deck_pkg/threedeuce-deck.sh" install \
       > "$deck_log" 2>&1; then
     deck_fail 'install'
