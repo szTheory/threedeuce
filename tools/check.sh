@@ -1194,6 +1194,42 @@ deck_helper_control() {
     deck_fail 'launch output carries a home path'
   fi
 
+  # B-1: install with a non-default core directory, then launch the installed
+  # launcher with the override unset. It must honour the directory install
+  # persisted; a launch that falls back to the default directories cannot find
+  # the core and never reaches the frontend.
+  deck_custom_home=$deck_dir/custom-home
+  deck_custom_cores=$deck_custom_home/custom-cores
+  mkdir -p "$deck_custom_home"
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_RETROARCH \
+      THREEDEUCE_CORE_DIR="$deck_custom_cores" HOME="$deck_custom_home" \
+      sh "$deck_pkg/threedeuce-deck.sh" install > "$deck_log" 2>&1; then
+    deck_fail 'custom core directory install'
+  fi
+  deck_custom_core=$deck_custom_cores/$core_name
+  [ -f "$deck_custom_core" ] || deck_fail 'custom core directory placement'
+  deck_marker_stub=$deck_dir/retroarch-marker-stub
+  printf '%s\n' '#!/bin/sh' \
+    'printf '\''%s\n'\'' "THREEDEUCE_STARTUP frame=blue tick=208542"' \
+    'printf '\''%s\n'\'' "$@" > "$0.args"' \
+    > "$deck_marker_stub"
+  chmod +x "$deck_marker_stub"
+  rm -f "$deck_marker_stub.args"
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR \
+      HOME="$deck_custom_home" THREEDEUCE_RETROARCH="$deck_marker_stub" \
+      sh "$deck_custom_home/.local/bin/threedeuce-launch" launch \
+      > "$deck_log" 2>&1; then
+    deck_fail 'launch after a custom core directory install'
+  fi
+  grep -Fq 'THREEDEUCE_STARTUP frame=blue tick=208542' "$deck_log" ||
+    deck_fail 'custom core directory launch did not reach the authored marker'
+  { read -r deck_load && read -r deck_core_arg &&
+    read -r deck_content_arg && ! read -r _; } < "$deck_marker_stub.args" ||
+    deck_fail 'custom core directory launch argument count'
+  [ "$deck_load" = '-L' ] || deck_fail 'custom core directory load flag'
+  [ "$deck_core_arg" = "$deck_custom_core" ] ||
+    deck_fail 'custom core directory launch ignored the persisted core directory'
+
   deck_empty_home=$deck_dir/empty-home
   mkdir -p "$deck_empty_home"
   rm -f "$deck_stub.args"

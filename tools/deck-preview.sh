@@ -73,6 +73,9 @@ install_all() {
   elif have_flatpak_app $flatpak_id; then cores=$flatpak_cores; kind=flatpak
   else cores=$native_cores; kind=native; fi
   mkdir -p "$cores" "$data_dir" "$bin_dir"
+  # Record the chosen core directory so launch honours the same choice after
+  # install has returned. It is data only: never printed.
+  printf '%s\n' "$cores" > "$data_dir/core-dir"
   cp "$core_name" "$cores/$core_name"
   cp "$info_name" "$data_dir/$info_name"
   cp "$entry_name" "$data_dir/$entry_name"
@@ -98,8 +101,18 @@ launch() {
   core=${THREEDEUCE_CORE:-}
   kind=
   if [ -n "$core" ]; then kind=override
-  elif [ -f "$flatpak_cores/$core_name" ]; then core=$flatpak_cores/$core_name; kind=flatpak
-  elif [ -f "$native_cores/$core_name" ]; then core=$native_cores/$core_name; kind=native
+  elif [ -n "${THREEDEUCE_CORE_DIR:-}" ]; then
+    core=$THREEDEUCE_CORE_DIR/$core_name; kind=override
+  elif [ -r "$data_dir/core-dir" ]; then
+    # The directory install chose. A stale record falls through to the
+    # defaults instead of refusing a working install.
+    core_dir=$(cat "$data_dir/core-dir")
+    if [ -f "$core_dir/$core_name" ]; then core=$core_dir/$core_name; kind=override; fi
+  fi
+  if [ -z "$core" ]; then
+    if [ -f "$flatpak_cores/$core_name" ]; then core=$flatpak_cores/$core_name; kind=flatpak
+    elif [ -f "$native_cores/$core_name" ]; then core=$native_cores/$core_name; kind=native
+    fi
   fi
   [ -n "$core" ] && [ -f "$core" ] || { echo "core refused: not installed (run install)" >&2; exit 2; }
   if [ "$kind" = flatpak ] && have_flatpak_app $flatpak_id; then
