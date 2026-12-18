@@ -59,9 +59,14 @@ install_all() {
   for f in "$core_name" "$info_name" "$fixture_name" "$entry_name" SHA256SUMS; do
     [ -f "$f" ] || { echo "package file missing: $f" >&2; exit 2; }
   done
-  # The package manifest lists six payload files; all must match.
-  if command -v sha256sum > /dev/null 2>&1; then sha256sum -c SHA256SUMS > /dev/null 2>&1 || { echo "package manifest does not match; nothing installed" >&2; exit 2; }
-  else echo "sha256sum not found; nothing installed" >&2; exit 2; fi
+  # The package manifest lists six payload files; all must match. Accept either
+  # a GNU sha256sum or a BSD/macOS shasum, so the helper also runs where only
+  # one digest tool is installed.
+  if command -v sha256sum > /dev/null 2>&1; then
+    sha256sum -c SHA256SUMS > /dev/null 2>&1 || { echo "package manifest does not match; nothing installed" >&2; exit 2; }
+  elif command -v shasum > /dev/null 2>&1; then
+    shasum -a 256 -c SHA256SUMS > /dev/null 2>&1 || { echo "package manifest does not match; nothing installed" >&2; exit 2; }
+  else echo "no SHA-256 tool found; nothing installed" >&2; exit 2; fi
   size=$(wc -c < "$fixture_name" | tr -d ' ')
   [ "$size" = "$fixture_size" ] || { echo "content is not the authored image; nothing installed" >&2; exit 2; }
   if [ -n "${THREEDEUCE_CORE_DIR:-}" ]; then cores=$THREEDEUCE_CORE_DIR; kind=override

@@ -1060,9 +1060,14 @@ stock_preview_control() {
 # The shipped Deck helper, run through sh against a task-local package built from
 # the working tree: install, detect, a stubbed launch and the five refusals.
 deck_helper_control() {
-  if ! command -v sha256sum > /dev/null 2>&1; then
-    echo "deck helper control: sha256sum is required and was not found" >&2
-    exit 1
+  # Use whichever SHA-256 tool this host has; the shipped helper accepts both.
+  if command -v shasum > /dev/null 2>&1; then
+    deck_sha256() { shasum -a 256 "$@"; }
+  elif command -v sha256sum > /dev/null 2>&1; then
+    deck_sha256() { sha256sum "$@"; }
+  else
+    echo "deck helper control: skipped (neither shasum nor sha256sum is available)" >&2
+    return 0
   fi
   deck_dir=$task_dir/deck
   deck_pkg=$deck_dir/package
@@ -1081,7 +1086,7 @@ deck_helper_control() {
   cp tools/deck-preview.sh "$deck_pkg/threedeuce-deck.sh"
   cp packaging/es_systems.threedeuce.xml "$deck_pkg/es_systems.threedeuce.xml"
   chmod 755 "$deck_pkg/threedeuce-deck.sh"
-  (cd "$deck_pkg" && sha256sum "$core_name" "$info_name" "$fixture_name" \
+  (cd "$deck_pkg" && deck_sha256 "$core_name" "$info_name" "$fixture_name" \
     threedeuce-deck.sh es_systems.threedeuce.xml INSTALL.md > SHA256SUMS)
 
   deck_fail() {
