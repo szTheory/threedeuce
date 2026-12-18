@@ -367,6 +367,10 @@ trace_smoke() {
   #   window prints one control line with its value, and no access line.
   # xbus-control-byte: a refused byte read of the control register still prints
   #   one control line, without a value, ahead of the data fault.
+  # xbus-command-word: the word-width identify sequence. A select store, a
+  #   control read, seven command word stores and a poll read print the access,
+  #   control, command and status lines in that order; the command line carries
+  #   no value or width and the status line carries the modeled sector result.
   # xbus-below, -above: the word before the select window and the first word
   #   after the command window print no access line.
   # xbus-irq, xbus-irq-none: see trace_media_control, which runs them.
@@ -398,7 +402,7 @@ trace_smoke() {
     kernel-ram-device-none kernel-ram-device-msr kernel-ram-device-swi \
     inert-write xbus-select xbus-poll xbus-command xbus-poll-write \
     xbus-poll-write-inert \
-    xbus-control-read xbus-control-byte xbus-below xbus-above; do
+    xbus-control-read xbus-control-byte xbus-command-word xbus-below xbus-above; do
     "$task_dir/boot_witness" "--write-$name" "$task_dir/$name.bin"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" > "$task_dir/$name.out"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" \

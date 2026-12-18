@@ -7638,6 +7638,26 @@ static int export_xbus_control_byte_fixture(const char *path) {
   return export_ops_fixture(path, ops, COUNT_OF(ops));
 }
 
+/* The word-width identify sequence: select device zero, read the control
+   register, send the seven-byte READ command as word stores whose upper 24
+   bits are non-zero, then read the poll word. The first command store prints
+   the command line and the poll read prints the status line. */
+static int export_xbus_command_word_fixture(const char *path) {
+  const guest_op ops[] = {
+      {OP_STR, UINT32_C(0x03400500), UINT32_C(0)},
+      {OP_LDR(4), UINT32_C(0x03400400), UINT32_C(0)},
+      {OP_STR, UINT32_C(0x03400580), UINT32_C(0xaa000010)},
+      {OP_STR, UINT32_C(0x03400584), UINT32_C(0xaa000000)},
+      {OP_STR, UINT32_C(0x03400588), UINT32_C(0xaa000000)},
+      {OP_STR, UINT32_C(0x0340058c), UINT32_C(0xaa000001)},
+      {OP_STR, UINT32_C(0x03400590), UINT32_C(0xaa000001)},
+      {OP_STR, UINT32_C(0x03400594), UINT32_C(0xaa000000)},
+      {OP_STR, UINT32_C(0x03400598), UINT32_C(0xaa000001)},
+      {OP_LDR(4), UINT32_C(0x03400540), UINT32_C(0)},
+  };
+  return export_ops_fixture(path, ops, COUNT_OF(ops));
+}
+
 /* DEV-02: a word store of any value to the expansion bus type register
    succeeds with no effect and is counted. Every other access to it, and the
    words beside it, keep their typed refusals and are not counted. */
@@ -8143,6 +8163,10 @@ int main(int argc, char **argv) {
     return export_xbus_control_byte_fixture(argv[2]) ? EXIT_SUCCESS
                                                      : EXIT_FAILURE;
   }
+  if (argc == 3 && strcmp(argv[1], "--write-xbus-command-word") == 0) {
+    return export_xbus_command_word_fixture(argv[2]) ? EXIT_SUCCESS
+                                                     : EXIT_FAILURE;
+  }
   if (argc == 3 && strcmp(argv[1], "--write-inert-write") == 0) {
     return export_inert_write_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -8363,6 +8387,7 @@ int main(int argc, char **argv) {
                   "--write-xbus-poll-write-inert PATH|"
                   "--write-xbus-control-read PATH|"
                   "--write-xbus-control-byte PATH|"
+                  "--write-xbus-command-word PATH|"
                   "--write-xbus-below PATH|--write-xbus-above PATH]\n");
     return EXIT_FAILURE;
   }

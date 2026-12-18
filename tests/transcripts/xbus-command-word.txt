@@ -1,0 +1,9 @@
+admission ok
+first-fetch tick=0 address=00000000 bus=ok
+permanent-rom-fetch tick=1 address=03000040
+expansion-access tick=3 kind=select access=write bus=ok
+expansion-control tick=6 address=03400400 bus=ok value=00000080
+expansion-command tick=9 address=03400580 bus=ok
+expansion-status tick=30 address=03400540 bus=ok value=00000003
+first-stop reason=budget stage=budget tick=10000000 address=030000b8
+guest-work attempted=10000000
