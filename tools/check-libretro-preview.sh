@@ -197,6 +197,15 @@ PY
     "$extract_dir/INSTALL.md" || fail "Header digest provenance is missing"
   grep -Fq '8ced648b2c86cabd4af36274044173815cf0843514684ad4cbeaf08a0ac35ca9' \
     "$extract_dir/INSTALL.md" || fail "Fixture provenance is missing"
+  grep -Fq '<core-dir>' "$extract_dir/INSTALL.md" &&
+    grep -Fq '<roms-dir>' "$extract_dir/INSTALL.md" &&
+    grep -qi 'flatpak' "$extract_dir/INSTALL.md" &&
+    grep -qi 'native' "$extract_dir/INSTALL.md" &&
+    grep -qi 'appimage' "$extract_dir/INSTALL.md" &&
+    grep -Fq 'RetroPad A' "$extract_dir/INSTALL.md" &&
+    grep -Fq 'Xbox B' "$extract_dir/INSTALL.md" ||
+    fail "package note lacks the placement placeholders or an install kind"
+  printf '%s\n' "package note: pass" >&2
   readelf -h "$extract_dir/$core_name" | grep -Eq 'Class:[[:space:]]+ELF64' ||
     fail "Core is not ELF64"
   readelf -h "$extract_dir/$core_name" | grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64' ||

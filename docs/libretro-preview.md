@@ -3,7 +3,8 @@
 This is a local Linux x86-64 preview package for the authored diagnostic guest.
 It is not a general Opera emulator or a retail-game compatibility claim. It
 contains a distinct `threedeuce_libretro.so` core, matching core info, the
-authored `td3diag` fixture, these notes, and a SHA-256 manifest.
+authored `td3diag` fixture, the `threedeuce-deck.sh` launch script, the
+`es_systems.threedeuce.xml` ES-DE entry, these notes, and a SHA-256 manifest.
 
 ## Build and verify
 
@@ -38,6 +39,41 @@ The core takes a 1 MiB image only when `THREEDEUCE_PREVIEW_STOCK=1` is set, and
 the package never contains one. After a guest stop the last good frame stays on
 screen with no sound. The source checkout's stock option is documented in
 `README.md`.
+
+## Steam Deck and ES-DE
+
+The package is the whole install. Extract it, then run
+`sh threedeuce-deck.sh detect`, which is read-only and prints install kinds and
+yes/no answers without paths, and `sh threedeuce-deck.sh install`.
+
+| Install kind | Core directory |
+| --- | --- |
+| Flatpak RetroArch (also the EmuDeck case) | `~/.var/app/org.libretro.RetroArch/config/retroarch/cores/` |
+| distro/native RetroArch | `~/.config/retroarch/cores/` |
+| AppImage RetroArch | `~/.config/retroarch/cores/` |
+
+In the table `<core-dir>` is the row's core directory and `<roms-dir>` is the
+frontend's ROM directory (on EmuDeck `~/Emulation/roms`, otherwise `~/ROMs` or
+the configured path).
+
+`install` writes the core to `<core-dir>`, the core info, the content and the
+`es_systems.threedeuce.xml` entry to `~/.local/share/threedeuce/`, the launcher
+to `~/.local/bin/threedeuce-launch`, and a content copy to
+`<roms-dir>/threedeuce/`. Set `THREEDEUCE_CORE_DIR` to override `<core-dir>` for
+an unusual install.
+
+Launch from the command line with `sh ~/.local/bin/threedeuce-launch launch`;
+extra RetroArch arguments such as `--verbose` follow. For ES-DE, merge the
+entry's `<system>` block into `~/ES-DE/custom_systems/es_systems.xml` after
+making a backup, and never overwrite an EmuDeck-managed file.
+
+On the Deck setup the owner reported, holding physical Xbox B (RetroPad A
+logical; keyboard X in a desktop preview) turns the mark red and plays a short
+tone, and View + Menu returns to ES-DE.
+
+The package is authored-only: it carries no firmware, and the helper unsets
+`THREEDEUCE_PREVIEW_STOCK` on every run. The core's own gated stock option is
+documented separately in the note above and is not exercised by this install.
 
 ## Included component provenance
 

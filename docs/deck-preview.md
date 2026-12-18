@@ -1,0 +1,203 @@
+# Threedeuce authored preview on a Steam Deck
+
+This is a local preview of the authored diagnostic guest on a Steam Deck. It is
+not a general Opera emulator, a retail-game compatibility claim, or a release.
+The package carries no firmware.
+
+`threedeuce-libretro-linux-x86_64.tar.gz` holds exactly seven members: the
+`threedeuce_libretro.so` core, its `threedeuce_libretro.info` core info, the
+authored `threedeuce-diagnostic.td3diag` fixture, the `threedeuce-deck.sh`
+launch script, the `es_systems.threedeuce.xml` ES-DE entry, these steps as
+`INSTALL.md`, and a `SHA256SUMS` manifest over the other six.
+
+## Rules
+
+- Authored diagnostic only. Never publish, tag or upload the package.
+- Never put a firmware or BIOS file anywhere in this procedure. If anything
+  asks for one, stop.
+- Never set `THREEDEUCE_PREVIEW_STOCK`. The shipped helper and the launch path
+  it installs have no stock opt-in, and the helper unsets the variable on every
+  run. The core's own gated stock option is documented separately in the source
+  notes and is not exercised by this procedure.
+- Keep absolute paths, user names, machine names and pasted frontend logs out of
+  any report. Use the template at the end.
+
+## Observed on a Steam Deck
+
+On 2026-12-17 the owner's Deck session reported that the exact kit and package
+checksums matched, and that the diagnostic launched from the
+**Threedeuce Diagnostic Preview** entry in ES-DE on SteamOS 3.9.8 with
+RetroArch Flatpak 1.22.2. Holding physical Xbox B turned the startup mark red
+and played an audible tone, the FPS overlay read 60.03, and View + Menu returned
+cleanly to ES-DE. The live log confirmed the installed core, the authored
+diagnostic and a clean unload.
+
+This covers the authored diagnostic on that setup only. RetroPad A stays the
+logical input; Xbox B is the physical button that worked there. The ES-DE
+install kind and version were not recorded. Stock firmware is a later phase and
+is not claimed here.
+
+## The three questions
+
+1. `Is a Deck available, and when?` — answered, 2026-12-17.
+2. `Which RetroArch and ES-DE installs?` — RetroArch is the Flatpak at 1.22.2.
+   ES-DE is present with the custom entry shown; its install kind and version
+   were not recorded.
+3. `How do files move?` — the owner's own method through their transfer session,
+   not recorded.
+
+## Get the package onto the Deck
+
+Copy the archive and its `receipt.json` to the Deck with the owner's own copy
+method, for example into `~/threedeuce-package/`. Then:
+
+```sh
+cd ~/threedeuce-package
+sha256sum threedeuce-libretro-linux-x86_64.tar.gz
+```
+
+Compare the printed digest with the receipt's `artifact_sha256`. Refuse to
+install if they differ. No digest number is repeated here, because it changes
+when the package is requalified.
+
+```sh
+mkdir -p package
+tar xzf threedeuce-libretro-linux-x86_64.tar.gz -C package
+ls package                              # exactly seven members
+(cd package && sha256sum -c SHA256SUMS) # six "OK" lines
+```
+
+## Detect what is installed
+
+Read-only; prints install kinds and yes/no answers, never paths:
+
+```sh
+sh package/threedeuce-deck.sh detect
+```
+
+| Output | Install kind | Core goes in |
+| --- | --- | --- |
+| `retroarch-flatpak: yes` (also the EmuDeck case) | Flatpak RetroArch | `~/.var/app/org.libretro.RetroArch/config/retroarch/cores/` |
+| `retroarch-native-on-path: yes` | distro/native RetroArch | `~/.config/retroarch/cores/` |
+| `retroarch-appimage: yes` | AppImage RetroArch | `~/.config/retroarch/cores/` |
+| all `no` | none | install RetroArch first (Discover, or Flatpak `org.libretro.RetroArch`), then rerun detect |
+
+## Install
+
+```sh
+sh package/threedeuce-deck.sh install
+```
+
+It refuses (exit 2, path-free message) unless the manifest verifies and the
+content is the authored 524288-byte image. It copies:
+
+- the core to the detected core directory;
+- the core info, the content and the ES-DE entry to `~/.local/share/threedeuce/`;
+- itself to `~/.local/bin/threedeuce-launch`;
+- a content copy to `~/Emulation/roms/threedeuce/` when that layout exists, else
+  `~/ROMs/threedeuce/`.
+
+Override the core directory with `THREEDEUCE_CORE_DIR=<dir>` when detect shows
+an unusual install.
+
+## Launch from the command line
+
+Do this first; it needs no ES-DE:
+
+```sh
+sh ~/.local/bin/threedeuce-launch launch
+```
+
+Extra RetroArch arguments follow the content, for example `--verbose`:
+
+```sh
+sh ~/.local/bin/threedeuce-launch launch --verbose
+```
+
+## Add it to ES-DE
+
+ES-DE reads `~/ES-DE/custom_systems/es_systems.xml`. Only the systems to add or
+change go in it, and commands may start with `~/`.
+
+1. If detect says `esde-custom-systems-file: no`, copy the packaged
+   `es_systems.threedeuce.xml` to `~/ES-DE/custom_systems/es_systems.xml`
+   (`mkdir -p ~/ES-DE/custom_systems` first).
+2. If it says `yes` (EmuDeck may manage the file), do not overwrite it. Make a
+   backup copy, then paste only the `<system>` block into the existing
+   `<systemList>`.
+3. Restart ES-DE. The **Threedeuce Diagnostic Preview** system appears when
+   `<roms-dir>/threedeuce/` holds a `.td3diag` file; ES-DE hides systems with no
+   games. If ES-DE's ROM directory is elsewhere (an SD card, say), copy the
+   `.td3diag` file into `<that directory>/threedeuce/` by hand.
+
+The entry the package carries, quoted from `es_systems.threedeuce.xml`:
+
+```xml
+<?xml version="1.0"?>
+<!-- Threedeuce authored preview. Merge the <system> block into an existing
+     ~/ES-DE/custom_systems/es_systems.xml if one exists (EmuDeck may manage it);
+     otherwise this file can be used as is. -->
+<systemList>
+  <system>
+    <name>threedeuce</name>
+    <fullname>Threedeuce Diagnostic Preview</fullname>
+    <path>%ROMPATH%/threedeuce</path>
+    <extension>.td3diag .TD3DIAG</extension>
+    <command label="Threedeuce authored preview">~/.local/bin/threedeuce-launch launch %ROM%</command>
+    <theme>threedeuce</theme>
+  </system>
+</systemList>
+```
+
+It runs the installed launcher, so ES-DE needs no find rule for the core.
+
+## What to expect
+
+- The RetroArch window opens with Threedeuce loaded and no error message.
+- A small blue mark sits at the top left of an otherwise black picture.
+- Holding physical Xbox B (RetroPad A; keyboard X in a desktop preview) turns
+  the mark red and plays a short tone; releasing returns it to blue.
+- Pacing is about 60 FPS; the overlay on the observed setup read 60.03.
+- View + Menu returns cleanly to ES-DE.
+
+## Compatibility
+
+The core needs no symbol version above `GLIBC_2.14`, and its only needed library
+is `libc.so.6`. The container's ceiling assertion accepts up to `GLIBC_2.17`,
+above the core's requirement. `detect` prints the Deck's own glibc, so compare
+that line rather than assuming.
+
+## Report template
+
+```
+Threedeuce authored preview, Deck report
+date:
+package digest matched the receipt: yes/no
+detect output: <paste>                    (kinds and yes/no only)
+install kind used: flatpak / native / appimage / override
+install result: ok / refused (message):
+command-line launch: opened / did not open (message, no paths):
+ES-DE entry: shown / not shown / launched / not tried
+picture: blue mark top left upright and recognizable? yes/no/not observed
+pad: red + sound? yes/no/not observed     (which physical button)
+FPS: <number or not observed>
+exit: clean / hung / not observed
+anything else:
+```
+
+## Firmware (later phase; nothing to do here)
+
+The Opera firmware is the owner's own file and stays on the owner's storage,
+never in this package, these steps, any report or any chat. A later phase adds
+an explicit local opt-in. This package's helper has no stock path and refuses
+any content that is not the authored 524288-byte image.
+
+## Uninstall
+
+```sh
+rm -f ~/.var/app/org.libretro.RetroArch/config/retroarch/cores/threedeuce_libretro.so \
+      ~/.config/retroarch/cores/threedeuce_libretro.so ~/.local/bin/threedeuce-launch
+rm -rf ~/.local/share/threedeuce ~/Emulation/roms/threedeuce ~/ROMs/threedeuce
+```
+
+Remove the `<system>` block from the ES-DE custom systems file by hand.
