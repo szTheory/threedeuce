@@ -1,8 +1,8 @@
 admission ok
 first-fetch tick=0 address=00000000 bus=ok
 permanent-rom-fetch tick=1 address=03000040
-expansion-access tick=3 kind=poll access=write bus=unmapped width=word
-data-fault address=03400540 access=write width=word
+expansion-access tick=3 kind=poll access=write bus=unmapped width=byte
+data-fault address=03400540 access=write width=byte
 authored private-value value=00000001
 first-stop reason=data-unmapped stage=data-write tick=3 address=03000048
 guest-work attempted=4

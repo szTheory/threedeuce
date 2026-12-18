@@ -358,8 +358,11 @@ trace_smoke() {
   #   expansion windows prints one line with its kind, although each guest
   #   makes a second access in another window. The answers come from the
   #   authored model, so the line records that the window was touched.
-  # xbus-poll-write: a refused first access counts, and its line carries the
-  #   width the machine reports, ahead of the data fault.
+  # xbus-poll-write: a refused byte store to the poll word counts, and its line
+  #   carries the width the machine reports, ahead of the data fault.
+  # xbus-poll-write-inert: a word store to the poll word is accepted with no
+  #   effect and counted inert, so the line carries no width and the count
+  #   reaches one.
   # xbus-control-read: a word read of the control register below the select
   #   window prints one control line with its value, and no access line.
   # xbus-control-byte: a refused byte read of the control register still prints
@@ -394,6 +397,7 @@ trace_smoke() {
     kernel-operator-twice kernel-ram-device \
     kernel-ram-device-none kernel-ram-device-msr kernel-ram-device-swi \
     inert-write xbus-select xbus-poll xbus-command xbus-poll-write \
+    xbus-poll-write-inert \
     xbus-control-read xbus-control-byte xbus-below xbus-above; do
     "$task_dir/boot_witness" "--write-$name" "$task_dir/$name.bin"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" > "$task_dir/$name.out"

@@ -7586,9 +7586,18 @@ static int export_xbus_command_fixture(const char *path) {
   return export_ops_fixture(path, ops, COUNT_OF(ops));
 }
 
-/* A refused first access still counts: a word store to the poll word, which
-   has no write handler. */
+/* A refused first access still counts: a byte store to the poll word, which
+   has no write handler. The accepted word store is its own positive guest. */
 static int export_xbus_poll_write_fixture(const char *path) {
+  const guest_op ops[] = {
+      {OP_STRB, UINT32_C(0x03400540), UINT32_C(1)},
+  };
+  return export_ops_fixture(path, ops, COUNT_OF(ops));
+}
+
+/* XBUS-01 positive: a word store to the poll word is accepted with no effect
+   and counted inert. */
+static int export_xbus_poll_write_inert_fixture(const char *path) {
   const guest_op ops[] = {
       {OP_STR, UINT32_C(0x03400540), UINT32_C(1)},
   };
@@ -7818,10 +7827,116 @@ static void test_expansion_control_read(void) {
   machine_destroy(instance);
 }
 
+/* XBUS-01: a word store to exactly the poll word is accepted with no effect
+   and counted inert. The existing word and byte reads still return the sector
+   result. Byte, block and unaligned stores at the poll word, and word stores to
+   the neighbouring words, keep their typed refusals and are not counted. */
+static void test_xbus_poll_write(void) {
+  static const struct {
+    guest_op op;
+    machine_status status;
+    machine_stage stage;
+  } refusals[] = {
+      {{OP_STRB, 0x03400540U, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_STR, 0x03400542U, 0x5aU}, MACHINE_STATUS_DATA_UNALIGNED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_STM, 0x03400540U, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_STR, 0x0340053cU, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_STR, 0x03400544U, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+  };
+  static const guest_op accepted[] = {
+      {OP_STR, 0x03400500U, 0x00000001U}, /* Select device one: rejected. */
+      {OP_STR, 0x03400540U, 0x00000000U},
+      {OP_STR, 0x03400540U, 0xa5a5a5a5U},
+  };
+  machine *instance;
+  uint8_t *image;
+  event_log log;
+  machine_stop stop;
+  uint32_t word = 0U;
+  size_t row;
+  size_t index;
+  size_t poll_writes = 0U;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  (void)memset(&log, 0, sizeof(log));
+  build_access_image(image, accepted, COUNT_OF(accepted));
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(accepted), observe, &log,
+                          &stop) == MACHINE_STATUS_BUDGET,
+          "two word stores of different values to the poll word both succeed");
+  REQUIRE(machine_inert_accesses(instance) == UINT64_C(2),
+          "both poll word stores are counted inert");
+  for (index = 0U; index < log.count; index += 1U) {
+    if (log.events[index].kind == MACHINE_EVENT_WRITE &&
+        log.events[index].address == UINT32_C(0x03400540)) {
+      poll_writes += 1U;
+      REQUIRE(log.events[index].bus_status == MACHINE_BUS_OK,
+              "each poll word store is a successful bus write");
+    }
+  }
+  REQUIRE(poll_writes == 2U, "both poll word stores are observed");
+  REQUIRE(machine_inspect_word(instance, 0x03400540U, &word) ==
+                  MACHINE_STATUS_OK &&
+              word == (uint32_t)MACHINE_SECTOR_REJECTED,
+          "the poll word read still returns the sector result");
+
+  {
+    /* A byte read of the poll word's low byte still answers with the sector
+       result. Select device one again so the result is not the idle zero. */
+    static const guest_op byte_read[] = {
+        {OP_STR, 0x03400500U, 0x00000001U},
+        {OP_LDRB(4), 0x03400543U, 0U},
+    };
+    const machine_event *read = NULL;
+    (void)memset(&log, 0, sizeof(log));
+    build_access_image(image, byte_read, COUNT_OF(byte_read));
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(byte_read), observe,
+                            &log, &stop) == MACHINE_STATUS_BUDGET,
+            "a byte read of the poll word succeeds");
+    for (index = 0U; index < log.count; index += 1U) {
+      if (log.events[index].kind == MACHINE_EVENT_READ &&
+          log.events[index].address == UINT32_C(0x03400543)) {
+        read = &log.events[index];
+        break;
+      }
+    }
+    REQUIRE(read != NULL && read->bus_status == MACHINE_BUS_OK &&
+                read->value == (uint32_t)MACHINE_SECTOR_REJECTED,
+            "the byte poll read still returns the sector result");
+  }
+
+  for (row = 0U; row < COUNT_OF(refusals); row += 1U) {
+    machine_status status;
+    build_access_image(image, &refusals[row].op, 1U);
+    load_fixture(instance, image);
+    status = machine_advance(instance, 4U, NULL, NULL, &stop);
+    if (status != refusals[row].status ||
+        stop.stage != refusals[row].stage ||
+        machine_inert_accesses(instance) != UINT64_C(0)) {
+      (void)fprintf(stderr, "poll write refusal row %zu\n", row);
+      REQUIRE(0, "each other access keeps its typed refusal and is not counted");
+    }
+  }
+  free(image);
+  machine_destroy(instance);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--write-xbus-poll-write") == 0) {
     return export_xbus_poll_write_fixture(argv[2]) ? EXIT_SUCCESS
                                                    : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-xbus-poll-write-inert") == 0) {
+    return export_xbus_poll_write_inert_fixture(argv[2]) ? EXIT_SUCCESS
+                                                        : EXIT_FAILURE;
   }
   if (argc == 3 && strcmp(argv[1], "--write-xbus-below") == 0) {
     return export_xbus_below_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -8063,6 +8178,7 @@ int main(int argc, char **argv) {
                   "--write-inert-write PATH|"
                   "--write-xbus-select PATH|--write-xbus-poll PATH|"
                   "--write-xbus-command PATH|--write-xbus-poll-write PATH|"
+                  "--write-xbus-poll-write-inert PATH|"
                   "--write-xbus-control-read PATH|"
                   "--write-xbus-control-byte PATH|"
                   "--write-xbus-below PATH|--write-xbus-above PATH]\n");
@@ -8142,6 +8258,7 @@ int main(int argc, char **argv) {
   test_refused_access_widths();
   test_expansion_timing_write();
   test_expansion_control_read();
+  test_xbus_poll_write();
   test_decoder_sweep();
   test_return_property();
   if (failures != 0U) {

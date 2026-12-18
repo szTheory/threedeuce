@@ -729,11 +729,10 @@ static void raise_interrupt(machine *instance, uint32_t bits) {
   instance->clio_irq_raised |= bits;
 }
 
-/* Saturating, so the count can never wrap back to a small value. */
+/* Unguarded: the 10,000,000-instruction guest cap bounds the count far below
+   UINT64_MAX, so it cannot wrap. */
 static void count_inert(machine *instance) {
-  if (instance->inert_accesses != UINT64_MAX) {
-    instance->inert_accesses += UINT64_C(1);
-  }
+  instance->inert_accesses += UINT64_C(1);
 }
 
 static machine_status write_word_at(machine *instance, uint32_t address,
@@ -988,6 +987,18 @@ static machine_status write_word_at(machine *instance, uint32_t address,
     instance->sector_result = instance->xbus_selected == UINT8_C(0)
                                   ? MACHINE_SECTOR_IDLE
                                   : MACHINE_SECTOR_REJECTED;
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  /* Assumption (from the public 1994 Portfolio OS header, 2026-12-18): a word
+     store of any value to the poll word is accepted with no effect and counted
+     inert. The existing word and byte reads of the poll window still return
+     the sector result. Byte, block and unaligned stores and the neighbouring
+     words keep their typed refusals. */
+  if (address == MACHINE_XBUS_POLL) {
+    count_inert(instance);
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);
