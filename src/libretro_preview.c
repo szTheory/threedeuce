@@ -129,7 +129,9 @@ static void log_stock_admitted(void) {
     capture_log_interface();
   }
   if (log_callback != NULL) {
-    log_callback(RETRO_LOG_INFO, "THREEDEUCE_STOCK admitted size=1048576\n");
+    log_callback(RETRO_LOG_INFO,
+                 "THREEDEUCE_STOCK admitted size=%" PRIu32 "\n",
+                 MACHINE_FZ1_ROM_SIZE);
   }
 }
 
