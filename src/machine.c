@@ -199,6 +199,8 @@ struct machine {
   uint32_t clio_audout;
   uint32_t clio_cstatbits;
   uint32_t clio_irq_pending;
+  /* Every pending bit raised since reset. Raised is not delivered. */
+  uint32_t clio_irq_raised;
   /* Word writes accepted and dropped since reset. */
   uint64_t inert_accesses;
   uint32_t clio_adbio;
@@ -385,6 +387,7 @@ static void reset_device_state(machine *instance) {
   instance->clio_audout = UINT32_C(0);
   instance->clio_cstatbits = MACHINE_CLIO_POWER_ON;
   instance->clio_irq_pending = UINT32_C(0);
+  instance->clio_irq_raised = UINT32_C(0);
   instance->inert_accesses = UINT64_C(0);
   instance->clio_adbio = UINT32_C(0);
   instance->clio_adbctl = UINT32_C(0);
@@ -715,6 +718,11 @@ static int valid_msysbits(uint32_t value) {
          ((value >> 5U) & UINT32_C(3)) != UINT32_C(3);
 }
 
+static void raise_interrupt(machine *instance, uint32_t bits) {
+  instance->clio_irq_pending |= bits;
+  instance->clio_irq_raised |= bits;
+}
+
 /* Saturating, so the count can never wrap back to a small value. */
 static void count_inert(machine *instance) {
   if (instance->inert_accesses != UINT64_MAX) {
@@ -902,6 +910,7 @@ static machine_status write_word_at(machine *instance, uint32_t address,
       address == MACHINE_BROOKTREE_BASE + UINT32_C(0x04) ||
       address == MACHINE_BROOKTREE_BASE + UINT32_C(0x08) ||
       address == MACHINE_BROOKTREE_BASE + UINT32_C(0x18)) {
+    count_inert(instance);
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);
@@ -1423,7 +1432,7 @@ static void complete_sector(machine *instance) {
   (void)memcpy(&instance->dram[(size_t)offset],
                instance->sector_scratch, MACHINE_SECTOR_SIZE);
   instance->sector_result = MACHINE_SECTOR_COMPLETE;
-  instance->clio_irq_pending |= MACHINE_CLIO_XBUS_IRQ;
+  raise_interrupt(instance, MACHINE_CLIO_XBUS_IRQ);
 }
 
 static void process_deadlines(machine *instance, uint64_t tick,
@@ -2622,6 +2631,10 @@ const char *machine_video_result_name(machine_video_result result) {
 
 uint64_t machine_ticks(const machine *instance) {
   return instance == NULL ? UINT64_C(0) : instance->ticks;
+}
+
+uint32_t machine_raised_interrupts(const machine *instance) {
+  return instance == NULL ? UINT32_C(0) : instance->clio_irq_raised;
 }
 
 uint64_t machine_inert_accesses(const machine *instance) {

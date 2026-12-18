@@ -207,6 +207,9 @@ uint64_t machine_ticks(const machine *instance);
 /* Writes the model accepted and dropped since the last reset. 0 for a null
    instance. */
 uint64_t machine_inert_accesses(const machine *instance);
+/* Every CLIO pending bit raised since the last reset, kept after the guest
+   clears it. Raised is not delivered. 0 for a null instance. */
+uint32_t machine_raised_interrupts(const machine *instance);
 machine_mapping machine_current_mapping(const machine *instance);
 
 const char *machine_status_name(machine_status status);

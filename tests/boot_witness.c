@@ -672,6 +672,13 @@ static void test_brooktree_register_writes(void) {
   }
   REQUIRE(machine_current_mapping(instance) == MACHINE_MAPPING_LOW_ROM,
           "encoder writes do not change the low mapping");
+  REQUIRE(machine_inert_accesses(instance) == UINT64_C(4),
+          "the four accepted encoder stores are counted and the refused one is not");
+  REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK &&
+              machine_inert_accesses(instance) == UINT64_C(0),
+          "reset clears the inert count");
+  REQUIRE(machine_inert_accesses(NULL) == UINT64_C(0),
+          "a null instance has no inert accesses");
   free(image);
   machine_destroy(instance);
 }
@@ -7390,6 +7397,94 @@ static int export_inert_write_fixture(const char *path) {
   return okay;
 }
 
+/* DEV-02: a word store of any value to the expansion bus type register
+   succeeds with no effect and is counted. Every other access to it, and the
+   words beside it, keep their typed refusals and are not counted. */
+static void test_expansion_timing_write(void) {
+  static const struct {
+    guest_op op;
+    machine_status status;
+    machine_stage stage;
+  } refusals[] = {
+      {{OP_STRB, 0x03400408U, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_STR, 0x0340040aU, 0x5aU}, MACHINE_STATUS_DATA_UNALIGNED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_STM, 0x03400408U, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_LDR(4), 0x03400408U, 0U}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_READ},
+      {{OP_STR, 0x03400400U, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_STR, 0x03400404U, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_STR, 0x0340040cU, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+  };
+  static const guest_op accepted[] = {
+      {OP_STR, 0x03400408U, 0x00000000U},
+      {OP_STR, 0x03400408U, 0xa5a5a5a5U},
+  };
+  machine *instance;
+  uint8_t *image;
+  event_log log;
+  machine_stop stop;
+  uint32_t before = 0U;
+  uint32_t after = 0U;
+  uint32_t word = 0U;
+  size_t row;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  (void)memset(&log, 0, sizeof(log));
+  build_access_image(image, accepted, COUNT_OF(accepted));
+  load_fixture(instance, image);
+  REQUIRE(machine_inspect_word(instance, 0x03400004U, &before) ==
+              MACHINE_STATUS_OK,
+          "CSysBits reads before the timing writes");
+  REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(accepted), observe,
+                          &log, &stop) == MACHINE_STATUS_BUDGET,
+          "two word stores of different values to the timing word both succeed");
+  REQUIRE(machine_inert_accesses(instance) == UINT64_C(2),
+          "both timing word stores are counted");
+  {
+    const machine_event *first = find_event(&log, MACHINE_EVENT_WRITE, 0U);
+    const machine_event *second = find_event(&log, MACHINE_EVENT_WRITE, 1U);
+    REQUIRE(first != NULL && second != NULL &&
+                first->address == UINT32_C(0x03400408) &&
+                second->address == UINT32_C(0x03400408) &&
+                first->value == UINT32_C(0) &&
+                second->value == UINT32_C(0xa5a5a5a5) &&
+                first->bus_status == MACHINE_BUS_OK &&
+                second->bus_status == MACHINE_BUS_OK,
+            "each timing word store is a successful bus write with its value");
+  }
+  REQUIRE(machine_inspect_word(instance, 0x03400004U, &after) ==
+              MACHINE_STATUS_OK && after == before,
+          "the timing word store changes no CSysBits value");
+  REQUIRE(machine_current_mapping(instance) == MACHINE_MAPPING_LOW_ROM,
+          "the timing word store does not change the low mapping");
+  REQUIRE(machine_inspect_word(instance, 0x03400408U, &word) ==
+              MACHINE_STATUS_DATA_UNMAPPED,
+          "the timing word stays unreadable");
+
+  for (row = 0U; row < COUNT_OF(refusals); row += 1U) {
+    machine_status status;
+    build_access_image(image, &refusals[row].op, 1U);
+    load_fixture(instance, image);
+    status = machine_advance(instance, 4U, NULL, NULL, &stop);
+    if (status != refusals[row].status ||
+        stop.stage != refusals[row].stage ||
+        machine_inert_accesses(instance) != UINT64_C(0)) {
+      (void)fprintf(stderr, "timing refusal row %zu\n", row);
+      REQUIRE(0, "each other access keeps its typed refusal and is not counted");
+    }
+  }
+  free(image);
+  machine_destroy(instance);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--write-inert-write") == 0) {
     return export_inert_write_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -7667,6 +7762,7 @@ int main(int argc, char **argv) {
   test_fence_words();
   test_clio_set_clear();
   test_refused_access_widths();
+  test_expansion_timing_write();
   test_decoder_sweep();
   test_return_property();
   if (failures != 0U) {

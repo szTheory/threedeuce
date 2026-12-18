@@ -403,6 +403,7 @@ a branch to `0x0340c000` runs two zero words and stops at `0x0340c008`.
 | `0x03400200` / `0x03400204` | Timer control 0 to 7, set / clear | any | the control bits, at both addresses | 0 |
 | `0x03400208` / `0x0340020c` | Timer control 8 to 15, set / clear | any | the control bits, at both addresses | 0 |
 | `0x03400220` | Timer slack | bits 9:0 | stored | 0 |
+| `0x03400408` | CLIO expansion bus type (timing fields) | any word | no effect | none |
 | `0x0340c000` | FMV card ID word | none | 0 | fixed |
 | `0x0340c004` | FMV card Uncle word | 0 | 0 | 0 |
 
@@ -414,9 +415,22 @@ its clear at `0x03400044` behave as before.
 The masks, timer words, fence enable and fence words are only stored. Real hardware would
 probably take vertical interrupts during this part of the boot.
 
+The machine counts the word writes it accepts and drops: those to
+`0x03400408` and to the four encoder offsets above. It counts reads and
+refused writes never. The horizontal delay and the MADAM revision strobe stay
+outside the count. The tracer reports the count in an `inert-accesses` line
+only when it is above zero. The machine also keeps a latch of every CLIO
+pending bit it has raised since reset, which the guest cannot clear. A set
+latch bit means the bit was raised, not that anything was delivered.
+
 These are assumptions that no board measurement supports:
 
 - Every stored word above resets to zero.
+- A word write of any value to `0x03400408` has no effect. No board was
+  measured and whether real hardware needs the timing fields is not known. A
+  read, a byte store, a block store, an unaligned store and the neighbouring
+  words at `0x03400400`, `0x03400404` and `0x0340040c` still stop at the bus
+  boundary.
 - The CLIO revision is `0x02020000` on an FZ-1.
 - `0x0340c000` reads zero: no expansion card fitted; no board measured; whether
   real hardware aborts or returns another value is not known.

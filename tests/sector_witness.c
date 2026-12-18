@@ -325,6 +325,8 @@ static void test_positive_and_failed_rearm(void) {
   REQUIRE(provider.calls == (size_t)0 &&
               read_is(instance, UINT32_C(0x03400040), UINT32_C(0)),
           "pre-deadline poll has no completion bit and no provider call");
+  REQUIRE(machine_raised_interrupts(instance) == UINT32_C(0),
+          "no pending bit is raised before the transfer deadline");
   REQUIRE(finish_to_deadline(instance, &provider, &trace),
           "single transfer completes at the exact modeled delay");
   REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_COMPLETE,
@@ -334,6 +336,8 @@ static void test_positive_and_failed_rearm(void) {
           "provider is called once for LBA 1 with exactly 2048-byte capacity");
   REQUIRE(read_is(instance, UINT32_C(0x03400040), UINT32_C(0x20000000)),
           "CLIO XBus completion bit publishes only after full copy");
+  REQUIRE(machine_raised_interrupts(instance) == UINT32_C(0x20000000),
+          "a completed read is latched as raised");
   REQUIRE(read_is(instance, SECTOR_GUARD_BEFORE, UINT32_C(0xdeadbeef)) &&
               read_is(instance, SECTOR_GUARD_AFTER, UINT32_C(0xdeadbeef)),
           "leading and trailing guest guard words stay intact");
@@ -347,11 +351,15 @@ static void test_positive_and_failed_rearm(void) {
           "guest stores the pre-poll and successful DMA words");
   REQUIRE(read_is(instance, UINT32_C(0x03400040), UINT32_C(0)),
           "guest acknowledgement clears the CLIO pending bit");
+  REQUIRE(machine_raised_interrupts(instance) == UINT32_C(0x20000000),
+          "the latch keeps a raised bit after the guest acknowledges it");
 
   /* A cold reset clears transient command, deadline and IRQ state, while the
      same valid provider remains attached for the next guest session. */
   REQUIRE(machine_reset(instance) == MACHINE_STATUS_OK,
           "reset prepares an independent failed-provider replay");
+  REQUIRE(machine_raised_interrupts(instance) == UINT32_C(0),
+          "reset clears the raised-interrupt latch");
   provider.mode = PROVIDER_FAIL_PARTIAL;
   previous_calls = provider.calls;
   (void)memset(&trace, 0, sizeof(trace));
@@ -370,6 +378,10 @@ static void test_positive_and_failed_rearm(void) {
   REQUIRE(read_is(instance, UINT32_C(0x03400040), UINT32_C(0)) &&
               read_is(instance, SECTOR_MARKER + UINT32_C(4), UINT32_C(0)),
           "failed transfer cannot publish stale IRQ or guest success marker");
+  REQUIRE(machine_raised_interrupts(instance) == UINT32_C(0),
+          "a failed provider transfer raises no pending bit");
+  REQUIRE(machine_raised_interrupts(NULL) == UINT32_C(0),
+          "a null instance has no raised bits");
   machine_destroy(instance);
   (void)free(image);
 }
@@ -416,6 +428,8 @@ static void test_reselect_cannot_reuse_previous_dma(void) {
               read_is(instance, SECTOR_DEST,
                       expected_word((size_t)0)),
           "reselect clears stale IRQ and cannot invoke provider or reuse destination");
+  REQUIRE(machine_raised_interrupts(instance) == UINT32_C(0x20000000),
+          "a re-select keeps the latch of the earlier completed read");
   machine_destroy(instance);
   (void)free(image);
 }
@@ -465,6 +479,8 @@ static void run_rejected_variant(uint8_t *image, size_t offset,
           "rejected or refused command never invokes sector provider");
   REQUIRE(read_is(instance, UINT32_C(0x03400040), UINT32_C(0)),
           "rejected or refused command leaves completion bit clear");
+  REQUIRE(machine_raised_interrupts(instance) == UINT32_C(0),
+          "rejected or refused command raises no pending bit");
   machine_destroy(instance);
 }
 
@@ -508,6 +524,8 @@ static void test_command_and_dma_rejections(void) {
                   provider.calls == (size_t)0 &&
                   read_is(instance, UINT32_C(0x03400040), UINT32_C(0)),
               "incomplete command has no scheduled success or provider call");
+      REQUIRE(machine_raised_interrupts(instance) == UINT32_C(0),
+              "an incomplete command raises no pending bit");
       machine_destroy(instance);
     } else {
       REQUIRE(0, "incomplete command machine admission");
