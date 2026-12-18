@@ -103,6 +103,8 @@ static int declared_a_button;
 static char captured_logs[8192];
 static size_t captured_logs_length;
 
+static size_t log_count(const char *needle);
+
 #define REQUIRE(condition, label)                                             \
   do {                                                                         \
     if (!(condition)) {                                                        \
@@ -572,6 +574,10 @@ static int run_positive_and_replacement(const char *fixture_path) {
     REQUIRE(0, "authored fixture admission");
     return 0;
   }
+  /* The stock start line is stock-only: an authored admission must not log
+     it, even though it also succeeds. Asserted before any clear_logs(). */
+  REQUIRE(log_count("THREEDEUCE_STOCK ") == (size_t)0,
+          "an authored admission logs no stock start line");
   check_unsupported_abi();
   run_seven_fields(1, 0);
   REQUIRE(strstr(captured_logs,
