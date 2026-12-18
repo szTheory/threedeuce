@@ -95,6 +95,8 @@ try:
             raise ValueError("archive member list differs from the seven-file allowlist")
         if not all(member.isfile() for member in members):
             raise ValueError("archive contains a non-regular member")
+        if any(member.size > 1048576 for member in members):
+            raise ValueError("archive member exceeds the size bound")
 except (OSError, tarfile.TarError, ValueError) as error:
     print("invalid package archive: " + str(error), file=sys.stderr)
     sys.exit(1)
@@ -103,7 +105,7 @@ PY
     return 1
   fi
   mkdir -p "$extract_dir"
-  tar -xzf "$archive_path" -C "$extract_dir"
+  tar -xzf --no-same-owner --no-same-permissions "$archive_path" -C "$extract_dir"
   (cd "$extract_dir" && \
     sha256sum "$core_name" "$info_name" "$fixture_name" threedeuce-deck.sh \
       es_systems.threedeuce.xml INSTALL.md | \
