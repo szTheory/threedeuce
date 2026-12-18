@@ -105,7 +105,7 @@ PY
     return 1
   fi
   mkdir -p "$extract_dir"
-  tar -xzf --no-same-owner --no-same-permissions "$archive_path" -C "$extract_dir"
+  tar --no-same-owner --no-same-permissions -xzf "$archive_path" -C "$extract_dir"
   (cd "$extract_dir" && \
     sha256sum "$core_name" "$info_name" "$fixture_name" threedeuce-deck.sh \
       es_systems.threedeuce.xml INSTALL.md | \
