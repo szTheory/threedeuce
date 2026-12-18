@@ -131,7 +131,7 @@ PY
   # The git-free package scan: the size rule always, and the value rule only
   # with a supplied config. The container has no ignored .env and never
   # receives the owner's value.
-  if ! "$firmware_gate" --package "$extract_dir"; then
+  if ! "$firmware_gate" --package "$extract_dir" >&2; then
     fail "package firmware boundary: refused"
   fi
   printf '%s\n' "package firmware boundary: pass" >&2
