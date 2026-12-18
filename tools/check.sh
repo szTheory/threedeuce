@@ -1209,6 +1209,19 @@ deck_helper_control() {
     THREEDEUCE_RETROARCH="$deck_stub" \
     sh "$deck_pkg/threedeuce-deck.sh" launch "$deck_dir/deck-content.bin"
 
+  # WR-02: the ES-DE entry advertises the uppercase suffix, so the helper must
+  # accept it too.
+  cp "$deck_pkg/$fixture_name" "$deck_dir/deck-content.TD3DIAG"
+  rm -f "$deck_stub.args"
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR HOME="$deck_home" \
+      THREEDEUCE_RETROARCH="$deck_stub" \
+      sh "$deck_pkg/threedeuce-deck.sh" launch "$deck_dir/deck-content.TD3DIAG" \
+      > "$deck_log" 2>&1; then
+    deck_fail 'uppercase extension launch'
+  fi
+  [ -f "$deck_stub.args" ] ||
+    deck_fail 'uppercase extension launch did not reach the frontend'
+
   deck_bad_pkg=$deck_dir/tampered-package
   cp -R "$deck_pkg" "$deck_bad_pkg"
   printf 'x' >> "$deck_bad_pkg/$core_name"

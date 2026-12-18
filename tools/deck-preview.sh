@@ -87,7 +87,7 @@ launch() {
   content=${1:-$data_dir/$fixture_name}
   [ "$#" -gt 0 ] && shift
   [ -f "$content" ] || { echo "content refused: not found" >&2; exit 2; }
-  case "$content" in *.td3diag) ;; *) echo "content refused: not a .td3diag file" >&2; exit 2 ;; esac
+  case "$content" in *.td3diag|*.TD3DIAG) ;; *) echo "content refused: not a .td3diag file" >&2; exit 2 ;; esac
   size=$(wc -c < "$content" | tr -d ' ')
   [ "$size" = "$fixture_size" ] || { echo "content refused: not the authored image size" >&2; exit 2; }
   core=${THREEDEUCE_CORE:-}
