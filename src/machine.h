@@ -204,6 +204,9 @@ machine_status machine_read_register(const machine *instance,
 machine_status machine_inspect_word(const machine *instance, uint32_t address,
                                     uint32_t *out_value);
 uint64_t machine_ticks(const machine *instance);
+/* Writes the model accepted and dropped since the last reset. 0 for a null
+   instance. */
+uint64_t machine_inert_accesses(const machine *instance);
 machine_mapping machine_current_mapping(const machine *instance);
 
 const char *machine_status_name(machine_status status);

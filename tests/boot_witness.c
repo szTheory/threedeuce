@@ -7372,7 +7372,28 @@ static int export_fault_fixture(const char *path, uint32_t word,
   return okay;
 }
 
+/* A word store the machine accepts and drops, then a neighbouring word store
+   it refuses: the count must show one. */
+static int export_inert_write_fixture(const char *path) {
+  const guest_op ops[] = {
+      {OP_STR, UINT32_C(0x03400408), UINT32_C(0x12345678)},
+      {OP_STR, UINT32_C(0x0340040c), UINT32_C(0x5a)},
+  };
+  uint8_t *image = (uint8_t *)malloc(BOOT_IMAGE_SIZE);
+  int okay;
+  if (image == NULL) {
+    return 0;
+  }
+  build_access_image(image, ops, COUNT_OF(ops));
+  okay = write_bytes(path, image, BOOT_IMAGE_SIZE);
+  free(image);
+  return okay;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 3 && strcmp(argv[1], "--write-inert-write") == 0) {
+    return export_inert_write_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (argc == 3 && strcmp(argv[1], "--write-fault-read") == 0) {
     return export_fault_fixture(argv[2], OP_LDR(4), 0U) ? EXIT_SUCCESS
                                                         : EXIT_FAILURE;
@@ -7571,7 +7592,8 @@ int main(int argc, char **argv) {
                   "--write-kernel-ram-device PATH|"
                   "--write-kernel-ram-device-none PATH|"
                   "--write-fault-read PATH|"
-                  "--write-fault-byte PATH|--write-fault-block PATH]\n");
+                  "--write-fault-byte PATH|--write-fault-block PATH|"
+                  "--write-inert-write PATH]\n");
     return EXIT_FAILURE;
   }
 

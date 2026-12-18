@@ -312,6 +312,8 @@ trace_smoke() {
   #   pass shows.
   # fault-read, -byte, -block: one refused access each. The width is observed,
   #   and only a write keeps its value, on a private line.
+  # inert-write: a word store the machine accepts and drops, then a word store
+  #   to the next word, which stays refused and is not counted.
   # kernel-create-skip, -create-loop: the creation address counts only after a
   #   C entry, and only once.
   # kernel-operator-early: the operator entry counts only after a C entry. This
@@ -333,7 +335,7 @@ trace_smoke() {
     kernel-operator-svc kernel-operator-skip kernel-swi fault-read fault-byte \
     fault-block kernel-create-skip kernel-create-loop kernel-operator-early \
     kernel-operator-twice kernel-ram-device \
-    kernel-ram-device-none; do
+    kernel-ram-device-none inert-write; do
     "$task_dir/boot_witness" "--write-$name" "$task_dir/$name.bin"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" > "$task_dir/$name.out"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" \

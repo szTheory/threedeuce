@@ -109,6 +109,9 @@
 #define MACHINE_CLIO_ADBIO_PINS UINT32_C(0x00000003)
 #define MACHINE_CLIO_ADBIO_DIRS UINT32_C(0x00000030)
 #define MACHINE_CLIO_ADBCTL UINT32_C(0x03400088)
+/* The expansion bus type register (timing fields) of the public CLIO header.
+   A word write is accepted and dropped. */
+#define MACHINE_CLIO_EXPANSION_TYPE UINT32_C(0x03400408)
 #define MACHINE_CLIO_HDELAY UINT32_C(0x03400080)
 #define MACHINE_CLIO_HDELAY_FIELDS UINT32_C(0x000000ff)
 /* Byte-wide NVRAM: one byte in each word of the window. */
@@ -196,6 +199,8 @@ struct machine {
   uint32_t clio_audout;
   uint32_t clio_cstatbits;
   uint32_t clio_irq_pending;
+  /* Word writes accepted and dropped since reset. */
+  uint64_t inert_accesses;
   uint32_t clio_adbio;
   uint32_t clio_adbctl;
   uint32_t xbus_dma_address;
@@ -380,6 +385,7 @@ static void reset_device_state(machine *instance) {
   instance->clio_audout = UINT32_C(0);
   instance->clio_cstatbits = MACHINE_CLIO_POWER_ON;
   instance->clio_irq_pending = UINT32_C(0);
+  instance->inert_accesses = UINT64_C(0);
   instance->clio_adbio = UINT32_C(0);
   instance->clio_adbctl = UINT32_C(0);
   instance->xbus_dma_address = UINT32_C(0);
@@ -709,6 +715,13 @@ static int valid_msysbits(uint32_t value) {
          ((value >> 5U) & UINT32_C(3)) != UINT32_C(3);
 }
 
+/* Saturating, so the count can never wrap back to a small value. */
+static void count_inert(machine *instance) {
+  if (instance->inert_accesses != UINT64_MAX) {
+    instance->inert_accesses += UINT64_C(1);
+  }
+}
+
 static machine_status write_word_at(machine *instance, uint32_t address,
                                     uint32_t value,
                                     machine_observer_fn observer,
@@ -889,6 +902,17 @@ static machine_status write_word_at(machine *instance, uint32_t address,
       address == MACHINE_BROOKTREE_BASE + UINT32_C(0x04) ||
       address == MACHINE_BROOKTREE_BASE + UINT32_C(0x08) ||
       address == MACHINE_BROOKTREE_BASE + UINT32_C(0x18)) {
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  /* Assumption (owner decision, 2026-12-17): a word write of any value to the
+     expansion bus type register has no effect here. No board was measured and
+     whether hardware needs the timing fields is not known. Reads, byte and
+     block stores and the neighbouring words stay refused. */
+  if (address == MACHINE_CLIO_EXPANSION_TYPE) {
+    count_inert(instance);
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);
@@ -2598,6 +2622,10 @@ const char *machine_video_result_name(machine_video_result result) {
 
 uint64_t machine_ticks(const machine *instance) {
   return instance == NULL ? UINT64_C(0) : instance->ticks;
+}
+
+uint64_t machine_inert_accesses(const machine *instance) {
+  return instance == NULL ? UINT64_C(0) : instance->inert_accesses;
 }
 
 machine_mapping machine_current_mapping(const machine *instance) {

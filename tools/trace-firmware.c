@@ -404,6 +404,10 @@ int main(int argc, char **argv) {
     (void)printf("private-instruction value=%08" PRIx32 "\n",
                  trace.last_fetch_value);
   }
+  if (machine_inert_accesses(instance) > UINT64_C(0)) {
+    (void)printf("inert-accesses count=%" PRIu64 "\n",
+                 machine_inert_accesses(instance));
+  }
   (void)printf("first-stop reason=%s stage=%s tick=%" PRIu64
                " address=%08" PRIx32 "\n",
                machine_status_name(status), machine_stage_name(stop.stage),
