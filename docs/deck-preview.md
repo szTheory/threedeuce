@@ -102,7 +102,8 @@ the authored fixture and refuses any other image at load. It copies:
   `~/ROMs/threedeuce/`.
 
 Override the core directory with `THREEDEUCE_CORE_DIR=<dir>` when detect shows
-an unusual install.
+an unusual install. Install records the directory it chose, and the installed
+launcher reads that record, so the override need not be repeated at launch.
 
 ## Launch from the command line
 
@@ -188,9 +189,13 @@ pad: red + sound? yes/no/not observed     (which physical button)
 FPS: <number or not observed>
 exit: clean / hung / not observed
 stock attempt (optional)
+boot logo seen: yes/no
 start line seen: yes/no
 first-stop reason word:
 picture held: yes/no
+controls available: menu + exit / menu only / exit only / neither
+exit: clean / hung / not observed
+FPS: <number or not observed>
 anything else:
 ```
 
