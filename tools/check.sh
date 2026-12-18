@@ -326,6 +326,10 @@ trace_smoke() {
   #   returned to before swi-return (too early), fetched in supervisor mode
   #   after a supervisor fetch (no user mode), and branched to in user mode (no
   #   return). The one return after swi-return goes elsewhere.
+  # kernel-ram-device-msr, -swi: the checkpoint is fetched in user mode straight
+  #   after supervisor mode, with no software interrupt at the word before it.
+  #   One falls through an MSR to user mode, the other is returned to from a
+  #   software interrupt elsewhere. The return line must not print.
   for name in fixture full-rom remap-fault loop config-remap config-stop \
     dram-entry dram-stay sizing-entry sizing-wrong vram-entry \
     kernel-entry kernel-other kernel-bypass kernel-vram kernel-rom \
@@ -335,7 +339,8 @@ trace_smoke() {
     kernel-operator-svc kernel-operator-skip kernel-swi fault-read fault-byte \
     fault-block kernel-create-skip kernel-create-loop kernel-operator-early \
     kernel-operator-twice kernel-ram-device \
-    kernel-ram-device-none inert-write; do
+    kernel-ram-device-none kernel-ram-device-msr kernel-ram-device-swi \
+    inert-write; do
     "$task_dir/boot_witness" "--write-$name" "$task_dir/$name.bin"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" > "$task_dir/$name.out"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" \

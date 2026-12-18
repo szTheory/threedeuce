@@ -63,6 +63,10 @@ typedef struct trace_state {
   unsigned private_returns;
   uint32_t last_fetch_value;
   uint32_t last_fetch_mode;
+  /* The last successful user-mode fetch: its address and word. */
+  uint32_t last_user_address;
+  uint32_t last_user_word;
+  int last_user_seen;
   /* The last fetch from the C entry on, or 0 if it was not from DRAM. */
   uint32_t previous_fetch;
   unsigned char branch_seen[TRACE_BRANCH_SOURCES];
@@ -196,14 +200,23 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
                  " mode=%02" PRIx32 "\n",
                  event->tick, event->address, event->mode);
   }
-  /* last_fetch_mode still holds the previous fetch here. The line means a
-     user-mode fetch of the address straight after supervisor mode, no more: it
-     does not show which call, if any, returned there, or with what value. A
-     supervisor MSR that falls through into user mode meets it too. */
+  /* last_fetch_mode and the last user fetch still hold the previous fetches
+     here. The line means a user-mode fetch of the address straight after
+     supervisor mode, preceded by a user-mode software interrupt at the word
+     before it. It does not show which call that was or that its handler did
+     its work. The software-interrupt-word clause has no reachable negative
+     today, because a software interrupt is the only way from user to
+     supervisor mode. It stays as defence for the next exception type and is
+     not counted as controlled. The address clause is what the MSR and other
+     software interrupt guests control. */
   if (swi_return_before && !state->ram_return_seen &&
       event->mode == TRACE_USER_MODE &&
       state->last_fetch_mode == TRACE_SUPERVISOR_MODE &&
-      event->address == TRACE_RAM_DEVICE_RETURN) {
+      event->address == TRACE_RAM_DEVICE_RETURN &&
+      state->last_user_seen &&
+      state->last_user_address == TRACE_RAM_DEVICE_RETURN - UINT32_C(4) &&
+      (state->last_user_word & UINT32_C(0x0f000000)) ==
+          UINT32_C(0x0f000000)) {
     state->ram_return_seen = 1;
     (void)printf("ram-device-return tick=%" PRIu64 " address=%08" PRIx32
                  " mode=%02" PRIx32 "\n",
@@ -290,6 +303,12 @@ static void trace_event(void *context, const machine_event *event) {
   if (event->kind == MACHINE_EVENT_FETCH) {
     state->last_fetch_value = event->value;
     state->last_fetch_mode = event->mode;
+    if (event->mode == TRACE_USER_MODE &&
+        event->bus_status == MACHINE_BUS_OK) {
+      state->last_user_address = event->address;
+      state->last_user_word = event->value;
+      state->last_user_seen = 1;
+    }
   }
   if ((event->kind == MACHINE_EVENT_READ ||
        event->kind == MACHINE_EVENT_WRITE) &&

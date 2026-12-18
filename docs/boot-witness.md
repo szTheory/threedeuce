@@ -652,13 +652,16 @@ does not use up the line. They report fetches only: they do not show that the
 kernel handler works or did the right thing.
 
 A `ram-device-return` line reports the first fetch of `0x000210f0` that meets
-all four conditions: a successful DRAM fetch, in user mode, after `swi-return`,
-whose previous fetch was in supervisor mode. The address comes from static
-reading of where the RAM device's `CreateItem` software interrupt returns. The
-line shows a user-mode fetch of that address straight after supervisor mode. It
-does not show that this call returned: any other return from supervisor mode to
-the address, or an `MSR` to user mode in the instruction before it, meets the
-same conditions. Nor does it show a valid item or a working driver.
+all five conditions: a successful DRAM fetch, in user mode, after `swi-return`,
+whose previous fetch was in supervisor mode, and whose previous user-mode fetch
+was a software interrupt word at `0x000210ec`, the word before it. The address
+comes from static reading of where the RAM device's `CreateItem` software
+interrupt returns. The line shows a user-mode fetch of that address straight
+after supervisor mode, preceded by a user-mode software interrupt at the word
+before it. It does not show which call that was or that its handler did its
+work. An `MSR` to user mode that falls through, and a software interrupt
+elsewhere whose handler returns to the address, do not print it. Nor does it
+show a valid item or a working driver.
 
 The first-stop tick is the zero-based attempted instruction where a guest
 fault occurs. `guest-work attempted` is the total attempt count, including a
