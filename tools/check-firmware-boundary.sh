@@ -282,12 +282,30 @@ controls() {
     control_fail "the planted package member was refused with the wrong sentence"
 
   # (e) A scan that cannot resolve a repository is a refusal, not a pass.
-  if (cd "$controls" &&
-      "$gate" --tree --env-file "$config") > "$controls/norepo.out" 2>&1; then
-    control_fail "the tree scan passed outside a repository"
+  # TMPDIR can itself sit inside a checkout, where the scan would find that
+  # repository and could fail for the wrong reason. Build the scan directory
+  # outside any repository and assert that before trusting the result; if none
+  # is available, skip with a named reason rather than misreading it.
+  outside_repo=$(mktemp -d "${TMPDIR:-/tmp}/threedeuce-firmware-boundary-outside.XXXXXX")
+  if (cd "$outside_repo" &&
+      git rev-parse --show-toplevel > /dev/null 2>&1); then
+    rm -rf "$outside_repo"
+    outside_repo=$(mktemp -d /tmp/threedeuce-firmware-boundary-outside.XXXXXX)
   fi
-  grep -Fqx 'The tracked-tree search could not run.' "$controls/norepo.out" ||
-    control_fail "the tree scan outside a repository was refused with the wrong sentence"
+  if (cd "$outside_repo" &&
+      git rev-parse --show-toplevel > /dev/null 2>&1); then
+    rm -rf "$outside_repo"
+    printf '%s\n' \
+      'firmware boundary control: outside-repository scan skipped; no repository-free temporary directory' >&2
+  else
+    if (cd "$outside_repo" &&
+        "$gate" --tree --env-file "$config") > "$controls/norepo.out" 2>&1; then
+      control_fail "the tree scan passed outside a repository"
+    fi
+    grep -Fqx 'The tracked-tree search could not run.' "$controls/norepo.out" ||
+      control_fail "the tree scan outside a repository was refused with the wrong sentence"
+    rm -rf "$outside_repo"
+  fi
 
   # (f) A 1 MiB blob in the index but absent from disk is still refused:
   # Detection A measures the tracked object, not the working-tree copy.
