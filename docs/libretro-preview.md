@@ -75,8 +75,11 @@ logical; keyboard X in a desktop preview) turns the mark red and plays a short
 tone, and View + Menu returns to ES-DE.
 
 The package is authored-only: it carries no firmware, and the helper unsets
-`THREEDEUCE_PREVIEW_STOCK` on every run. The core's own gated stock option is
-documented separately in the note above and is not exercised by this install.
+`THREEDEUCE_PREVIEW_STOCK` on every run. The helper checks only the `.td3diag`
+suffix and the exact 524288-byte size of the content; the core compares the
+loaded image with the authored fixture and refuses any other image at load. The
+core's own gated stock option is documented separately in the note above and is
+not exercised by this install.
 
 ## Included component provenance
 

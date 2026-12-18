@@ -89,7 +89,9 @@ sh package/threedeuce-deck.sh install
 ```
 
 It refuses (exit 2, path-free message) unless the manifest verifies and the
-content is the authored 524288-byte image. It copies:
+packaged content is a `.td3diag` file of exactly 524288 bytes. The helper checks
+only the name and size, not the bytes; the core compares the loaded image with
+the authored fixture and refuses any other image at load. It copies:
 
 - the core to the detected core directory;
 - the core info, the content and the ES-DE entry to `~/.local/share/threedeuce/`;
@@ -190,8 +192,9 @@ anything else:
 
 The Opera firmware is the owner's own file and stays on the owner's storage,
 never in this package, these steps, any report or any chat. A later phase adds
-an explicit local opt-in. This package's helper has no stock path and refuses
-any content that is not the authored 524288-byte image.
+an explicit local opt-in. This package's helper has no stock path and accepts
+only a `.td3diag` file of the authored 524288-byte size; the core refuses any
+non-authored image at load.
 
 ## Uninstall
 
