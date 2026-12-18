@@ -1338,6 +1338,8 @@ case "$mode" in
     tools/check-public-tree.sh --index
     tools/check-public-tree.sh --history HEAD
     tools/check-ci-policy.sh
+    tools/check-firmware-boundary.sh --tree
+    tools/check-firmware-boundary.sh --controls
     preview_limit_control
     checker_controls
     compile_witness
