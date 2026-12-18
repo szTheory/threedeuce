@@ -207,7 +207,7 @@ Opera firmware is the owner's own file and stays on the owner's storage, never
 in this package, these steps, any report or any chat.
 
 The core takes exactly a 1 MiB image only when `THREEDEUCE_PREVIEW_STOCK` is set
-for that launch. This recipe invokes the frontend directly; it never goes
+to `1` for that launch. This recipe invokes the frontend directly; it never goes
 through the shipped helper, which unsets the opt-in and refuses non-authored
 content.
 
