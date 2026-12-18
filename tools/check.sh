@@ -227,6 +227,11 @@ preview_limit_control() {
       exit 1
     fi
   done
+  # The host-only controls for the pinned glibc ceiling, the libc-only NEEDED
+  # contract, the own-duration headroom shape and the receipt comparisons. They
+  # are pure shell, so they run here rather than only in container qualification.
+  "$preview" --controls ||
+    { echo "preview controls: failed" >&2; exit 1; }
   echo "preview limit control: pass"
 }
 
