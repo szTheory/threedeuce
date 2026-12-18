@@ -240,6 +240,218 @@ worker_run_abi() {
     "$extract_dir/$core_name" "$extract_dir/$fixture_name"
 }
 
+# True when its one argument carries no disclosed home value and no absolute
+# home-directory path. The helper's own output is held to this; RetroArch's log
+# legitimately names the installed core and is never passed here.
+deck_text_is_path_free() {
+  case "$1" in
+    *"$deck_home"*) return 1 ;;
+  esac
+  if printf '%s\n' "$1" | grep -Eq '/(Users|home)/[A-Za-z0-9._-]+/'; then
+    return 1
+  fi
+  return 0
+}
+
+# Assert one refusal: exit 2, the exact fixed message, a path-free message and
+# no frontend log, so the refusal happened before any launch.
+deck_assert_refusal() { # NAME MESSAGE OUTPUT_LOG STATUS FRONTEND_LOG
+  deck_refusal_name=$1
+  deck_refusal_message=$2
+  deck_refusal_output=$3
+  deck_refusal_status=$4
+  deck_refusal_frontend=$5
+  [ "$deck_refusal_status" -eq 2 ] ||
+    fail "Deck helper refusal exited $deck_refusal_status, not 2: $deck_refusal_name"
+  grep -Fqx "$deck_refusal_message" "$deck_refusal_output" ||
+    fail "Deck helper refusal message changed: $deck_refusal_name"
+  deck_text_is_path_free "$(cat "$deck_refusal_output")" ||
+    fail "helper output disclosed a home path"
+  [ ! -e "$deck_refusal_frontend" ] ||
+    fail "a frontend ran after a refusal: $deck_refusal_name"
+  printf 'deck helper refusal: %s refused\n' "$deck_refusal_name"
+}
+
+# DECK-03: detect, four refusals, a recovery launch and the stock scrub through
+# the helper installed in the task-local home above.
+worker_run_deck_controls() {
+  extract_dir=$1
+  work_root=$2
+  task_home=$3
+  runtime_dir=$work_root/runtime
+  config_path=$runtime_dir/retroarch.cfg
+  launcher=$task_home/.local/bin/threedeuce-launch
+  content=$task_home/.local/share/threedeuce/$fixture_name
+  entry=$task_home/.local/share/threedeuce/es_systems.threedeuce.xml
+  installed_core=$task_home/.config/retroarch/cores/$core_name
+  rom_copy=$task_home/ROMs/threedeuce/$fixture_name
+
+  [ -f "$installed_core" ] ||
+    installed_core=$task_home/.var/app/org.libretro.RetroArch/config/retroarch/cores/$core_name
+  [ -f "$rom_copy" ] ||
+    rom_copy=$task_home/Emulation/roms/threedeuce/$fixture_name
+  [ -f "$installed_core" ] ||
+    fail "Deck helper did not install the core into the task-local home"
+  [ -f "$content" ] || fail "Deck helper did not install the authored content"
+  [ -f "$entry" ] || fail "Deck helper did not keep the ES-DE entry with its data"
+  [ -x "$launcher" ] || fail "Deck helper did not install an executable launcher"
+  [ -f "$rom_copy" ] ||
+    fail "Deck helper did not copy the authored content under the ROM directory"
+
+  deck_home=$task_home
+  if deck_text_is_path_free "$deck_home/diagnostics"; then
+    fail "path-free control accepted a planted home path"
+  fi
+  deck_text_is_path_free "detect: install kinds and yes/no only, no paths" ||
+    fail "path-free control refused a fixed line"
+  printf '%s\n' "path-free control: pass"
+
+  # The install and first launch output are held to the same rule as detect.
+  deck_text_is_path_free "$(cat "$runtime_dir/helper-install.log")" ||
+    fail "helper output disclosed a home path"
+  deck_text_is_path_free "$(cat "$runtime_dir/helper-launch.log")" ||
+    fail "helper output disclosed a home path"
+
+  detect_output=$runtime_dir/helper-detect.log
+  if env HOME="$task_home" sh "$extract_dir/threedeuce-deck.sh" detect \
+      > "$detect_output" 2>&1; then
+    :
+  else
+    tail -n 100 "$detect_output" >&2 || true
+    fail "Deck helper detect failed"
+  fi
+  for detect_key in retroarch-flatpak retroarch-native-on-path \
+      retroarch-native-core-dir esde-data-dir threedeuce-core-installed; do
+    grep -q "^$detect_key: " "$detect_output" ||
+      fail "Deck helper detect lost the $detect_key line"
+  done
+  grep -qx 'retroarch-native-on-path: yes' "$detect_output" ||
+    fail "Deck helper detect did not find RetroArch on PATH"
+  deck_text_is_path_free "$(cat "$detect_output")" ||
+    fail "helper output disclosed a home path"
+  printf '%s\n' "deck helper detect: pass"
+
+  # 1. Launch with the core moved aside.
+  mv "$installed_core" "$runtime_dir/refused-core.kept"
+  deck_status=0
+  deck_output=$runtime_dir/refusal-missing-core.log
+  deck_frontend=$runtime_dir/refusal-missing-core-retroarch.log
+  rm -f "$deck_frontend"
+  env HOME="$task_home" sh "$launcher" launch "$content" --config "$config_path" \
+    --log-file "$deck_frontend" --max-frames 2 > "$deck_output" 2>&1 ||
+    deck_status=$?
+  deck_assert_refusal missing-core 'core refused: not installed (run install)' \
+    "$deck_output" "$deck_status" "$deck_frontend"
+  mv "$runtime_dir/refused-core.kept" "$installed_core"
+
+  # 2. A 1 MiB file under the authored name.
+  head -c 1048576 /dev/zero > "$runtime_dir/wrong.td3diag"
+  deck_status=0
+  deck_output=$runtime_dir/refusal-wrong-size.log
+  deck_frontend=$runtime_dir/refusal-wrong-size-retroarch.log
+  rm -f "$deck_frontend"
+  env HOME="$task_home" sh "$launcher" launch "$runtime_dir/wrong.td3diag" \
+    --config "$config_path" --log-file "$deck_frontend" --max-frames 2 \
+    > "$deck_output" 2>&1 || deck_status=$?
+  deck_assert_refusal wrong-size 'content refused: not the authored image size' \
+    "$deck_output" "$deck_status" "$deck_frontend"
+
+  # 3. An authored-size file with another extension.
+  head -c 524288 /dev/zero > "$runtime_dir/wrong.bin"
+  deck_status=0
+  deck_output=$runtime_dir/refusal-wrong-extension.log
+  deck_frontend=$runtime_dir/refusal-wrong-extension-retroarch.log
+  rm -f "$deck_frontend"
+  env HOME="$task_home" sh "$launcher" launch "$runtime_dir/wrong.bin" \
+    --config "$config_path" --log-file "$deck_frontend" --max-frames 2 \
+    > "$deck_output" 2>&1 || deck_status=$?
+  deck_assert_refusal wrong-extension 'content refused: not a .td3diag file' \
+    "$deck_output" "$deck_status" "$deck_frontend"
+
+  # 4. A copied package with one byte appended to the core, into a fresh home.
+  refused_package=$runtime_dir/refused-package
+  refused_home=$runtime_dir/refused-home
+  rm -rf "$refused_package" "$refused_home"
+  cp -R "$extract_dir" "$refused_package"
+  mkdir -p "$refused_home"
+  printf 'x' >> "$refused_package/$core_name"
+  deck_status=0
+  deck_output=$runtime_dir/refusal-tampered-package.log
+  deck_frontend=$runtime_dir/refusal-tampered-package-frontend.log
+  rm -f "$deck_frontend"
+  env HOME="$refused_home" sh "$refused_package/threedeuce-deck.sh" install \
+    > "$deck_output" 2>&1 || deck_status=$?
+  deck_assert_refusal tampered-package \
+    'package manifest does not match; nothing installed' \
+    "$deck_output" "$deck_status" "$deck_frontend"
+  [ ! -e "$refused_home/.config/retroarch/cores/$core_name" ] ||
+    fail "Refused package install wrote a core file"
+  [ ! -e "$refused_home/.local/share/threedeuce/$fixture_name" ] ||
+    fail "Refused package install wrote a content file"
+  [ ! -e "$refused_home/.local/bin/threedeuce-launch" ] ||
+    fail "Refused package install wrote a launcher"
+
+  # The authored launch still passes with the core restored.
+  recovery_output=$runtime_dir/helper-recovery.log
+  recovery_frontend=$runtime_dir/helper-recovery-retroarch.log
+  rm -f "$recovery_frontend"
+  if env HOME="$task_home" \
+      XDG_CONFIG_HOME="$runtime_dir/xdg/config" \
+      XDG_DATA_HOME="$runtime_dir/xdg/data" \
+      XDG_CACHE_HOME="$runtime_dir/xdg/cache" \
+      XDG_STATE_HOME="$runtime_dir/xdg/state" \
+      XDG_RUNTIME_DIR="$runtime_dir/xdg/runtime" \
+      LIBGL_ALWAYS_SOFTWARE=1 \
+      timeout --signal=TERM --kill-after=3s "${startup_limit}s" \
+      xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' \
+      sh "$launcher" launch "$content" --verbose --config "$config_path" \
+      --log-file "$recovery_frontend" --max-frames 12 \
+      > "$recovery_output" 2>&1; then
+    :
+  else
+    tail -n 100 "$recovery_output" >&2 || true
+    fail "Deck helper recovery launch failed"
+  fi
+  grep -Fq 'THREEDEUCE_STARTUP frame=blue tick=208542' "$recovery_frontend" ||
+    fail "Deck helper recovery launch did not expose the authored marker"
+  deck_text_is_path_free "$(cat "$recovery_output")" ||
+    fail "helper output disclosed a home path"
+  printf '%s\n' "deck helper recovery: pass"
+
+  # The stock opt-in is exported only into this one subprocess; the helper
+  # unsets it, and the authored run still reaches the marker.
+  scrub_output=$runtime_dir/stock-scrub.log
+  scrub_frontend=$runtime_dir/stock-scrub-retroarch.log
+  rm -f "$scrub_frontend"
+  if env HOME="$task_home" THREEDEUCE_PREVIEW_STOCK=1 \
+      XDG_CONFIG_HOME="$runtime_dir/xdg/config" \
+      XDG_DATA_HOME="$runtime_dir/xdg/data" \
+      XDG_CACHE_HOME="$runtime_dir/xdg/cache" \
+      XDG_STATE_HOME="$runtime_dir/xdg/state" \
+      XDG_RUNTIME_DIR="$runtime_dir/xdg/runtime" \
+      LIBGL_ALWAYS_SOFTWARE=1 \
+      timeout --signal=TERM --kill-after=3s "${startup_limit}s" \
+      xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' \
+      sh "$launcher" launch "$content" --verbose --config "$config_path" \
+      --log-file "$scrub_frontend" --max-frames 2 \
+      > "$scrub_output" 2>&1; then
+    :
+  else
+    tail -n 100 "$scrub_output" >&2 || true
+    fail "Stock scrub run failed"
+  fi
+  if grep -Fq 'THREEDEUCE_STARTUP frame=blue tick=208542' "$scrub_frontend"; then
+    :
+  else
+    printf '%s\n' "Stock scrub marker missing; helper output follows:" >&2
+    tail -n 100 "$scrub_output" >&2 || true
+    fail "Stock scrub run did not expose the authored marker"
+  fi
+  deck_text_is_path_free "$(cat "$scrub_output")" ||
+    fail "helper output disclosed a home path"
+  printf '%s\n' "stock scrub: pass"
+}
+
 worker_run_startup() {
   extract_dir=$1
   work_root=$2
@@ -351,6 +563,8 @@ EOF
     fail "Deck helper output disclosed the task-local home path"
   fi
   printf '%s\n' "deck helper output carries no home path"
+
+  worker_run_deck_controls "$extract_dir" "$work_root" "$task_home"
 }
 
 worker_installed_checks() {
