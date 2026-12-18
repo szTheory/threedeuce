@@ -70,7 +70,7 @@ install_all() {
   size=$(wc -c < "$fixture_name" | tr -d ' ')
   [ "$size" = "$fixture_size" ] || { echo "content is not the authored image; nothing installed" >&2; exit 2; }
   if [ -n "${THREEDEUCE_CORE_DIR:-}" ]; then cores=$THREEDEUCE_CORE_DIR; kind=override
-  elif have_flatpak_app $flatpak_id || [ -d "$flatpak_cores" ]; then cores=$flatpak_cores; kind=flatpak
+  elif have_flatpak_app $flatpak_id; then cores=$flatpak_cores; kind=flatpak
   else cores=$native_cores; kind=native; fi
   mkdir -p "$cores" "$data_dir" "$bin_dir"
   cp "$core_name" "$cores/$core_name"
