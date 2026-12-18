@@ -4,7 +4,7 @@ cd "$(git rev-parse --show-toplevel)"
 
 mode=${1:-full}
 if [ "$#" -gt 2 ]; then
-  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--try-check|--write-play-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
   exit 2
 fi
 case "$mode" in
@@ -1057,6 +1057,167 @@ stock_preview_control() {
   echo "stock preview control: pass"
 }
 
+# The shipped Deck helper, run through sh against a task-local package built from
+# the working tree: install, detect, a stubbed launch and the five refusals.
+deck_helper_control() {
+  if ! command -v sha256sum > /dev/null 2>&1; then
+    echo "deck helper control: sha256sum is required and was not found" >&2
+    exit 1
+  fi
+  deck_dir=$task_dir/deck
+  deck_pkg=$deck_dir/package
+  deck_home=$deck_dir/home
+  deck_stub=$deck_dir/retroarch-stub
+  deck_log=$deck_dir/deck.log
+  core_name=threedeuce_libretro.so
+  info_name=threedeuce_libretro.info
+  fixture_name=threedeuce-diagnostic.td3diag
+  mkdir -p "$deck_pkg" "$deck_home"
+  cp packaging/threedeuce_libretro.info "$deck_pkg/$info_name"
+  # A placeholder core: this control never loads it in a frontend.
+  printf 'placeholder core; no frontend loads it here\n' > "$deck_pkg/$core_name"
+  "$task_dir/play_witness" --write-fixture "$deck_pkg/$fixture_name"
+  cp docs/libretro-preview.md "$deck_pkg/INSTALL.md"
+  cp tools/deck-preview.sh "$deck_pkg/threedeuce-deck.sh"
+  cp packaging/es_systems.threedeuce.xml "$deck_pkg/es_systems.threedeuce.xml"
+  chmod 755 "$deck_pkg/threedeuce-deck.sh"
+  (cd "$deck_pkg" && sha256sum "$core_name" "$info_name" "$fixture_name" \
+    threedeuce-deck.sh es_systems.threedeuce.xml INSTALL.md > SHA256SUMS)
+
+  deck_fail() {
+    echo "deck helper control failed: $1" >&2
+    cat "$deck_log" >&2 || true
+    exit 1
+  }
+  # deck_refused MESSAGE NAME COMMAND...: exit is non-zero and the output is
+  # exactly the fixed message.
+  deck_refused() {
+    deck_expected=$1
+    deck_case=$2
+    shift 2
+    if "$@" > "$deck_log" 2>&1; then
+      deck_fail "$deck_case was accepted"
+    fi
+    [ "$(cat "$deck_log")" = "$deck_expected" ] ||
+      deck_fail "$deck_case refused with the wrong message"
+  }
+
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR -u THREEDEUCE_RETROARCH \
+      HOME="$deck_home" sh "$deck_pkg/threedeuce-deck.sh" install \
+      > "$deck_log" 2>&1; then
+    deck_fail 'install'
+  fi
+  deck_core=$deck_home/.config/retroarch/cores/$core_name
+  deck_data=$deck_home/.local/share/threedeuce
+  deck_launcher=$deck_home/.local/bin/threedeuce-launch
+  deck_rom=$deck_home/ROMs/threedeuce/$fixture_name
+  [ -f "$deck_core" ] || deck_fail 'core placement'
+  [ -f "$deck_data/$info_name" ] || deck_fail 'info placement'
+  [ -f "$deck_data/$fixture_name" ] || deck_fail 'content placement'
+  [ -f "$deck_data/es_systems.threedeuce.xml" ] || deck_fail 'entry placement'
+  [ -f "$deck_launcher" ] && [ -x "$deck_launcher" ] ||
+    deck_fail 'launcher placement'
+  [ -f "$deck_rom" ] || deck_fail 'rom placement'
+  for placed in "$deck_core" "$deck_data/$info_name" "$deck_data/$fixture_name" \
+    "$deck_data/es_systems.threedeuce.xml" "$deck_launcher" "$deck_rom"; do
+    case "$placed" in
+      "$deck_home"/*) ;;
+      *) deck_fail 'install placed a file outside the task-local home' ;;
+    esac
+  done
+
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR -u THREEDEUCE_RETROARCH \
+      HOME="$deck_home" sh "$deck_pkg/threedeuce-deck.sh" detect \
+      > "$deck_log" 2>&1; then
+    deck_fail 'detect'
+  fi
+  for key in os arch glibc flatpak-present retroarch-flatpak \
+    retroarch-native-on-path retroarch-appimage esde-flatpak \
+    threedeuce-core-installed; do
+    grep -q "^$key:" "$deck_log" || deck_fail "detect key $key"
+  done
+  if grep -qF "$deck_home" "$deck_log" ||
+    grep -qE '/(Users|home)/[A-Za-z0-9._-]+/' "$deck_log"; then
+    deck_fail 'detect output carries a home path'
+  fi
+
+  printf '%s\n' '#!/bin/sh' \
+    'printf '\''%s\n'\'' "$@" > "$0.args"' \
+    'printf '\''%s\n'\'' "${THREEDEUCE_PREVIEW_STOCK-unset}" > "$0.stock"' \
+    > "$deck_stub"
+  chmod +x "$deck_stub"
+  rm -f "$deck_stub.args" "$deck_stub.stock"
+  # The stock opt-in is exported here; the helper must unset it before the
+  # frontend starts, so the stub records it as unset.
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR HOME="$deck_home" \
+      THREEDEUCE_RETROARCH="$deck_stub" THREEDEUCE_PREVIEW_STOCK=1 \
+      sh "$deck_pkg/threedeuce-deck.sh" launch > "$deck_log" 2>&1; then
+    deck_fail 'launch with the stub'
+  fi
+  [ -f "$deck_stub.args" ] || deck_fail 'stub was not reached'
+  { read -r deck_load && read -r deck_core_arg && read -r deck_content_arg &&
+    ! read -r _; } < "$deck_stub.args" || deck_fail 'stub argument count'
+  [ "$deck_load" = '-L' ] || deck_fail 'stub load flag'
+  [ "$deck_core_arg" = "$deck_core" ] || deck_fail 'stub core path'
+  [ "$deck_content_arg" = "$deck_data/$fixture_name" ] ||
+    deck_fail 'stub content path'
+  [ "$(cat "$deck_stub.stock")" = unset ] ||
+    deck_fail 'stock opt-in reached the frontend'
+  if grep -qF "$deck_home" "$deck_log" ||
+    grep -qE '/(Users|home)/[A-Za-z0-9._-]+/' "$deck_log"; then
+    deck_fail 'launch output carries a home path'
+  fi
+
+  deck_empty_home=$deck_dir/empty-home
+  mkdir -p "$deck_empty_home"
+  rm -f "$deck_stub.args"
+  deck_refused 'core refused: not installed (run install)' 'missing core' \
+    env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR HOME="$deck_empty_home" \
+    THREEDEUCE_RETROARCH="$deck_stub" \
+    sh "$deck_pkg/threedeuce-deck.sh" launch "$deck_pkg/$fixture_name"
+  [ ! -e "$deck_stub.args" ] ||
+    deck_fail 'missing-core refusal still ran the frontend'
+
+  head -c 1048576 /dev/zero > "$deck_dir/deck-large.td3diag"
+  deck_refused 'content refused: not the authored image size' \
+    'oversized content' \
+    env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR HOME="$deck_home" \
+    THREEDEUCE_RETROARCH="$deck_stub" \
+    sh "$deck_pkg/threedeuce-deck.sh" launch "$deck_dir/deck-large.td3diag"
+
+  cp "$deck_pkg/$fixture_name" "$deck_dir/deck-content.bin"
+  deck_refused 'content refused: not a .td3diag file' 'wrong extension' \
+    env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR HOME="$deck_home" \
+    THREEDEUCE_RETROARCH="$deck_stub" \
+    sh "$deck_pkg/threedeuce-deck.sh" launch "$deck_dir/deck-content.bin"
+
+  deck_bad_pkg=$deck_dir/tampered-package
+  cp -R "$deck_pkg" "$deck_bad_pkg"
+  printf 'x' >> "$deck_bad_pkg/$core_name"
+  deck_bad_home=$deck_dir/tampered-home
+  mkdir -p "$deck_bad_home"
+  deck_refused 'package manifest does not match; nothing installed' \
+    'tampered package' \
+    env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR HOME="$deck_bad_home" \
+    sh "$deck_bad_pkg/threedeuce-deck.sh" install
+  [ ! -d "$deck_bad_home/.local" ] && [ ! -d "$deck_bad_home/.config" ] ||
+    deck_fail 'tampered package wrote into the home'
+
+  deck_missing_pkg=$deck_dir/missing-entry-package
+  cp -R "$deck_pkg" "$deck_missing_pkg"
+  rm "$deck_missing_pkg/es_systems.threedeuce.xml"
+  deck_missing_home=$deck_dir/missing-entry-home
+  mkdir -p "$deck_missing_home"
+  deck_refused 'package file missing: es_systems.threedeuce.xml' \
+    'missing entry' \
+    env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR HOME="$deck_missing_home" \
+    sh "$deck_missing_pkg/threedeuce-deck.sh" install
+  [ ! -d "$deck_missing_home/.local" ] && [ ! -d "$deck_missing_home/.config" ] ||
+    deck_fail 'missing-entry package wrote into the home'
+
+  echo "deck helper control: pass"
+}
+
 case "$mode" in
   --platform)
     # The portable subset for hosts that pull requests do not cover.
@@ -1104,6 +1265,10 @@ case "$mode" in
   --try-check)
     compile_play
     try_preview_control
+    ;;
+  --deck-check)
+    compile_play
+    deck_helper_control
     ;;
   --write-play-fixture)
     if [ "$#" -ne 2 ]; then
@@ -1200,6 +1365,7 @@ case "$mode" in
     trace_smoke
     trace_stock_control
     try_preview_control
+    deck_helper_control
     # The branch table is indexed by guest addresses, so its two controls also
     # run under both sanitizers, against the transcripts just checked.
     # shellcheck disable=SC2086
@@ -1222,7 +1388,7 @@ case "$mode" in
     echo "gate-time-seconds=$((end_time - start_time))"
     ;;
   *)
-    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--try-check|--write-play-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
     exit 2
     ;;
 esac

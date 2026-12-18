@@ -113,6 +113,79 @@ PY
     [ -f "$extract_dir/threedeuce-deck.sh" ] &&
     [ -f "$extract_dir/es_systems.threedeuce.xml" ] ||
     fail "Package member is missing after extraction"
+  # The size bound reads the extracted content, not the compressed archive.
+  for member_path in "$extract_dir"/*; do
+    [ -f "$member_path" ] || continue
+    member_size=$(wc -c < "$member_path" | tr -d ' ')
+    [ "$member_size" -le 1048576 ] || fail "archive member exceeds the size bound"
+  done
+  # The digest is this function's stdout return value, so gate lines go to
+  # stderr; a worker run that redirects stdout still shows them.
+  printf '%s\n' "member size bound: pass" >&2
+  if ! python3 - "$extract_dir/es_systems.threedeuce.xml" <<'PY'
+import sys
+import xml.etree.ElementTree as ElementTree
+
+try:
+    root = ElementTree.parse(sys.argv[1]).getroot()
+except (OSError, ElementTree.ParseError):
+    sys.exit(1)
+if root.tag != "systemList":
+    sys.exit(1)
+systems = root.findall("system")
+if len(systems) != 1:
+    sys.exit(1)
+system = systems[0]
+
+
+def text(name):
+    element = system.find(name)
+    if element is None or element.text is None:
+        return ""
+    return element.text
+
+
+if text("name") != "threedeuce":
+    sys.exit(1)
+if "%ROMPATH%" not in text("path"):
+    sys.exit(1)
+if ".td3diag" not in text("extension"):
+    sys.exit(1)
+command = system.find("command")
+if command is None:
+    sys.exit(1)
+command_line = "".join(command.itertext())
+if "~/.local/bin/threedeuce-launch" not in command_line:
+    sys.exit(1)
+if "%ROM%" not in command_line:
+    sys.exit(1)
+PY
+  then
+    fail "ES-DE entry is not the authored system entry"
+  fi
+  printf '%s\n' "ES-DE entry: pass" >&2
+  stock_mentions=0
+  stock_unset=0
+  while IFS= read -r shipped_line; do
+    case "$shipped_line" in
+      *THREEDEUCE_PREVIEW_STOCK*)
+        stock_mentions=$((stock_mentions + 1))
+        case "$shipped_line" in
+          unset\ THREEDEUCE_PREVIEW_STOCK*) stock_unset=$((stock_unset + 1)) ;;
+        esac
+        ;;
+    esac
+  done < "$extract_dir/threedeuce-deck.sh"
+  [ "$stock_mentions" = 1 ] && [ "$stock_unset" = 1 ] ||
+    fail "shipped launch script carries a stock path"
+  if grep -Eq -- '--stock' "$extract_dir/threedeuce-deck.sh"; then
+    fail "shipped launch script carries a stock path"
+  fi
+  if grep -Eq '(^|[^A-Za-z0-9_])\.env([^A-Za-z0-9_]|$)' \
+      "$extract_dir/threedeuce-deck.sh"; then
+    fail "shipped launch script carries a stock path"
+  fi
+  printf '%s\n' "shipped script has no stock path: pass" >&2
   [ "$(basename "$extract_dir/$core_name" .so)" = \
     "$(basename "$extract_dir/$info_name" .info)" ] ||
     fail "Core and info basenames differ"
@@ -303,6 +376,116 @@ worker_corruption_control() {
   printf '%s\n' "Corrupted package control: refused before extraction"
 }
 
+# Five planted archives, each breaking one rule, must be refused with the named
+# message before any file is installed; the unmodified archive must still pass.
+worker_package_controls() {
+  source_archive=$1
+  extracted_package=$2
+  work_root=$3
+  control_root=$work_root/package-controls
+  rm -rf "$control_root"
+  mkdir -p "$control_root"
+
+  if ! (worker_validate_archive "$source_archive" "$control_root/intact" \
+      > /dev/null 2>&1); then
+    fail "Package control: the intact archive was refused"
+  fi
+
+  # plant DIR: a fresh copy of the extracted package to break one rule in.
+  plant() {
+    rm -rf "$1"
+    mkdir -p "$1"
+    cp -R "$extracted_package"/. "$1"/
+  }
+
+  control_archive() { # PLANT_DIR ARCHIVE_FILE
+    (cd "$1" && tar -czf "$2" "$core_name" "$info_name" "$fixture_name" \
+      threedeuce-deck.sh es_systems.threedeuce.xml INSTALL.md SHA256SUMS)
+  }
+
+  control_manifest() { # PLANT_DIR
+    (cd "$1" && sha256sum "$core_name" "$info_name" "$fixture_name" \
+      threedeuce-deck.sh es_systems.threedeuce.xml INSTALL.md > SHA256SUMS)
+  }
+
+  control_refused() { # ARCHIVE EXTRACT MESSAGE LINE
+    control_archive_path=$1
+    control_extract_dir=$2
+    control_message=$3
+    control_line=$4
+    rm -rf "$control_extract_dir"
+    if (worker_validate_archive "$control_archive_path" "$control_extract_dir") \
+        > "$control_root/refusal.out" 2>&1; then
+      fail "Package control accepted a planted archive: $control_line"
+    fi
+    grep -Fq "$control_message" "$control_root/refusal.out" ||
+      fail "Package control refused with the wrong message: $control_line"
+    printf '%s\n' "$control_line"
+  }
+
+  eighth_dir=$control_root/eighth
+  plant "$eighth_dir"
+  printf 'extra\n' > "$eighth_dir/extra-member"
+  eighth_archive=$control_root/eighth-member.tar.gz
+  (cd "$eighth_dir" && tar -czf "$eighth_archive" "$core_name" "$info_name" \
+    "$fixture_name" threedeuce-deck.sh es_systems.threedeuce.xml INSTALL.md \
+    SHA256SUMS extra-member)
+  eighth_extract=$control_root/eighth-extract
+  control_refused "$eighth_archive" "$eighth_extract" \
+    "archive member list differs from the seven-file allowlist" \
+    "package control: eighth-member refused"
+  [ ! -d "$eighth_extract" ] ||
+    fail "Package control extracted the eighth-member archive before refusal"
+
+  oversized_dir=$control_root/oversized
+  plant "$oversized_dir"
+  head -c 1048577 /dev/zero > "$oversized_dir/$fixture_name"
+  control_manifest "$oversized_dir"
+  oversized_archive=$control_root/oversized-member.tar.gz
+  control_archive "$oversized_dir" "$oversized_archive"
+  control_refused "$oversized_archive" "$control_root/oversized-extract" \
+    "archive member exceeds the size bound" \
+    "package control: oversized-member refused"
+
+  tampered_dir=$control_root/tampered
+  plant "$tampered_dir"
+  printf '#' >> "$tampered_dir/threedeuce-deck.sh"
+  tampered_archive=$control_root/tampered-script.tar.gz
+  control_archive "$tampered_dir" "$tampered_archive"
+  control_refused "$tampered_archive" "$control_root/tampered-extract" \
+    "Package manifest does not exactly match the six payload files" \
+    "package control: tampered-script refused"
+
+  wrong_entry_dir=$control_root/wrong-entry
+  plant "$wrong_entry_dir"
+  sed 's|<name>threedeuce</name>|<name>another-system</name>|' \
+    "$wrong_entry_dir/es_systems.threedeuce.xml" \
+    > "$wrong_entry_dir/es_systems.threedeuce.xml.changed"
+  mv "$wrong_entry_dir/es_systems.threedeuce.xml.changed" \
+    "$wrong_entry_dir/es_systems.threedeuce.xml"
+  control_manifest "$wrong_entry_dir"
+  wrong_entry_archive=$control_root/wrong-entry-name.tar.gz
+  control_archive "$wrong_entry_dir" "$wrong_entry_archive"
+  control_refused "$wrong_entry_archive" "$control_root/wrong-entry-extract" \
+    "ES-DE entry is not the authored system entry" \
+    "package control: wrong-entry-name refused"
+
+  short_manifest_dir=$control_root/short-manifest
+  plant "$short_manifest_dir"
+  grep -v 'threedeuce-deck.sh' "$short_manifest_dir/SHA256SUMS" \
+    > "$short_manifest_dir/SHA256SUMS.changed"
+  mv "$short_manifest_dir/SHA256SUMS.changed" "$short_manifest_dir/SHA256SUMS"
+  short_manifest_archive=$control_root/manifest-without-script.tar.gz
+  control_archive "$short_manifest_dir" "$short_manifest_archive"
+  control_refused "$short_manifest_archive" \
+    "$control_root/short-manifest-extract" \
+    "Package manifest does not exactly match the six payload files" \
+    "package control: manifest-without-script refused"
+
+  printf '%s\n' "package control: intact archive accepted"
+  rm -rf "$control_root"
+}
+
 worker_write_receipt() {
   receipt_path=$1
   revision=$2
@@ -374,6 +557,8 @@ worker_dispatch() {
       extract_dir=$work_root/relocated
       worker_validate_archive "$work_root/$archive_name" "$extract_dir" >/dev/null
       if [ "$worker_mode" = --worker-startup ]; then
+        worker_package_controls "$work_root/$archive_name" "$extract_dir" \
+          "$work_root"
         worker_installed_checks "$source_root" "$work_root" "$extract_dir" startup
       else
         worker_installed_checks "$source_root" "$work_root" "$extract_dir" abi
@@ -388,6 +573,8 @@ worker_dispatch() {
       worker_build "$source_root" "$work_root"
       extract_dir=$work_root/relocated
       digest_before=$(worker_validate_archive "$work_root/$archive_name" "$extract_dir")
+      worker_package_controls "$work_root/$archive_name" "$extract_dir" \
+        "$work_root"
       worker_installed_checks "$source_root" "$work_root" "$extract_dir" both
       digest_after=$(sha256sum "$work_root/$archive_name" | awk '{print $1}')
       [ "$digest_before" = "$digest_after" ] || fail "Artifact digest changed during qualification"
