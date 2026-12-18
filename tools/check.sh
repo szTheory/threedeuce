@@ -547,6 +547,37 @@ trace_stock_control() {
   fi
   printf '%s\n' "$image_setting" > "$stock_repo/.env"
 
+  # DEBT-01: a missing perl refuses before the allowance or any slot. Curate a
+  # PATH with only the tools the runner needs, leaving perl out, and prove the
+  # run stops at the fixed refusal with the slot count unchanged. A tool missing
+  # from the curated directory fails here rather than passing for another reason.
+  stock_tools=$task_dir/stock-tools
+  mkdir -p "$stock_tools"
+  for stock_tool in dirname git mktemp mkdir mv; do
+    stock_tool_path=$(command -v "$stock_tool") ||
+      stock_fail "the $stock_tool tool is missing from the host"
+    ln -s "$stock_tool_path" "$stock_tools/$stock_tool"
+  done
+  if command -v sha256sum > /dev/null 2>&1; then
+    ln -s "$(command -v sha256sum)" "$stock_tools/sha256sum"
+  else
+    ln -s "$(command -v shasum)" "$stock_tools/shasum"
+  fi
+  stock_cc=$(command -v "${CC:-clang}") ||
+    stock_fail 'the compiler is missing from the host'
+  before=$(stock_slots)
+  if (cd "$task_dir" && env -u THREEDEUCE_FZ1_IMAGE \
+      PATH="$stock_tools" CC="$stock_cc" \
+      "$stock_repo/tools/trace-stock.sh") > "$task_dir/stock.log" 2>&1 ||
+    ! grep -q '^Stock run refused: perl is required to bound a stock run\.$' \
+      "$task_dir/stock.log" ||
+    ! stock_quiet || [ "$(stock_slots)" != "$before" ]; then
+    stock_fail 'missing perl'
+  fi
+  if grep -qF "$stock_tools" "$task_dir/stock.log"; then
+    stock_fail 'missing-perl log names a path'
+  fi
+
   stock_run || stock_fail 'second run'
   stock_stops '^Stock run refused: all 2 runs for phase 12 are used\.$' \
     'run past the allowance'
@@ -1177,6 +1208,29 @@ deck_helper_control() {
   if grep -qF "$deck_home" "$deck_log" ||
     grep -qE '/(Users|home)/[A-Za-z0-9._-]+/' "$deck_log"; then
     deck_fail 'detect output carries a home path'
+  fi
+
+  # DEBT-03: a home directory whose name contains a single quote is data, not
+  # command text. Install into it, detect the core there and keep every path out
+  # of the output.
+  deck_quote_home="$deck_dir/home'quote"
+  mkdir -p "$deck_quote_home"
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_RETROARCH \
+      THREEDEUCE_CORE_DIR="$deck_quote_home/.config/retroarch/cores" \
+      HOME="$deck_quote_home" sh "$deck_pkg/threedeuce-deck.sh" install \
+      > "$deck_log" 2>&1; then
+    deck_fail 'quote-home install'
+  fi
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR -u THREEDEUCE_RETROARCH \
+      HOME="$deck_quote_home" sh "$deck_pkg/threedeuce-deck.sh" detect \
+      > "$deck_log" 2>&1; then
+    deck_fail 'quote-home detect'
+  fi
+  grep -q '^threedeuce-core-installed: yes$' "$deck_log" ||
+    deck_fail 'quote-home detect did not find the core'
+  if grep -qF "$deck_quote_home" "$deck_log" ||
+    grep -qE '/(Users|home)/[A-Za-z0-9._-]+/' "$deck_log"; then
+    deck_fail 'quote-home detect output carries a home path'
   fi
 
   printf '%s\n' '#!/bin/sh' \

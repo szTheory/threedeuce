@@ -28,6 +28,8 @@ appimage_ra() { first_glob "$HOME"/Applications/RetroArch*.AppImage "$HOME"/AppI
 find_appimage_ra() { for f in "$HOME"/Applications/RetroArch*.AppImage "$HOME"/AppImages/RetroArch*.AppImage "$HOME"/.local/bin/RetroArch*.AppImage "$HOME"/bin/RetroArch*.AppImage; do [ -x "$f" ] && { echo "$f"; return 0; }; done; return 1; }
 emudeck_roms() { [ -d "$HOME/Emulation/roms" ]; }
 sd_emudeck() { first_glob /run/media/*/Emulation/roms; }
+# A predicate, so the home paths stay data: never spliced into a shell command.
+core_installed() { [ -f "$flatpak_cores/$core_name" ] || [ -f "$native_cores/$core_name" ]; }
 
 detect() {
   echo "threedeuce-deck detect: read-only; install kinds and yes/no only, no paths"
@@ -51,7 +53,7 @@ detect() {
   echo "esde-custom-systems-file: $(yn test -f "$HOME/ES-DE/custom_systems/es_systems.xml")"
   echo "emudeck-layout-internal: $(yn emudeck_roms)"
   echo "emudeck-layout-sd: $(yn sd_emudeck)"
-  echo "threedeuce-core-installed: $(yn sh -c "[ -f '$flatpak_cores/$core_name' ] || [ -f '$native_cores/$core_name' ]")"
+  echo "threedeuce-core-installed: $(yn core_installed)"
 }
 
 install_all() {

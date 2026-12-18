@@ -11,6 +11,10 @@ refuse() {
 # stock_check DIRECTORY...: a readable allowance, no uncommitted change under
 # the directories and a free slot. It takes no slot.
 stock_check() {
+    # The alarm needs perl. Check for it before the allowance read and before
+    # any slot work, so a missing tool cannot spend a run.
+    command -v perl > /dev/null 2>&1 ||
+        refuse 'perl is required to bound a stock run.'
     # The allowance is read as data, never executed.
     stock_allowance=tools/stock-allowance
     stock_malformed="$stock_allowance is missing or malformed."
