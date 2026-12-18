@@ -455,6 +455,14 @@ worker_run_deck_controls() {
 }
 
 glibc_bound=2.17
+glibc_bound_major=
+glibc_bound_minor=
+set_glibc_bound() {
+  glibc_bound=$1
+  glibc_bound_major=${glibc_bound%%.*}
+  glibc_bound_minor=${glibc_bound#*.}
+}
+set_glibc_bound "$glibc_bound"
 
 # The highest glibc symbol version the core needs, from the union of its
 # version requirements and its dynamic symbols.
@@ -478,8 +486,10 @@ worker_glibc_within_bound() {
     [0-9]*.[0-9]*) ;;
     *) fail "core needs a symbol version above the container bound" ;;
   esac
-  printf '%s\n' "$bound_numbers" | awk -F. '
-    { if ($1 + 0 > 2 || ($1 + 0 == 2 && $2 + 0 > 17)) exit 1 }
+  printf '%s\n' "$bound_numbers" | awk -F. \
+    -v bound_major="$glibc_bound_major" -v bound_minor="$glibc_bound_minor" '
+    { if ($1 + 0 > bound_major + 0 ||
+          ($1 + 0 == bound_major + 0 && $2 + 0 > bound_minor + 0)) exit 1 }
   ' || fail "core needs a symbol version above the container bound"
 }
 
@@ -492,6 +502,14 @@ worker_glibc_control() {
   if (worker_glibc_within_bound "") > /dev/null 2>&1; then
     fail "glibc control accepted an empty version"
   fi
+  # The enforced bound follows the single glibc_bound value: lower it and the
+  # same measured form is refused.
+  saved_glibc_bound=$glibc_bound
+  set_glibc_bound 2.13
+  if (worker_glibc_within_bound GLIBC_2.14) > /dev/null 2>&1; then
+    fail "glibc control did not follow the configured bound"
+  fi
+  set_glibc_bound "$saved_glibc_bound"
   printf '%s\n' "glibc control: pass"
 }
 
@@ -905,18 +923,21 @@ worker_write_receipt() {
   image_id=$6
   receipt_ceiling=$7
   receipt_headroom=$8
+  receipt_bound=$9
   runtime_arch=$(uname -m)
   gcc_version=$(gcc --version | sed -n '1p')
   retroarch_version=$(retroarch --version 2>&1 | awk 'NR == 2 { version = $0 } NR == 3 { print version " / " $0 }')
   python3 - "$receipt_path" "$revision" "$digest_before" "$digest_after" \
     "$host_arch" "$runtime_arch" "$image_id" "$gcc_version" \
-    "$retroarch_version" "$receipt_ceiling" "$receipt_headroom" <<'PY'
+    "$retroarch_version" "$receipt_ceiling" "$receipt_headroom" \
+    "$receipt_bound" <<'PY'
 import json
 import os
 import sys
 
 (path, revision, before, after, host_arch, runtime_arch, image_id,
- gcc_version, retroarch_version, ceiling, headroom) = sys.argv[1:]
+ gcc_version, retroarch_version, ceiling, headroom,
+ bound) = sys.argv[1:]
 receipt = {
     "format_version": 1,
     "source_revision": revision,
@@ -931,7 +952,7 @@ receipt = {
     "compiler": gcc_version,
     "retroarch": retroarch_version,
     "glibc_symbol_ceiling": ceiling,
-    "glibc_symbol_bound": "2.17",
+    "glibc_symbol_bound": bound,
     "container_headroom_fps": float(headroom),
     "container_headroom_note": "frames per second in this container under software GL with video_vsync off; container headroom, not Deck pacing",
     "observed_play": "none; the container run is a bounded startup under virtual X and no person observed it",
@@ -1010,7 +1031,7 @@ worker_dispatch() {
       worker_write_receipt "$work_root/final/$receipt_name" "$revision" \
         "$digest_before" "$digest_after" "$host_arch" \
         "${PREVIEW_IMAGE_ID:-native-linux-no-container}" \
-        "$measured_glibc_ceiling" "$measured_headroom_fps"
+        "$measured_glibc_ceiling" "$measured_headroom_fps" "$glibc_bound"
       cp "$work_root/$archive_name" "$work_root/final/$archive_name"
       ;;
     --worker-verify-package)
