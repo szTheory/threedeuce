@@ -29,6 +29,11 @@ umask 077
 
 # shellcheck source=tools/stock-slot.sh
 . tools/stock-slot.sh
+# The alarm needs perl. Check for it before the allowance read and before any
+# slot work, so a missing tool cannot spend a run. The shared helper does not
+# check it, because a caller that runs without the alarm does not need it.
+command -v perl > /dev/null 2>&1 ||
+    refuse 'perl is required to bound a stock run.'
 stock_check src tools
 
 mkdir -p .local
