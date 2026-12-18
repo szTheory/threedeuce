@@ -525,7 +525,7 @@ use this bounded procedure:
    device return, the
    processor mode on the checkpoint lines, faulting data address with its
    direction and width,
-   the first expansion bus access, the inert access count, the raised interrupt
+   the first expansion bus access (`expansion-access`), the inert access count, the raised interrupt
    sources,
    the memory configuration value after a DRAM entry, guest-work and first-stop fields; it
    omits the local path and other registers. Lines that start with `private-`
