@@ -501,6 +501,9 @@ worker_run_deck_controls() {
 }
 
 glibc_bound=2.17
+# The documented ceiling for the shipped core. Both the measured and the
+# receipt value are compared to it, so a re-measured value cannot drift.
+glibc_expected_ceiling=GLIBC_2.14
 glibc_bound_major=
 glibc_bound_minor=
 set_glibc_bound() {
@@ -557,6 +560,40 @@ worker_glibc_control() {
   fi
   set_glibc_bound "$saved_glibc_bound"
   printf '%s\n' "glibc control: pass"
+}
+
+# Accept exactly one NEEDED entry, libc.so.6, from readelf -d on standard
+# input. Any other library, or an empty set, fails.
+worker_needed_contract() {
+  needed_list=$(awk '
+    /NEEDED/ {
+      entry = $0
+      sub(/.*\[/, "", entry)
+      sub(/\].*/, "", entry)
+      print entry
+    }
+  ')
+  needed_count=$(printf '%s\n' "$needed_list" | grep -c . || true)
+  [ "$needed_count" -eq 1 ] || fail "core needs an unexpected library set"
+  [ "$needed_list" = libc.so.6 ] || fail "core needs an unexpected library set"
+}
+
+# Both directions of the NEEDED contract, on synthetic readelf -d lines.
+worker_needed_control() {
+  printf '%s\n' \
+    ' 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]' |
+    worker_needed_contract ||
+    fail "needed libraries control refused libc.so.6 only"
+  if printf '%s\n' \
+    ' 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]' \
+    ' 0x0000000000000002 (NEEDED)             Shared library: [libm.so.6]' |
+    worker_needed_contract > /dev/null 2>&1; then
+    fail "needed libraries control accepted an extra library"
+  fi
+  if printf '' | worker_needed_contract > /dev/null 2>&1; then
+    fail "needed libraries control accepted an empty set"
+  fi
+  printf '%s\n' "needed libraries control: pass"
 }
 
 # Frames per second between two cumulative frame counts and two monotonic
@@ -695,9 +732,14 @@ worker_run_deck_measurements() {
   measure_runtime=$measure_work_root/runtime
   measured_glibc_ceiling=$(worker_glibc_ceiling "$measure_extract_dir/$core_name")
   worker_glibc_within_bound "$measured_glibc_ceiling"
+  [ "$measured_glibc_ceiling" = "$glibc_expected_ceiling" ] ||
+    fail "core ceiling differs from the documented $glibc_expected_ceiling"
+  readelf -d "$measure_extract_dir/$core_name" | worker_needed_contract
   worker_glibc_control
+  worker_needed_control
   printf 'glibc ceiling: %s\n' "$measured_glibc_ceiling"
   printf '%s\n' "glibc bound: pass"
+  printf '%s\n' "needed libraries: pass"
   worker_headroom_control
   worker_receipt_comparison_control
   worker_measure_headroom "$measure_runtime/home" "$measure_runtime" \
@@ -1361,19 +1403,30 @@ import sys
 with open(sys.argv[1], encoding="utf-8") as source:
     receipt = json.load(source)
 ceiling = receipt.get("glibc_symbol_ceiling")
+bound = receipt.get("glibc_symbol_bound")
 headroom = receipt.get("container_headroom_fps")
 print(ceiling if isinstance(ceiling, str) else "")
 if isinstance(headroom, (int, float)) and not isinstance(headroom, bool):
     print(headroom)
 else:
     print("")
+print(bound if isinstance(bound, str) else "")
 PY
 )
       receipt_ceiling=$(printf '%s\n' "$retained_receipt_values" | sed -n '1p')
       receipt_headroom=$(printf '%s\n' "$retained_receipt_values" | sed -n '2p')
+      receipt_bound=$(printf '%s\n' "$retained_receipt_values" | sed -n '3p')
       worker_receipt_comparison_control
       receipt_ceiling_matches "$receipt_ceiling" "$retained_ceiling" ||
         fail "receipt ceiling differs from the retained core"
+      [ "$retained_ceiling" = "$glibc_expected_ceiling" ] ||
+        fail "retained core ceiling differs from the documented $glibc_expected_ceiling"
+      [ "$receipt_ceiling" = "$glibc_expected_ceiling" ] ||
+        fail "receipt ceiling differs from the documented $glibc_expected_ceiling"
+      [ "$receipt_bound" = "$glibc_bound" ] ||
+        fail "receipt bound differs from the documented $glibc_bound"
+      readelf -d "$retained_core" | worker_needed_contract
+      printf '%s\n' "needed libraries: pass"
       worker_headroom_figure_is_positive "$receipt_headroom" ||
         fail "receipt headroom figure is not a positive number"
       printf 'glibc ceiling: %s\n' "$retained_ceiling"
@@ -1401,6 +1454,15 @@ host_main() {
     --limits)
       [ "$#" -eq 0 ] || fail "usage: tools/check-libretro-preview.sh --limits"
       printf 'abi=%s startup=%s\n' "$abi_limit" "$startup_limit"
+      return 0
+      ;;
+    --controls)
+      # Host-only: the pure-shell controls, no container build.
+      [ "$#" -eq 0 ] || fail "usage: tools/check-libretro-preview.sh --controls"
+      worker_glibc_control
+      worker_needed_control
+      worker_headroom_control
+      worker_receipt_comparison_control
       return 0
       ;;
     --startup|--abi-only)
@@ -1436,7 +1498,7 @@ PY
         fail "Receipt source revision is not available in this checkout"
       ;;
     *)
-      fail "usage: tools/check-libretro-preview.sh --limits | --startup | --abi-only | --qualify REV OUTPUT_DIR | --verify-package OUTPUT_DIR"
+      fail "usage: tools/check-libretro-preview.sh --limits | --controls | --startup | --abi-only | --qualify REV OUTPUT_DIR | --verify-package OUTPUT_DIR"
       ;;
   esac
 
