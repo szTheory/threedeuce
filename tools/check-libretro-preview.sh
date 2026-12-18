@@ -630,6 +630,13 @@ worker_headroom_control() {
   if (worker_headroom_fps 1200 1200 10 20) > /dev/null 2>&1; then
     fail "headroom control accepted a zero frame delta"
   fi
+  # The own-duration call passes a zero first frame count and one run's own
+  # start and finish.
+  if (worker_headroom_fps 0 2400 10 20) > /dev/null 2>&1; then
+    :
+  else
+    fail "headroom control refused the own-duration call shape"
+  fi
   printf '%s\n' "headroom control: pass"
 }
 
@@ -702,8 +709,9 @@ deck_run_paced() { # FRAMES OUTPUT_LOG FRONTEND_LOG HOME RUNTIME_DIR CONFIG
     fail "helper output disclosed a home path"
 }
 
-# A quick, warm run at 1200 frames and a measured 2400-frame run: the figure is
-# the second run's 2400 frames over its own monotonic duration.
+# A quick, warm run at 1200 frames, then a measured 2400-frame run. The figure
+# is the measured run's own frame count over its own monotonic interval, so no
+# inter-run gap is folded in.
 worker_measure_headroom() {
   measure_home=$1
   measure_runtime=$2
@@ -711,15 +719,10 @@ worker_measure_headroom() {
   deck_run_paced 1200 "$measure_runtime/headroom-1200.log" \
     "$measure_runtime/headroom-1200-retroarch.log" "$measure_home" \
     "$measure_runtime" "$measure_config"
-  headroom_first_frames=1200
-  headroom_first_time=$paced_finished
   deck_run_paced 2400 "$measure_runtime/headroom-2400.log" \
     "$measure_runtime/headroom-2400-retroarch.log" "$measure_home" \
     "$measure_runtime" "$measure_config"
-  headroom_second_frames=$(( 1200 + 2400 ))
-  headroom_second_time=$paced_finished
-  headroom_fps=$(worker_headroom_fps "$headroom_first_frames" \
-    "$headroom_second_frames" "$headroom_first_time" "$headroom_second_time")
+  headroom_fps=$(worker_headroom_fps 0 "$paced_frames" "$paced_started" "$paced_finished")
   measured_headroom_fps=$headroom_fps
   printf '%s\n' "container headroom measured: pass"
   printf 'container headroom fps: %s\n' "$headroom_fps"
