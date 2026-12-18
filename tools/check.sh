@@ -505,7 +505,7 @@ trace_stock_control() {
   if ! check_transcript tests/transcripts/xbus-irq-none.txt \
     "$task_dir/stock-sector.out" ||
     check_transcript tests/transcripts/xbus-irq.txt \
-      "$task_dir/stock-sector.out" 2> /dev/null; then
+      "$task_dir/stock-sector.out" > /dev/null; then
     stock_fail 'the stock binary holds a sector provider'
   fi
 
