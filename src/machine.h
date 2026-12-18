@@ -14,6 +14,11 @@
 #define MACHINE_FRAME_HEIGHT UINT32_C(240)
 #define MACHINE_AUDIO_RATE UINT32_C(44100)
 #define MACHINE_SECTOR_SIZE ((size_t)2048)
+/* The expansion bus control register and its CPU-has-XBus bit, from the public
+   1994 Portfolio OS header. The bit-7 value is an assumption from that public
+   header, not measured hardware. */
+#define MACHINE_XBUS_CONTROL UINT32_C(0x03400400)
+#define MACHINE_XBUS_CPUHASXBUS UINT32_C(0x00000080)
 /* The expansion bus select, poll and command windows, sixteen words each.
    MACHINE_XBUS_END is the first word after the command window. */
 #define MACHINE_XBUS_SELECT UINT32_C(0x03400500)

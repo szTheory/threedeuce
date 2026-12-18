@@ -80,6 +80,7 @@ typedef struct trace_state {
   uint32_t previous_fetch;
   unsigned char branch_seen[TRACE_BRANCH_SOURCES];
   int expansion_access_seen;
+  int expansion_control_read_seen;
   int data_fault_seen;
   uint32_t data_fault_address;
   uint32_t data_fault_value;
@@ -339,6 +340,21 @@ static void trace_event(void *context, const machine_event *event) {
                  bus_name(event->bus_status));
     if (event->access != MACHINE_ACCESS_NONE) {
       (void)printf(" width=%s", width_name(event->access));
+    }
+    (void)putchar('\n');
+  }
+  /* The first read of the expansion bus control register, whatever the bus
+     answered, so a refused byte read still prints it once. The value prints
+     only when the bus answered: a refused read carries no value. */
+  if (event->kind == MACHINE_EVENT_READ &&
+      event->address == MACHINE_XBUS_CONTROL &&
+      !state->expansion_control_read_seen) {
+    state->expansion_control_read_seen = 1;
+    (void)printf("expansion-control tick=%" PRIu64 " address=%08" PRIx32
+                 " bus=%s",
+                 event->tick, event->address, bus_name(event->bus_status));
+    if (event->bus_status == MACHINE_BUS_OK) {
+      (void)printf(" value=%08" PRIx32, event->value);
     }
     (void)putchar('\n');
   }

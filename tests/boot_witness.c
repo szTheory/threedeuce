@@ -7611,6 +7611,15 @@ static int export_xbus_above_fixture(const char *path) {
   return export_ops_fixture(path, ops, COUNT_OF(ops));
 }
 
+/* A word read of the expansion bus control register: the one access it
+   answers, below the select window, so no expansion-access line. */
+static int export_xbus_control_read_fixture(const char *path) {
+  const guest_op ops[] = {
+      {OP_LDR(4), UINT32_C(0x03400400), UINT32_C(0)},
+  };
+  return export_ops_fixture(path, ops, COUNT_OF(ops));
+}
+
 /* DEV-02: a word store of any value to the expansion bus type register
    succeeds with no effect and is counted. Every other access to it, and the
    words beside it, keep their typed refusals and are not counted. */
@@ -7734,6 +7743,10 @@ int main(int argc, char **argv) {
   }
   if (argc == 3 && strcmp(argv[1], "--write-xbus-command") == 0) {
     return export_xbus_command_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-xbus-control-read") == 0) {
+    return export_xbus_control_read_fixture(argv[2]) ? EXIT_SUCCESS
+                                                     : EXIT_FAILURE;
   }
   if (argc == 3 && strcmp(argv[1], "--write-inert-write") == 0) {
     return export_inert_write_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -7952,6 +7965,7 @@ int main(int argc, char **argv) {
                   "--write-inert-write PATH|"
                   "--write-xbus-select PATH|--write-xbus-poll PATH|"
                   "--write-xbus-command PATH|--write-xbus-poll-write PATH|"
+                  "--write-xbus-control-read PATH|"
                   "--write-xbus-below PATH|--write-xbus-above PATH]\n");
     return EXIT_FAILURE;
   }

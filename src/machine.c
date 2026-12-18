@@ -694,6 +694,14 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
     *out_value = instance->clio_adbctl;
     return MACHINE_STATUS_OK;
   }
+  /* Assumption (from the public 1994 Portfolio OS header, 2026-12-18): a word
+     read of the expansion bus control register answers the CPU-has-XBus bit.
+     The value is from that public header, not measured hardware. Byte reads,
+     writes of any width and the neighbouring words stay refused. */
+  if (address == MACHINE_XBUS_CONTROL) {
+    *out_value = MACHINE_XBUS_CPUHASXBUS;
+    return MACHINE_STATUS_OK;
+  }
   if (address == MACHINE_XBUS_POLL) {
     *out_value = (uint32_t)instance->sector_result;
     return MACHINE_STATUS_OK;
