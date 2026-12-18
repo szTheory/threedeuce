@@ -123,11 +123,10 @@ static void capture_log_interface(void) {
 }
 
 /* Fixed vocabulary and no argument that could carry a path: the line is
-   evidence that the core admitted a stock image, not a shell echo. */
+   evidence that the core admitted a stock image, not a shell echo. Its only
+   caller is retro_load_game, which has already captured the interface after
+   proving environment_callback non-NULL. */
 static void log_stock_admitted(void) {
-  if (log_callback == NULL) {
-    capture_log_interface();
-  }
   if (log_callback != NULL) {
     log_callback(RETRO_LOG_INFO,
                  "THREEDEUCE_STOCK admitted size=%" PRIu32 "\n",
