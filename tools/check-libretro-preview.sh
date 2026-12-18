@@ -452,6 +452,191 @@ worker_run_deck_controls() {
   printf '%s\n' "stock scrub: pass"
 }
 
+glibc_bound=2.17
+
+# The highest glibc symbol version the core needs, from the union of its
+# version requirements and its dynamic symbols.
+worker_glibc_ceiling() {
+  ceiling_core=$1
+  ceiling_version=$(
+    {
+      readelf --version-info "$ceiling_core" 2>/dev/null || true
+      readelf --dyn-syms --wide "$ceiling_core" 2>/dev/null || true
+    } | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -uV | tail -n 1
+  )
+  [ -n "$ceiling_version" ] || fail "core symbol versions are unreadable"
+  printf '%s\n' "$ceiling_version"
+}
+
+worker_glibc_within_bound() {
+  bound_version=$1
+  [ -n "$bound_version" ] || fail "core symbol versions are unreadable"
+  bound_numbers=${bound_version#GLIBC_}
+  case "$bound_numbers" in
+    [0-9]*.[0-9]*) ;;
+    *) fail "core needs a symbol version above the container bound" ;;
+  esac
+  printf '%s\n' "$bound_numbers" | awk -F. '
+    { if ($1 + 0 > 2 || ($1 + 0 == 2 && $2 + 0 > 17)) exit 1 }
+  ' || fail "core needs a symbol version above the container bound"
+}
+
+worker_glibc_control() {
+  worker_glibc_within_bound GLIBC_2.14 > /dev/null 2>&1 ||
+    fail "glibc control refused the measured ceiling form"
+  if (worker_glibc_within_bound GLIBC_2.34) > /dev/null 2>&1; then
+    fail "glibc control accepted GLIBC_2.34"
+  fi
+  if (worker_glibc_within_bound "") > /dev/null 2>&1; then
+    fail "glibc control accepted an empty version"
+  fi
+  printf '%s\n' "glibc control: pass"
+}
+
+# Frames per second between two cumulative frame counts and two monotonic
+# timestamps. Refuses equal or reversed timestamps and a non-positive delta.
+worker_headroom_fps() {
+  fps_first_frames=$1
+  fps_second_frames=$2
+  fps_first_time=$3
+  fps_second_time=$4
+  printf '%s %s %s %s\n' "$fps_first_frames" "$fps_second_frames" \
+    "$fps_first_time" "$fps_second_time" |
+    awk '
+      {
+        frame_delta = $2 - $1
+        time_delta = $4 - $3
+        if (frame_delta <= 0 || time_delta <= 0) exit 1
+        printf "%.2f\n", frame_delta / time_delta
+      }
+    ' || fail "container headroom is not measurable"
+}
+
+worker_headroom_control() {
+  if (worker_headroom_fps 1200 2400 10 20) > /dev/null 2>&1; then
+    :
+  else
+    fail "headroom control refused a plausible pair"
+  fi
+  if (worker_headroom_fps 1200 2400 10 10) > /dev/null 2>&1; then
+    fail "headroom control accepted equal timestamps"
+  fi
+  if (worker_headroom_fps 1200 2400 20 10) > /dev/null 2>&1; then
+    fail "headroom control accepted reversed timestamps"
+  fi
+  if (worker_headroom_fps 1200 1200 10 20) > /dev/null 2>&1; then
+    fail "headroom control accepted a zero frame delta"
+  fi
+  printf '%s\n' "headroom control: pass"
+}
+
+worker_headroom_figure_is_positive() {
+  figure=$1
+  printf '%s\n' "$figure" | grep -Eq '^[0-9]+(\.[0-9]+)?$' || return 1
+  printf '%s\n' "$figure" | awk '{ exit !($1 + 0 > 0) }'
+}
+
+receipt_ceiling_matches() {
+  recorded=$1
+  measured=$2
+  [ -n "$recorded" ] || return 1
+  [ "$recorded" = "$measured" ]
+}
+
+worker_receipt_comparison_control() {
+  receipt_ceiling_matches GLIBC_2.14 GLIBC_2.14 ||
+    fail "receipt comparison control refused equal versions"
+  if receipt_ceiling_matches GLIBC_2.14 GLIBC_2.17; then
+    fail "receipt comparison control accepted a differing version"
+  fi
+  if receipt_ceiling_matches "" GLIBC_2.14; then
+    fail "receipt comparison control accepted a missing value"
+  fi
+  if worker_headroom_figure_is_positive "not-a-number"; then
+    fail "receipt comparison control accepted a non-numeric figure"
+  fi
+  if worker_headroom_figure_is_positive "0"; then
+    fail "receipt comparison control accepted a zero figure"
+  fi
+  printf '%s\n' "receipt comparison control: pass"
+}
+
+# One bounded paced run, timed with python3's monotonic clock. Each run carries
+# its own limit derived from its frame count, independent of the startup limit.
+deck_run_paced() { # FRAMES OUTPUT_LOG FRONTEND_LOG HOME RUNTIME_DIR CONFIG
+  paced_frames=$1
+  paced_output=$2
+  paced_frontend=$3
+  paced_home=$4
+  paced_runtime=$5
+  paced_config=$6
+  paced_limit=$(( (60 + paced_frames / 30) * scale ))
+  rm -f "$paced_frontend"
+  paced_started=$(python3 -c 'import time; print("%.6f" % time.monotonic())')
+  if env HOME="$paced_home" \
+      XDG_CONFIG_HOME="$paced_runtime/xdg/config" \
+      XDG_DATA_HOME="$paced_runtime/xdg/data" \
+      XDG_CACHE_HOME="$paced_runtime/xdg/cache" \
+      XDG_STATE_HOME="$paced_runtime/xdg/state" \
+      XDG_RUNTIME_DIR="$paced_runtime/xdg/runtime" \
+      LIBGL_ALWAYS_SOFTWARE=1 \
+      timeout --signal=TERM --kill-after=3s "${paced_limit}s" \
+      xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' \
+      sh "$paced_home/.local/bin/threedeuce-launch" launch \
+      "$paced_home/.local/share/threedeuce/$fixture_name" \
+      --verbose --config "$paced_config" --log-file "$paced_frontend" \
+      --max-frames "$paced_frames" > "$paced_output" 2>&1; then
+    :
+  else
+    tail -n 100 "$paced_output" >&2 || true
+    fail "Paced container run of $paced_frames frames did not finish"
+  fi
+  paced_finished=$(python3 -c 'import time; print("%.6f" % time.monotonic())')
+  grep -Fq 'THREEDEUCE_STARTUP frame=blue tick=208542' "$paced_frontend" ||
+    fail "Paced container run of $paced_frames frames lost the authored marker"
+  deck_home=$paced_home
+  deck_text_is_path_free "$(cat "$paced_output")" ||
+    fail "helper output disclosed a home path"
+}
+
+# A quick, warm run at 1200 frames and a measured 2400-frame run: the figure is
+# the second run's 2400 frames over its own monotonic duration.
+worker_measure_headroom() {
+  measure_home=$1
+  measure_runtime=$2
+  measure_config=$3
+  deck_run_paced 1200 "$measure_runtime/headroom-1200.log" \
+    "$measure_runtime/headroom-1200-retroarch.log" "$measure_home" \
+    "$measure_runtime" "$measure_config"
+  headroom_first_frames=1200
+  headroom_first_time=$paced_finished
+  deck_run_paced 2400 "$measure_runtime/headroom-2400.log" \
+    "$measure_runtime/headroom-2400-retroarch.log" "$measure_home" \
+    "$measure_runtime" "$measure_config"
+  headroom_second_frames=$(( 1200 + 2400 ))
+  headroom_second_time=$paced_finished
+  headroom_fps=$(worker_headroom_fps "$headroom_first_frames" \
+    "$headroom_second_frames" "$headroom_first_time" "$headroom_second_time")
+  measured_headroom_fps=$headroom_fps
+  printf 'container headroom fps: %s\n' "$headroom_fps"
+  printf '%s\n' "container headroom label: container headroom, not Deck pacing"
+}
+
+worker_run_deck_measurements() {
+  measure_extract_dir=$1
+  measure_work_root=$2
+  measure_runtime=$measure_work_root/runtime
+  measured_glibc_ceiling=$(worker_glibc_ceiling "$measure_extract_dir/$core_name")
+  worker_glibc_within_bound "$measured_glibc_ceiling"
+  worker_glibc_control
+  printf 'glibc ceiling: %s\n' "$measured_glibc_ceiling"
+  printf '%s\n' "glibc bound: pass"
+  worker_headroom_control
+  worker_receipt_comparison_control
+  worker_measure_headroom "$measure_runtime/home" "$measure_runtime" \
+    "$measure_runtime/retroarch.cfg"
+}
+
 worker_run_startup() {
   extract_dir=$1
   work_root=$2
@@ -716,18 +901,20 @@ worker_write_receipt() {
   digest_after=$4
   host_arch=$5
   image_id=$6
+  receipt_ceiling=$7
+  receipt_headroom=$8
   runtime_arch=$(uname -m)
   gcc_version=$(gcc --version | sed -n '1p')
   retroarch_version=$(retroarch --version 2>&1 | awk 'NR == 2 { version = $0 } NR == 3 { print version " / " $0 }')
   python3 - "$receipt_path" "$revision" "$digest_before" "$digest_after" \
     "$host_arch" "$runtime_arch" "$image_id" "$gcc_version" \
-    "$retroarch_version" <<'PY'
+    "$retroarch_version" "$receipt_ceiling" "$receipt_headroom" <<'PY'
 import json
 import os
 import sys
 
 (path, revision, before, after, host_arch, runtime_arch, image_id,
- gcc_version, retroarch_version) = sys.argv[1:]
+ gcc_version, retroarch_version, ceiling, headroom) = sys.argv[1:]
 receipt = {
     "format_version": 1,
     "source_revision": revision,
@@ -741,6 +928,12 @@ receipt = {
     "container_image_id": image_id,
     "compiler": gcc_version,
     "retroarch": retroarch_version,
+    "glibc_symbol_ceiling": ceiling,
+    "glibc_symbol_bound": "2.17",
+    "container_headroom_fps": float(headroom),
+    "container_headroom_note": "frames per second in this container under software GL with video_vsync off; container headroom, not Deck pacing",
+    "observed_play": "none; the container run is a bounded startup under virtual X and no person observed it",
+    "deck_observation": "not claimed by this receipt; the owner's Deck pass is recorded separately and is not agent evidence",
     "guest_milestone": "actual RetroArch startup; adapter verified the authored 32x1 blue marker and black neighbors at machine tick 208542 before its completed video refresh",
     "checks": {
         "installed_abi": "pass",
@@ -748,6 +941,12 @@ receipt = {
         "fixture_refusal_and_neutral_controls": "pass",
         "withheld_A_negative_control": "pass",
         "corrupted_archive_refusal": "pass",
+        "deck_helper_launch": "pass",
+        "deck_helper_detect_path_free": "pass",
+        "deck_helper_refusals": "pass",
+        "stock_scrub": "pass",
+        "glibc_ceiling_bound": "pass",
+        "container_headroom_measured": "pass",
     },
     "commands": [
         "tools/check.sh",
@@ -783,6 +982,7 @@ worker_dispatch() {
         worker_package_controls "$work_root/$archive_name" "$extract_dir" \
           "$work_root"
         worker_installed_checks "$source_root" "$work_root" "$extract_dir" startup
+        worker_run_deck_measurements "$extract_dir" "$work_root"
       else
         worker_installed_checks "$source_root" "$work_root" "$extract_dir" abi
       fi
@@ -799,6 +999,7 @@ worker_dispatch() {
       worker_package_controls "$work_root/$archive_name" "$extract_dir" \
         "$work_root"
       worker_installed_checks "$source_root" "$work_root" "$extract_dir" both
+      worker_run_deck_measurements "$extract_dir" "$work_root"
       digest_after=$(sha256sum "$work_root/$archive_name" | awk '{print $1}')
       [ "$digest_before" = "$digest_after" ] || fail "Artifact digest changed during qualification"
       worker_corruption_control "$work_root" "$digest_before" \
@@ -806,7 +1007,8 @@ worker_dispatch() {
       mkdir -p "$work_root/final"
       worker_write_receipt "$work_root/final/$receipt_name" "$revision" \
         "$digest_before" "$digest_after" "$host_arch" \
-        "${PREVIEW_IMAGE_ID:-native-linux-no-container}"
+        "${PREVIEW_IMAGE_ID:-native-linux-no-container}" \
+        "$measured_glibc_ceiling" "$measured_headroom_fps"
       cp "$work_root/$archive_name" "$work_root/final/$archive_name"
       ;;
     --worker-verify-package)
@@ -857,6 +1059,33 @@ PY
       [ "$digest_before" = "$digest_after" ] || fail "Retained artifact digest changed during replay"
       worker_corruption_control "$work_root" "$expected_sha" \
         "$package_root/$archive_name"
+      # Re-measure the ceiling from the retained core and compare it with the
+      # receipt; the headroom figure is measured at qualification, not replayed.
+      retained_ceiling=$(worker_glibc_ceiling "$extract_dir/$core_name")
+      retained_receipt_values=$(python3 - "$package_root/$receipt_name" <<'PY'
+import json
+import sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    receipt = json.load(source)
+ceiling = receipt.get("glibc_symbol_ceiling")
+headroom = receipt.get("container_headroom_fps")
+print(ceiling if isinstance(ceiling, str) else "")
+if isinstance(headroom, (int, float)) and not isinstance(headroom, bool):
+    print(headroom)
+else:
+    print("")
+PY
+)
+      receipt_ceiling=$(printf '%s\n' "$retained_receipt_values" | sed -n '1p')
+      receipt_headroom=$(printf '%s\n' "$retained_receipt_values" | sed -n '2p')
+      worker_receipt_comparison_control
+      receipt_ceiling_matches "$receipt_ceiling" "$retained_ceiling" ||
+        fail "receipt ceiling differs from the retained core"
+      worker_headroom_figure_is_positive "$receipt_headroom" ||
+        fail "receipt headroom figure is not a positive number"
+      printf 'glibc ceiling: %s\n' "$retained_ceiling"
+      printf '%s\n' "receipt ceiling: pass"
+      printf '%s\n' "receipt headroom: pass"
       printf '%s\n' "Retained package replay: pass (source $revision; host $host_arch; runtime $(uname -m))"
       ;;
     *) fail "Unknown internal worker mode" ;;
