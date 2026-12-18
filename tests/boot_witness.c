@@ -7620,6 +7620,15 @@ static int export_xbus_control_read_fixture(const char *path) {
   return export_ops_fixture(path, ops, COUNT_OF(ops));
 }
 
+/* A byte read of the control register: refused, but the control line still
+   prints once without a value. */
+static int export_xbus_control_byte_fixture(const char *path) {
+  const guest_op ops[] = {
+      {OP_LDRB(4), UINT32_C(0x03400400), UINT32_C(0)},
+  };
+  return export_ops_fixture(path, ops, COUNT_OF(ops));
+}
+
 /* DEV-02: a word store of any value to the expansion bus type register
    succeeds with no effect and is counted. Every other access to it, and the
    words beside it, keep their typed refusals and are not counted. */
@@ -7724,6 +7733,91 @@ static void test_expansion_timing_write(void) {
   machine_destroy(instance);
 }
 
+/* XBUS-02: a word read of the expansion bus control register answers the
+   CPU-has-XBus bit, through inspection and through a guest read. Byte reads,
+   every write, block and unaligned stores, and the neighbouring words keep
+   their typed refusals and are not counted. */
+static void test_expansion_control_read(void) {
+  static const struct {
+    guest_op op;
+    machine_status status;
+    machine_stage stage;
+  } refusals[] = {
+      {{OP_LDRB(4), 0x03400400U, 0U}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_READ},
+      {{OP_STR, 0x03400400U, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_STRB, 0x03400400U, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_STM, 0x03400400U, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_LDR(4), 0x03400402U, 0U}, MACHINE_STATUS_DATA_UNALIGNED,
+       MACHINE_STAGE_DATA_READ},
+      {{OP_LDR(4), 0x034003fcU, 0U}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_READ},
+      {{OP_LDR(4), 0x03400404U, 0U}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_READ},
+      {{OP_LDR(4), 0x0340040cU, 0U}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_READ},
+  };
+  static const guest_op accepted[] = {
+      {OP_LDR(4), 0x03400400U, 0U},
+  };
+  machine *instance;
+  uint8_t *image;
+  event_log log;
+  machine_stop stop;
+  uint32_t word = 0U;
+  size_t row;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  (void)memset(&log, 0, sizeof(log));
+  build_access_image(image, accepted, COUNT_OF(accepted));
+  load_fixture(instance, image);
+  REQUIRE(machine_inspect_word(instance, 0x03400400U, &word) ==
+              MACHINE_STATUS_OK &&
+              word == UINT32_C(0x00000080),
+          "inspection reads the bit-7 value from the control register");
+  REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(accepted), observe,
+                          &log, &stop) == MACHINE_STATUS_BUDGET,
+          "a word read of the control register succeeds");
+  {
+    const machine_event *read = NULL;
+    size_t index;
+    /* The guest's two literal loads are reads too, so find the control read
+       by address rather than by ordinal. */
+    for (index = 0U; index < log.count; index += 1U) {
+      if (log.events[index].kind == MACHINE_EVENT_READ &&
+          log.events[index].address == UINT32_C(0x03400400)) {
+        read = &log.events[index];
+        break;
+      }
+    }
+    REQUIRE(read != NULL && read->value == UINT32_C(0x00000080) &&
+                read->bus_status == MACHINE_BUS_OK,
+            "the guest word read is a successful bus read of the bit-7 value");
+  }
+  REQUIRE(machine_inert_accesses(instance) == UINT64_C(0),
+          "the control read is not counted inert");
+
+  for (row = 0U; row < COUNT_OF(refusals); row += 1U) {
+    machine_status status;
+    build_access_image(image, &refusals[row].op, 1U);
+    load_fixture(instance, image);
+    status = machine_advance(instance, 4U, NULL, NULL, &stop);
+    if (status != refusals[row].status ||
+        stop.stage != refusals[row].stage ||
+        machine_inert_accesses(instance) != UINT64_C(0)) {
+      (void)fprintf(stderr, "control refusal row %zu\n", row);
+      REQUIRE(0, "each other access keeps its typed refusal and is not counted");
+    }
+  }
+  free(image);
+  machine_destroy(instance);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--write-xbus-poll-write") == 0) {
     return export_xbus_poll_write_fixture(argv[2]) ? EXIT_SUCCESS
@@ -7746,6 +7840,10 @@ int main(int argc, char **argv) {
   }
   if (argc == 3 && strcmp(argv[1], "--write-xbus-control-read") == 0) {
     return export_xbus_control_read_fixture(argv[2]) ? EXIT_SUCCESS
+                                                     : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-xbus-control-byte") == 0) {
+    return export_xbus_control_byte_fixture(argv[2]) ? EXIT_SUCCESS
                                                      : EXIT_FAILURE;
   }
   if (argc == 3 && strcmp(argv[1], "--write-inert-write") == 0) {
@@ -7966,6 +8064,7 @@ int main(int argc, char **argv) {
                   "--write-xbus-select PATH|--write-xbus-poll PATH|"
                   "--write-xbus-command PATH|--write-xbus-poll-write PATH|"
                   "--write-xbus-control-read PATH|"
+                  "--write-xbus-control-byte PATH|"
                   "--write-xbus-below PATH|--write-xbus-above PATH]\n");
     return EXIT_FAILURE;
   }
@@ -8042,6 +8141,7 @@ int main(int argc, char **argv) {
   test_clio_set_clear();
   test_refused_access_widths();
   test_expansion_timing_write();
+  test_expansion_control_read();
   test_decoder_sweep();
   test_return_property();
   if (failures != 0U) {

@@ -1,0 +1,7 @@
+admission ok
+first-fetch tick=0 address=00000000 bus=ok
+permanent-rom-fetch tick=1 address=03000040
+expansion-control tick=3 address=03400400 bus=unmapped
+data-fault address=03400400 access=read width=byte
+first-stop reason=data-unmapped stage=data-read tick=3 address=03000048
+guest-work attempted=4
