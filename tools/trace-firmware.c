@@ -81,6 +81,9 @@ typedef struct trace_state {
   unsigned char branch_seen[TRACE_BRANCH_SOURCES];
   int expansion_access_seen;
   int expansion_control_read_seen;
+  int select_access_seen;
+  int command_write_seen;
+  int poll_read_after_command_seen;
   int data_fault_seen;
   uint32_t data_fault_address;
   uint32_t data_fault_value;
@@ -340,6 +343,42 @@ static void trace_event(void *context, const machine_event *event) {
                  bus_name(event->bus_status));
     if (event->access != MACHINE_ACCESS_NONE) {
       (void)printf(" width=%s", width_name(event->access));
+    }
+    (void)putchar('\n');
+  }
+  /* The select access arms the command line. Any read or write in the select
+     window counts, so the line depends on the window rather than one
+     instruction. */
+  if ((event->kind == MACHINE_EVENT_READ ||
+       event->kind == MACHINE_EVENT_WRITE) &&
+      event->address >= TRACE_XBUS_SELECT && event->address < TRACE_XBUS_POLL) {
+    state->select_access_seen = 1;
+  }
+  /* The first command-window write after the select access, whatever the bus
+     answered. The line records the sequence, not the command: it carries no
+     value and no width. The literal sequence condition is the locked decision;
+     it is not gated on the control read. */
+  if (event->kind == MACHINE_EVENT_WRITE && state->select_access_seen &&
+      event->address >= TRACE_XBUS_COMMAND && event->address < TRACE_XBUS_END &&
+      !state->command_write_seen) {
+    state->command_write_seen = 1;
+    (void)printf("expansion-command tick=%" PRIu64 " address=%08" PRIx32
+                 " bus=%s\n",
+                 event->tick, event->address, bus_name(event->bus_status));
+  }
+  /* The first poll-window read after the command write, whatever the bus
+     answered. The value prints only when the bus answered: a refused read
+     carries no value. */
+  if (event->kind == MACHINE_EVENT_READ && state->command_write_seen &&
+      event->address >= TRACE_XBUS_POLL &&
+      event->address < TRACE_XBUS_COMMAND &&
+      !state->poll_read_after_command_seen) {
+    state->poll_read_after_command_seen = 1;
+    (void)printf("expansion-status tick=%" PRIu64 " address=%08" PRIx32
+                 " bus=%s",
+                 event->tick, event->address, bus_name(event->bus_status));
+    if (event->bus_status == MACHINE_BUS_OK) {
+      (void)printf(" value=%08" PRIx32, event->value);
     }
     (void)putchar('\n');
   }
