@@ -197,6 +197,19 @@ PY
     fail "shipped launch script carries a stock path"
   fi
   printf '%s\n' "shipped script has no stock path: pass" >&2
+  # The package-wide rule: no extracted member may carry an assignment of the
+  # stock opt-in. The helper's unset line has no equals sign and stays legal,
+  # so this is the package-wide form of the one-mention rule above.
+  stock_assignment=0
+  for member_path in "$extract_dir"/*; do
+    [ -f "$member_path" ] || continue
+    if grep -Fq 'THREEDEUCE_PREVIEW_STOCK=' "$member_path"; then
+      stock_assignment=1
+      break
+    fi
+  done
+  [ "$stock_assignment" -eq 0 ] || fail "package carries the stock opt-in"
+  printf '%s\n' "package stock opt-in absent: pass" >&2
   [ "$(basename "$extract_dir/$core_name" .so)" = \
     "$(basename "$extract_dir/$info_name" .info)" ] ||
     fail "Core and info basenames differ"
@@ -249,6 +262,20 @@ worker_run_abi() {
   timeout --signal=TERM --kill-after=3s "${abi_limit}s" \
     "$work_root/build/libretro_preview_abi" \
     "$extract_dir/$core_name" "$extract_dir/$fixture_name"
+}
+
+# The replay path (--worker-verify-package) never calls worker_build, so the
+# authored stock witness it needs must be compiled here from the same source
+# archive. Shaped like worker_build_abi_test.
+worker_build_stock_witness() {
+  source_root=$1
+  work_root=$2
+  mkdir -p "$work_root/build"
+  strict_flags='-std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wstrict-prototypes -Werror'
+  # Intentional word splitting supplies the fixed compiler flag list.
+  # shellcheck disable=SC2086
+  gcc $strict_flags -O2 "$source_root/src/machine.c" \
+    "$source_root/tests/play_witness.c" -o "$work_root/build/play_witness"
 }
 
 # True when its one argument carries no disclosed home value and no absolute
@@ -667,8 +694,9 @@ worker_run_deck_measurements() {
 }
 
 worker_run_startup() {
-  extract_dir=$1
+  source_root=$1
   work_root=$2
+  extract_dir=$3
   runtime_dir=$work_root/runtime
   mkdir -p "$runtime_dir/xdg/config" "$runtime_dir/xdg/data" \
     "$runtime_dir/xdg/cache" "$runtime_dir/xdg/state" \
@@ -779,6 +807,105 @@ EOF
   printf '%s\n' "deck helper output carries no home path"
 
   worker_run_deck_controls "$extract_dir" "$work_root" "$task_home"
+  worker_run_stock_control "$source_root" "$extract_dir" "$work_root" \
+    "$runtime_dir"
+}
+
+# Container proof of the stock admission contract, using authored stand-ins
+# only. The opt-in reaches the extracted core through one env invocation; the
+# package never carries it. Only the adapter's THREEDEUCE_ lines are held
+# path-free; RetroArch's own log names the core and content by design.
+worker_run_stock_control() {
+  stock_source_root=$1
+  stock_extract_dir=$2
+  stock_work_root=$3
+  stock_runtime_dir=$4
+  stock_witness=$stock_work_root/build/play_witness
+  stock_config=$stock_runtime_dir/retroarch.cfg
+  stock_fixture=$stock_runtime_dir/stock.td3diag
+  if [ ! -x "$stock_witness" ]; then
+    worker_build_stock_witness "$stock_source_root" "$stock_work_root"
+  fi
+  "$stock_witness" --write-stock-fixture "$stock_fixture" ||
+    fail "The authored stock witness could not write its stand-in"
+
+  # (a) Opted in: the authored 1 MiB image is admitted and the first guest
+  # stop is reachable within the frame limit.
+  stock_log=$stock_runtime_dir/stock-admission.log
+  if env THREEDEUCE_PREVIEW_STOCK=1 \
+      XDG_CONFIG_HOME="$stock_runtime_dir/xdg/config" \
+      XDG_DATA_HOME="$stock_runtime_dir/xdg/data" \
+      XDG_CACHE_HOME="$stock_runtime_dir/xdg/cache" \
+      XDG_STATE_HOME="$stock_runtime_dir/xdg/state" \
+      XDG_RUNTIME_DIR="$stock_runtime_dir/xdg/runtime" \
+      LIBGL_ALWAYS_SOFTWARE=1 \
+      timeout --signal=TERM --kill-after=3s "${startup_limit}s" \
+      xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' \
+      retroarch --verbose --config "$stock_config" \
+      --libretro "$stock_extract_dir/$core_name" --max-frames 12 \
+      "$stock_fixture" > "$stock_log" 2>&1; then
+    :
+  else
+    tail -n 100 "$stock_log" >&2 || true
+    fail "Stock admission control run did not finish"
+  fi
+  [ "$(grep -Fc 'THREEDEUCE_STOCK admitted size=1048576' "$stock_log")" -eq 1 ] ||
+    fail "Stock admission control did not log exactly one start line"
+  [ "$(grep -Fc 'THREEDEUCE_STOP reason=data-unmapped ' "$stock_log")" -eq 1 ] ||
+    fail "Stock admission control did not log the first-stop line"
+  stock_adapter_lines=$stock_runtime_dir/stock-adapter-lines
+  grep -F 'THREEDEUCE_' "$stock_log" > "$stock_adapter_lines" || true
+  if grep -Fq "$stock_runtime_dir" "$stock_adapter_lines" ||
+      grep -Fq "$stock_extract_dir" "$stock_adapter_lines" ||
+      grep -Eq '/(Users|home)/[A-Za-z0-9._-]+/' "$stock_adapter_lines"; then
+    fail "An adapter stock diagnostic disclosed a path"
+  fi
+  printf '%s\n' "stock admission control: pass"
+
+  # (b) Opt-in off: the same stand-in is refused on length, with no start line.
+  # Either process exit status is accepted; the log is the record.
+  stock_refusal_log=$stock_runtime_dir/stock-refusal.log
+  env -u THREEDEUCE_PREVIEW_STOCK \
+    XDG_CONFIG_HOME="$stock_runtime_dir/xdg/config" \
+    XDG_DATA_HOME="$stock_runtime_dir/xdg/data" \
+    XDG_CACHE_HOME="$stock_runtime_dir/xdg/cache" \
+    XDG_STATE_HOME="$stock_runtime_dir/xdg/state" \
+    XDG_RUNTIME_DIR="$stock_runtime_dir/xdg/runtime" \
+    LIBGL_ALWAYS_SOFTWARE=1 \
+    timeout --signal=TERM --kill-after=3s "${startup_limit}s" \
+    xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' \
+    retroarch --verbose --config "$stock_config" \
+    --libretro "$stock_extract_dir/$core_name" --max-frames 2 \
+    "$stock_fixture" > "$stock_refusal_log" 2>&1 || true
+  [ "$(grep -Fc 'THREEDEUCE_ADMISSION invalid-length' "$stock_refusal_log")" -eq 1 ] ||
+    fail "Stock refusal control did not refuse the stand-in on length"
+  if grep -Fq 'THREEDEUCE_STOCK admitted' "$stock_refusal_log"; then
+    fail "Stock refusal control admitted the stand-in without the opt-in"
+  fi
+  printf '%s\n' "stock refusal control: pass"
+
+  # (c) Wrong size: 524289 bytes is neither the authored nor the firmware size.
+  stock_wrong_fixture=$stock_runtime_dir/stock-wrong-size.td3diag
+  head -c 524289 /dev/zero > "$stock_wrong_fixture"
+  stock_size_log=$stock_runtime_dir/stock-size-refusal.log
+  env -u THREEDEUCE_PREVIEW_STOCK \
+    XDG_CONFIG_HOME="$stock_runtime_dir/xdg/config" \
+    XDG_DATA_HOME="$stock_runtime_dir/xdg/data" \
+    XDG_CACHE_HOME="$stock_runtime_dir/xdg/cache" \
+    XDG_STATE_HOME="$stock_runtime_dir/xdg/state" \
+    XDG_RUNTIME_DIR="$stock_runtime_dir/xdg/runtime" \
+    LIBGL_ALWAYS_SOFTWARE=1 \
+    timeout --signal=TERM --kill-after=3s "${startup_limit}s" \
+    xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' \
+    retroarch --verbose --config "$stock_config" \
+    --libretro "$stock_extract_dir/$core_name" --max-frames 2 \
+    "$stock_wrong_fixture" > "$stock_size_log" 2>&1 || true
+  [ "$(grep -Fc 'THREEDEUCE_ADMISSION invalid-length' "$stock_size_log")" -eq 1 ] ||
+    fail "Stock size control did not refuse the wrong-size stand-in on length"
+  if grep -Fq 'THREEDEUCE_STOCK admitted' "$stock_size_log"; then
+    fail "Stock size control admitted the wrong-size stand-in"
+  fi
+  printf '%s\n' "stock size control: pass"
 }
 
 worker_installed_checks() {
@@ -788,10 +915,10 @@ worker_installed_checks() {
   checks=$4
   case "$checks" in
     abi) worker_run_abi "$source_root" "$work_root" "$extract_dir" ;;
-    startup) worker_run_startup "$extract_dir" "$work_root" ;;
+    startup) worker_run_startup "$source_root" "$work_root" "$extract_dir" ;;
     both)
       worker_run_abi "$source_root" "$work_root" "$extract_dir"
-      worker_run_startup "$extract_dir" "$work_root"
+      worker_run_startup "$source_root" "$work_root" "$extract_dir"
       ;;
     *) fail "Internal error: unknown installed check set" ;;
   esac
@@ -960,6 +1087,19 @@ worker_package_controls() {
   fi
   printf '%s\n' "package control: configured-path refused"
 
+  # The package-wide opt-in rule: an assignment in any member is refused, even
+  # with a regenerated manifest. The helper's unset carries no assignment.
+  stock_assignment_dir=$control_root/stock-assignment
+  plant "$stock_assignment_dir"
+  printf '%s\n' 'THREEDEUCE_PREVIEW_STOCK=1' >> "$stock_assignment_dir/INSTALL.md"
+  control_manifest "$stock_assignment_dir"
+  stock_assignment_archive=$control_root/stock-assignment.tar.gz
+  control_archive "$stock_assignment_dir" "$stock_assignment_archive"
+  control_refused "$stock_assignment_archive" \
+    "$control_root/stock-assignment-extract" \
+    "package carries the stock opt-in" \
+    "package control: stock-assignment refused"
+
   printf '%s\n' "package control: intact archive accepted"
   rm -rf "$control_root"
 }
@@ -1028,6 +1168,9 @@ receipt = {
         "stock_scrub": "pass",
         "package_firmware_boundary": "pass",
         "package_configured_path": "pass",
+        "package_stock_opt_in_absent": "pass",
+        "stock_admission_lines": "pass",
+        "stock_refusal_lines": "pass",
         "glibc_ceiling_bound": "pass",
         "container_headroom_measured": "pass",
     },
