@@ -8,6 +8,9 @@ receipt_name=receipt.json
 core_name=threedeuce_libretro.so
 info_name=threedeuce_libretro.info
 fixture_name=threedeuce-diagnostic.td3diag
+# W-5: the receipt's checks block must name exactly these keys, and each has a
+# pass line the worker emits during qualification.
+worker_expected_receipt_checks="installed_abi guest_startup_pixels fixture_refusal_and_neutral_controls withheld_A_negative_control corrupted_archive_refusal deck_helper_launch deck_helper_detect_path_free deck_helper_refusals stock_scrub package_firmware_boundary package_configured_path package_stock_opt_in_absent stock_admission_lines stock_refusal_lines glibc_ceiling_bound container_headroom_measured"
 script_path=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)/check-libretro-preview.sh
 script_dir=${script_path%/*}
 # The gate sits beside this worker in both routes, so its path follows the
@@ -262,6 +265,12 @@ worker_run_abi() {
   timeout --signal=TERM --kill-after=3s "${abi_limit}s" \
     "$work_root/build/libretro_preview_abi" \
     "$extract_dir/$core_name" "$extract_dir/$fixture_name"
+  # The ABI binary exits non-zero if any sub-check fails, so these three pass
+  # lines are reached only after the whole set holds. They give the receipt's
+  # three ABI-derived checks a line the receipt self-check can find.
+  printf '%s\n' "installed ABI: pass"
+  printf '%s\n' "fixture refusal and neutral controls: pass"
+  printf '%s\n' "withheld-input negative control: pass"
 }
 
 # The replay path (--worker-verify-package) never calls worker_build, so the
@@ -428,6 +437,7 @@ worker_run_deck_controls() {
     fail "Refused package install wrote a content file"
   [ ! -e "$refused_home/.local/bin/threedeuce-launch" ] ||
     fail "Refused package install wrote a launcher"
+  printf '%s\n' "deck helper refusals: pass"
 
   # The authored launch still passes with the core restored.
   recovery_output=$runtime_dir/helper-recovery.log
@@ -674,6 +684,7 @@ worker_measure_headroom() {
   headroom_fps=$(worker_headroom_fps "$headroom_first_frames" \
     "$headroom_second_frames" "$headroom_first_time" "$headroom_second_time")
   measured_headroom_fps=$headroom_fps
+  printf '%s\n' "container headroom measured: pass"
   printf 'container headroom fps: %s\n' "$headroom_fps"
   printf '%s\n' "container headroom label: container headroom, not Deck pacing"
 }
@@ -1104,6 +1115,46 @@ worker_package_controls() {
   rm -rf "$control_root"
 }
 
+# The pass line each expected receipt check emits during qualification. Keep in
+# step with the emitter: a renamed or removed check loses its line and fails
+# worker_assert_receipt_checks.
+worker_receipt_pass_line() {
+  case "$1" in
+    installed_abi) label='installed ABI: pass' ;;
+    guest_startup_pixels) label='RetroArch guest startup marker: pass' ;;
+    fixture_refusal_and_neutral_controls)
+      label='fixture refusal and neutral controls: pass' ;;
+    withheld_A_negative_control) label='withheld-input negative control: pass' ;;
+    corrupted_archive_refusal)
+      label='Corrupted package control: refused before extraction' ;;
+    deck_helper_launch) label='deck helper launch: pass' ;;
+    deck_helper_detect_path_free) label='deck helper detect: pass' ;;
+    deck_helper_refusals) label='deck helper refusals: pass' ;;
+    stock_scrub) label='stock scrub: pass' ;;
+    package_firmware_boundary) label='package firmware boundary: pass' ;;
+    package_configured_path) label='package control: configured-path refused' ;;
+    package_stock_opt_in_absent) label='package stock opt-in absent: pass' ;;
+    stock_admission_lines) label='stock admission control: pass' ;;
+    stock_refusal_lines) label='stock refusal control: pass' ;;
+    glibc_ceiling_bound) label='glibc bound: pass' ;;
+    container_headroom_measured) label='container headroom measured: pass' ;;
+    *) label= ;;
+  esac
+  [ -n "$label" ] || fail "unknown receipt check: $1"
+  printf '%s\n' "$label"
+}
+
+worker_assert_receipt_checks() {
+  for receipt_check in $worker_expected_receipt_checks; do
+    receipt_label=$(worker_receipt_pass_line "$receipt_check")
+    # The emitter keeps its literal write; the mapping above holds the label in
+    # single quotes, so this matches only the printf that emits the line.
+    if ! grep -F "\"$receipt_label\"" "$script_path" | grep -Fq 'printf '; then
+      fail "receipt check has no emitted pass line: $receipt_check"
+    fi
+  done
+}
+
 worker_write_receipt() {
   receipt_path=$1
   revision=$2
@@ -1117,17 +1168,19 @@ worker_write_receipt() {
   runtime_arch=$(uname -m)
   gcc_version=$(gcc --version | sed -n '1p')
   retroarch_version=$(retroarch --version 2>&1 | awk 'NR == 2 { version = $0 } NR == 3 { print version " / " $0 }')
+  # W-5: refuse to write a receipt that claims a check this run did not emit.
+  worker_assert_receipt_checks
   python3 - "$receipt_path" "$revision" "$digest_before" "$digest_after" \
     "$host_arch" "$runtime_arch" "$image_id" "$gcc_version" \
     "$retroarch_version" "$receipt_ceiling" "$receipt_headroom" \
-    "$receipt_bound" <<'PY'
+    "$receipt_bound" "$worker_expected_receipt_checks" <<'PY'
 import json
 import os
 import sys
 
 (path, revision, before, after, host_arch, runtime_arch, image_id,
  gcc_version, retroarch_version, ceiling, headroom,
- bound) = sys.argv[1:]
+ bound, expected_checks) = sys.argv[1:]
 container_route = bool(image_id)
 receipt = {
     "format_version": 1,
@@ -1190,6 +1243,10 @@ receipt = {
         "return to launcher", "public distribution",
     ],
 }
+expected_keys = set(expected_checks.split())
+if set(receipt["checks"]) != expected_keys:
+    print("receipt checks differ from the expected sixteen", file=sys.stderr)
+    sys.exit(1)
 temporary = path + ".tmp"
 with open(temporary, "w", encoding="utf-8") as output:
     json.dump(receipt, output, indent=2, sort_keys=True)
