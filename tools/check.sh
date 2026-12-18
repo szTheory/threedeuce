@@ -280,6 +280,12 @@ trace_media_control() {
     check_transcript tests/transcripts/xbus-irq.txt "$task_dir/media-$run.out"
     check_transcript tests/transcripts/xbus-irq-none.txt \
       "$task_dir/nomedia-$run.out"
+    # The pair must keep its contrast even if both transcripts are rewritten.
+    if ! grep -q '^interrupt-raised' "$task_dir/media-$run.out" ||
+      grep -q '^interrupt-raised' "$task_dir/nomedia-$run.out"; then
+      echo "interrupt-raised contrast lost between media and no-media" >&2
+      exit 1
+    fi
     if grep -qF "$task_dir" "$task_dir/media-$run.out" \
       "$task_dir/nomedia-$run.out"; then
       echo "trace disclosed a host path" >&2
