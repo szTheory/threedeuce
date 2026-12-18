@@ -136,6 +136,14 @@ change go in it, and commands may start with `~/`.
    games. If ES-DE's ROM directory is elsewhere (an SD card, say), copy the
    `.td3diag` file into `<that directory>/threedeuce/` by hand.
 
+If ES-DE is the Flatpak (`esde-flatpak: yes` from detect), its custom-systems
+directory lives under that Flatpak's own configuration tree rather than
+`~/ES-DE/`. The exact Flatpak path was not verified here; check ES-DE's
+documentation for the current location. A Flatpak ES-DE may also be unable to
+run a host `~/.local/bin` script, because the sandbox does not see the host's
+home executables. If the entry does not launch, use the command-line launch
+shown above, which needs no ES-DE.
+
 The entry the package carries, quoted from `es_systems.threedeuce.xml`:
 
 ```xml
