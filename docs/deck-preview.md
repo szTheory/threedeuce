@@ -188,7 +188,7 @@ Threedeuce authored preview, Deck report
 date:
 package digest matched the receipt: yes/no
 detect output: <paste>                    (kinds and yes/no only)
-install kind used: flatpak / native / appimage / override
+install kind used: flatpak / native / override  (an AppImage setup is recorded as native)
 install result: ok / refused (message):
 command-line launch: opened / did not open (message, no paths):
 ES-DE entry: shown / not shown / launched / not tried
