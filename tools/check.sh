@@ -314,6 +314,10 @@ trace_smoke() {
   #   and only a write keeps its value, on a private line.
   # inert-write: a word store the machine accepts and drops, then a word store
   #   to the next word, which stays refused and is not counted.
+  # xbus-select, -poll, -command: the first access in each of the three
+  #   expansion windows prints one line with its kind, although each guest
+  #   makes a second access in another window. The answers come from the
+  #   authored model, so the line records that the window was touched.
   # kernel-create-skip, -create-loop: the creation address counts only after a
   #   C entry, and only once.
   # kernel-operator-early: the operator entry counts only after a C entry. This
@@ -340,7 +344,7 @@ trace_smoke() {
     fault-block kernel-create-skip kernel-create-loop kernel-operator-early \
     kernel-operator-twice kernel-ram-device \
     kernel-ram-device-none kernel-ram-device-msr kernel-ram-device-swi \
-    inert-write; do
+    inert-write xbus-select xbus-poll xbus-command; do
     "$task_dir/boot_witness" "--write-$name" "$task_dir/$name.bin"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" > "$task_dir/$name.out"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" \

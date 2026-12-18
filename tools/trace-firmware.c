@@ -34,6 +34,12 @@
 /* Where the RAM device's software interrupt returns. The address is from static
    reading and is unobserved. */
 #define TRACE_RAM_DEVICE_RETURN UINT32_C(0x000210f0)
+/* The public select, poll and command windows of the expansion bus, sixteen
+   words each. The data window after them is not one. */
+#define TRACE_XBUS_SELECT UINT32_C(0x03400500)
+#define TRACE_XBUS_POLL UINT32_C(0x03400540)
+#define TRACE_XBUS_COMMAND UINT32_C(0x03400580)
+#define TRACE_XBUS_END UINT32_C(0x034005c0)
 /* How many returns from supervisor to user mode after swi-return are listed. */
 #define TRACE_PRIVATE_RETURN_LIMIT 256U
 /* Branch edges are kept for the first 64 KiB of the unpacked image, one per
@@ -70,6 +76,7 @@ typedef struct trace_state {
   /* The last fetch from the C entry on, or 0 if it was not from DRAM. */
   uint32_t previous_fetch;
   unsigned char branch_seen[TRACE_BRANCH_SOURCES];
+  int expansion_access_seen;
   int data_fault_seen;
   uint32_t data_fault_address;
   uint32_t data_fault_value;
@@ -309,6 +316,28 @@ static void trace_event(void *context, const machine_event *event) {
       state->last_user_word = event->value;
       state->last_user_seen = 1;
     }
+  }
+  /* The first read or write in the select, poll or command windows, whatever
+     the bus answered. The select and poll answers come from the authored
+     sector model, so the line records that a window was touched, not what
+     real hardware would have said. The machine reports a width only for a
+     refused access. */
+  if ((event->kind == MACHINE_EVENT_READ ||
+       event->kind == MACHINE_EVENT_WRITE) &&
+      !state->expansion_access_seen && event->address >= TRACE_XBUS_SELECT &&
+      event->address < TRACE_XBUS_END) {
+    const char *window = event->address < TRACE_XBUS_POLL      ? "select"
+                         : event->address < TRACE_XBUS_COMMAND ? "poll"
+                                                               : "command";
+    state->expansion_access_seen = 1;
+    (void)printf("expansion-access tick=%" PRIu64 " kind=%s access=%s bus=%s",
+                 event->tick, window,
+                 event->kind == MACHINE_EVENT_WRITE ? "write" : "read",
+                 bus_name(event->bus_status));
+    if (event->access != MACHINE_ACCESS_NONE) {
+      (void)printf(" width=%s", width_name(event->access));
+    }
+    (void)putchar('\n');
   }
   if ((event->kind == MACHINE_EVENT_READ ||
        event->kind == MACHINE_EVENT_WRITE) &&

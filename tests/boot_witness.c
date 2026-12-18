@@ -7543,6 +7543,49 @@ static int export_inert_write_fixture(const char *path) {
   return okay;
 }
 
+/* Two-operation guests for the expansion-access line. The first operation
+   makes the first access in its window, the second one touches another window
+   or a word beside the three, and spins afterwards. */
+static int export_ops_fixture(const char *path, const guest_op *ops,
+                              size_t count) {
+  uint8_t *image = (uint8_t *)malloc(BOOT_IMAGE_SIZE);
+  int okay;
+  if (image == NULL) {
+    return 0;
+  }
+  build_access_image(image, ops, count);
+  okay = write_bytes(path, image, BOOT_IMAGE_SIZE);
+  free(image);
+  return okay;
+}
+
+/* Select first, then a poll read: one select line. */
+static int export_xbus_select_fixture(const char *path) {
+  const guest_op ops[] = {
+      {OP_STR, UINT32_C(0x03400500), UINT32_C(0)},
+      {OP_LDR(4), UINT32_C(0x03400540), UINT32_C(0)},
+  };
+  return export_ops_fixture(path, ops, COUNT_OF(ops));
+}
+
+/* Poll read first, then a select store: one poll line. */
+static int export_xbus_poll_fixture(const char *path) {
+  const guest_op ops[] = {
+      {OP_LDR(4), UINT32_C(0x03400540), UINT32_C(0)},
+      {OP_STR, UINT32_C(0x03400500), UINT32_C(0)},
+  };
+  return export_ops_fixture(path, ops, COUNT_OF(ops));
+}
+
+/* Command byte first, then a select store: one command line. */
+static int export_xbus_command_fixture(const char *path) {
+  const guest_op ops[] = {
+      {OP_STRB, UINT32_C(0x03400580), UINT32_C(0x10)},
+      {OP_STR, UINT32_C(0x03400500), UINT32_C(0)},
+  };
+  return export_ops_fixture(path, ops, COUNT_OF(ops));
+}
+
 /* DEV-02: a word store of any value to the expansion bus type register
    succeeds with no effect and is counted. Every other access to it, and the
    words beside it, keep their typed refusals and are not counted. */
@@ -7632,6 +7675,15 @@ static void test_expansion_timing_write(void) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 3 && strcmp(argv[1], "--write-xbus-select") == 0) {
+    return export_xbus_select_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-xbus-poll") == 0) {
+    return export_xbus_poll_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-xbus-command") == 0) {
+    return export_xbus_command_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (argc == 3 && strcmp(argv[1], "--write-inert-write") == 0) {
     return export_inert_write_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -7846,7 +7898,9 @@ int main(int argc, char **argv) {
                   "--write-kernel-ram-device-swi PATH|"
                   "--write-fault-read PATH|"
                   "--write-fault-byte PATH|--write-fault-block PATH|"
-                  "--write-inert-write PATH]\n");
+                  "--write-inert-write PATH|"
+                  "--write-xbus-select PATH|--write-xbus-poll PATH|"
+                  "--write-xbus-command PATH]\n");
     return EXIT_FAILURE;
   }
 
