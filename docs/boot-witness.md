@@ -540,9 +540,12 @@ use this bounded procedure:
    device return, the
    processor mode on the checkpoint lines, faulting data address with its
    direction and width,
-   the first expansion bus access (`expansion-access`), the inert access count, the raised interrupt
-   sources,
-   the memory configuration value after a DRAM entry, guest-work and first-stop fields; it
+   the first expansion bus access (`expansion-access`), the first expansion
+   control read (`expansion-control`), the first command write after a select
+   (`expansion-command`), the first poll read after a command
+   (`expansion-status`), the inert access count, the raised interrupt sources,
+   the memory configuration value after a DRAM entry, guest-work and first-stop
+   fields; it
    omits the local path and other registers. Lines that start with `private-`
    carry what comes from the image or describes it: a refused write value,
    branch edges, returns from supervisor to user mode and one refused
