@@ -9,6 +9,10 @@ core_name=threedeuce_libretro.so
 info_name=threedeuce_libretro.info
 fixture_name=threedeuce-diagnostic.td3diag
 script_path=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)/check-libretro-preview.sh
+script_dir=${script_path%/*}
+# The gate sits beside this worker in both routes, so its path follows the
+# worker's own resolved directory, never a repository path.
+firmware_gate=$script_dir/check-firmware-boundary.sh
 
 fail() {
   printf '%s\n' "$*" >&2
@@ -124,6 +128,13 @@ PY
   # The digest is this function's stdout return value, so gate lines go to
   # stderr; a worker run that redirects stdout still shows them.
   printf '%s\n' "member size bound: pass" >&2
+  # The git-free package scan: the size rule always, and the value rule only
+  # with a supplied config. The container has no ignored .env and never
+  # receives the owner's value.
+  if ! "$firmware_gate" --package "$extract_dir"; then
+    fail "package firmware boundary: refused"
+  fi
+  printf '%s\n' "package firmware boundary: pass" >&2
   if ! python3 - "$extract_dir/es_systems.threedeuce.xml" <<'PY'
 import sys
 import xml.etree.ElementTree as ElementTree
@@ -908,6 +919,47 @@ worker_package_controls() {
     "Package manifest does not exactly match the six payload files" \
     "package control: manifest-without-script refused"
 
+  # The firmware boundary's two directions. A member of exactly 1 MiB differs
+  # from the oversized control's 1048577 bytes, so each bound has its own proof.
+  firmware_dir=$control_root/firmware-sized
+  plant "$firmware_dir"
+  head -c 1048576 /dev/zero > "$firmware_dir/$fixture_name"
+  control_manifest "$firmware_dir"
+  firmware_archive=$control_root/firmware-sized-member.tar.gz
+  control_archive "$firmware_dir" "$firmware_archive"
+  control_refused "$firmware_archive" "$control_root/firmware-sized-extract" \
+    "package firmware boundary: refused" \
+    "package control: firmware-sized-member refused"
+
+  # A synthetic value, never the owner's: the gate refuses a member carrying it
+  # and never echoes it, and the untouched package copy still passes.
+  configured_config=$control_root/synthetic-config
+  printf '%s\n' 'THREEDEUCE_FZ1_IMAGE=synthetic/firmware-image.bin' \
+    > "$configured_config"
+  synthetic_value=synthetic/firmware-image.bin
+  configured_dir=$control_root/configured-path
+  plant "$configured_dir"
+  printf '%s\n' "$synthetic_value" >> "$configured_dir/$fixture_name"
+  configured_output=$control_root/configured-path.out
+  rm -f "$configured_output"
+  if "$firmware_gate" --package "$configured_dir" \
+      --env-file "$configured_config" > "$configured_output" 2>&1; then
+    fail "Package control accepted a configured firmware path"
+  fi
+  grep -Fq 'A package member contains the configured firmware path.' \
+    "$configured_output" ||
+    fail "Package control refused the configured path with the wrong message"
+  if grep -Fq "$synthetic_value" "$configured_output"; then
+    fail "Package control output disclosed the configured value"
+  fi
+  clean_configured_dir=$control_root/configured-path-clean
+  plant "$clean_configured_dir"
+  if ! "$firmware_gate" --package "$clean_configured_dir" \
+      --env-file "$configured_config" > /dev/null 2>&1; then
+    fail "Package control refused the clean package with a configured value"
+  fi
+  printf '%s\n' "package control: configured-path refused"
+
   printf '%s\n' "package control: intact archive accepted"
   rm -rf "$control_root"
 }
@@ -974,6 +1026,8 @@ receipt = {
         "deck_helper_detect_path_free": "pass",
         "deck_helper_refusals": "pass",
         "stock_scrub": "pass",
+        "package_firmware_boundary": "pass",
+        "package_configured_path": "pass",
         "glibc_ceiling_bound": "pass",
         "container_headroom_measured": "pass",
     },
@@ -1211,7 +1265,8 @@ PY
       third_party/libretro/libretro.h \
       packaging/threedeuce_libretro.info docs/libretro-preview.md \
       tools/deck-preview.sh packaging/es_systems.threedeuce.xml \
-      tools/check-libretro-preview.sh tests/libretro_preview_abi.c tools/check.sh; do
+      tools/check-libretro-preview.sh tests/libretro_preview_abi.c \
+      tools/check-firmware-boundary.sh tools/check.sh; do
       [ -f "$repo_root/$relative_path" ] || fail "Required source input is missing: $relative_path"
       mkdir -p "$source_dir/$(dirname "$relative_path")"
       cp "$repo_root/$relative_path" "$source_dir/$relative_path"
