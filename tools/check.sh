@@ -255,6 +255,40 @@ check_transcript() {
   sed 's/^private-/authored private-/' "$2" | cmp "$1" -
 }
 
+# The authored sector guest is the one guest that makes the machine raise an
+# interrupt source. The tracer compiled with TRACE_AUTHORED_MEDIA, which only
+# this gate does, holds an authored provider, so it prints the interrupt line.
+# The plain build, which is how tools/trace-stock.sh builds it, has no media,
+# so the same guest prints none.
+write_sector_guest() {
+  [ -f "$task_dir/sector.bin" ] && return 0
+  compile_sector
+  "$task_dir/sector_witness" --write-fixture "$task_dir/sector.bin"
+}
+
+trace_media_control() {
+  write_sector_guest
+  # Intentional word splitting supplies the compiler flag list.
+  # shellcheck disable=SC2086
+  "$cc" $strict_flags -O2 -DTRACE_AUTHORED_MEDIA src/machine.c \
+    tools/trace-firmware.c -o "$task_dir/trace-firmware-media"
+  for run in 1 2; do
+    "$task_dir/trace-firmware-media" "$task_dir/sector.bin" \
+      > "$task_dir/media-$run.out"
+    "$task_dir/trace-firmware" "$task_dir/sector.bin" \
+      > "$task_dir/nomedia-$run.out"
+    check_transcript tests/transcripts/xbus-irq.txt "$task_dir/media-$run.out"
+    check_transcript tests/transcripts/xbus-irq-none.txt \
+      "$task_dir/nomedia-$run.out"
+    if grep -qF "$task_dir" "$task_dir/media-$run.out" \
+      "$task_dir/nomedia-$run.out"; then
+      echo "trace disclosed a host path" >&2
+      exit 1
+    fi
+  done
+  echo "trace media control: pass"
+}
+
 trace_smoke() {
   compile_witness
   compile_trace
@@ -318,6 +352,7 @@ trace_smoke() {
   #   expansion windows prints one line with its kind, although each guest
   #   makes a second access in another window. The answers come from the
   #   authored model, so the line records that the window was touched.
+  # xbus-irq, xbus-irq-none: see trace_media_control, which runs them.
   # kernel-create-skip, -create-loop: the creation address counts only after a
   #   C entry, and only once.
   # kernel-operator-early: the operator entry counts only after a C entry. This
@@ -403,6 +438,7 @@ trace_smoke() {
     exit 1
   fi
   [ "$open_output" = 'host-open-failed' ]
+  trace_media_control
   echo "boot trace smoke: pass"
 }
 
@@ -461,6 +497,16 @@ trace_stock_control() {
       "$(stock_git rev-parse HEAD)" "${digest%% *}" | cmp - "$slot/record" ||
     [ ! -x "$slot/trace-firmware" ] || [ ! -f "$slot/trace.timing" ]; then
     stock_fail 'first run'
+  fi
+  # The runner's own binary holds no sector provider: on the authored sector
+  # guest it prints the no-media transcript, never the gate-only build's.
+  write_sector_guest
+  "$slot/trace-firmware" "$task_dir/sector.bin" > "$task_dir/stock-sector.out"
+  if ! check_transcript tests/transcripts/xbus-irq-none.txt \
+    "$task_dir/stock-sector.out" ||
+    check_transcript tests/transcripts/xbus-irq.txt \
+      "$task_dir/stock-sector.out" 2> /dev/null; then
+    stock_fail 'the stock binary holds a sector provider'
   fi
 
   # stock_refuses VALUE MESSAGE

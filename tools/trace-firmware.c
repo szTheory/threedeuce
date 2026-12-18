@@ -350,6 +350,27 @@ static void trace_event(void *context, const machine_event *event) {
   }
 }
 
+#ifdef TRACE_AUTHORED_MEDIA
+/* The gate is the only user of this block: tools/trace-stock.sh never defines
+   TRACE_AUTHORED_MEDIA, and a stock run must not hold a sector provider. It
+   answers any sector of three with a fixed authored pattern. */
+#define TRACE_MEDIA_EXTENT UINT64_C(6144)
+static int trace_provide_sector(void *context, uint32_t lba, uint8_t *scratch,
+                                size_t capacity, size_t *out_actual) {
+  size_t index;
+  (void)context;
+  if (scratch == NULL || out_actual == NULL || lba >= UINT32_C(3)) {
+    return 0;
+  }
+  for (index = (size_t)0; index < capacity; index += (size_t)1) {
+    scratch[index] =
+        (uint8_t)(UINT32_C(0xa5) ^ ((uint32_t)index & UINT32_C(0xff)));
+  }
+  *out_actual = capacity;
+  return 1;
+}
+#endif
+
 static int read_image(const char *path, uint8_t *bytes, size_t capacity,
                       size_t *out_length) {
   FILE *file;
@@ -402,6 +423,16 @@ int main(int argc, char **argv) {
                  machine_status_name(status));
     return EXIT_FAILURE;
   }
+#ifdef TRACE_AUTHORED_MEDIA
+  status = machine_attach_media(instance, TRACE_MEDIA_EXTENT,
+                                trace_provide_sector, NULL);
+  if (status != MACHINE_STATUS_OK) {
+    (void)printf("media-attach-failed status=%s\n",
+                 machine_status_name(status));
+    machine_destroy(instance);
+    return EXIT_FAILURE;
+  }
+#endif
   if (argc == 2) {
     bytes = (uint8_t *)malloc(capacity);
     if (bytes == NULL) {
@@ -455,6 +486,12 @@ int main(int argc, char **argv) {
   if (machine_inert_accesses(instance) > UINT64_C(0)) {
     (void)printf("inert-accesses count=%" PRIu64 "\n",
                  machine_inert_accesses(instance));
+  }
+  /* Raised is not delivered: the line says a pending bit was set, not that the
+     guest took an interrupt. */
+  if (machine_raised_interrupts(instance) != UINT32_C(0)) {
+    (void)printf("interrupt-raised sources=%08" PRIx32 "\n",
+                 machine_raised_interrupts(instance));
   }
   (void)printf("first-stop reason=%s stage=%s tick=%" PRIu64
                " address=%08" PRIx32 "\n",
