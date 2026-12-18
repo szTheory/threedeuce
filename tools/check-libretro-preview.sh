@@ -938,6 +938,7 @@ import sys
 (path, revision, before, after, host_arch, runtime_arch, image_id,
  gcc_version, retroarch_version, ceiling, headroom,
  bound) = sys.argv[1:]
+container_route = bool(image_id)
 receipt = {
     "format_version": 1,
     "source_revision": revision,
@@ -947,15 +948,22 @@ receipt = {
     "host_architecture": host_arch,
     "runtime_architecture": runtime_arch,
     "translated_runtime": host_arch != runtime_arch,
-    "container_image": "tacoshell-retroarch-check:f446c14a995f",
-    "container_image_id": image_id,
+    "container_image": ("tacoshell-retroarch-check:f446c14a995f"
+                        if container_route else None),
+    "container_image_id": (image_id if container_route
+                           else "native-linux-no-container"),
     "compiler": gcc_version,
     "retroarch": retroarch_version,
     "glibc_symbol_ceiling": ceiling,
     "glibc_symbol_bound": bound,
     "container_headroom_fps": float(headroom),
-    "container_headroom_note": "frames per second in this container under software GL with video_vsync off; container headroom, not Deck pacing",
-    "observed_play": "none; the container run is a bounded startup under virtual X and no person observed it",
+    "container_headroom_note": (
+        "frames per second in this container under software GL with "
+        "video_vsync off; container headroom, not Deck pacing"
+        if container_route else
+        "frames per second on this native Linux host under software GL with "
+        "video_vsync off; native host headroom, not Deck pacing"),
+    "observed_play": "none; the run is a bounded startup under virtual X and no person observed it",
     "deck_observation": "not claimed by this receipt; the owner's Deck pass is recorded separately and is not agent evidence",
     "guest_milestone": "actual RetroArch startup; adapter verified the authored 32x1 blue marker and black neighbors at machine tick 208542 before its completed video refresh",
     "checks": {
@@ -976,7 +984,12 @@ receipt = {
         "tools/check-libretro-preview.sh --qualify " + revision + " OUTPUT_DIR",
         "tools/check-libretro-preview.sh --verify-package OUTPUT_DIR",
     ],
-    "scope": "isolated Linux x86-64 ABI and RetroArch startup under Xvfb; no network",
+    "scope": ("isolated Linux x86-64 ABI and RetroArch startup under Xvfb "
+              "in a no-network container; no network"
+              if container_route else
+              "Linux x86-64 ABI and RetroArch startup under Xvfb on the "
+              "native host; no container isolation and no network isolation "
+              "is claimed"),
     "unverified": [
         "Steam Deck", "ES-DE", "physical controls", "speakers and display",
         "return to launcher", "public distribution",
@@ -1030,7 +1043,7 @@ worker_dispatch() {
       mkdir -p "$work_root/final"
       worker_write_receipt "$work_root/final/$receipt_name" "$revision" \
         "$digest_before" "$digest_after" "$host_arch" \
-        "${PREVIEW_IMAGE_ID:-native-linux-no-container}" \
+        "${PREVIEW_IMAGE_ID:-}" \
         "$measured_glibc_ceiling" "$measured_headroom_fps" "$glibc_bound"
       cp "$work_root/$archive_name" "$work_root/final/$archive_name"
       ;;

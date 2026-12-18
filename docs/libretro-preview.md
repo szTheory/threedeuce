@@ -21,8 +21,11 @@ The qualifier builds from a clean `git archive` of the requested revision. On
 this project's shared macOS host it uses the already-installed
 `tacoshell-retroarch-check:f446c14a995f` Linux/amd64 image without pulling it;
 on a suitable Linux x86-64 host it runs the worker locally. The runtime check
-uses a fresh RetroArch config, task-local XDG and save paths, virtual X, and no
-network. The package receipt records the tested revision and artifact digest.
+uses a fresh RetroArch config, task-local XDG and save paths, and virtual X. In
+the container route the run is also network-isolated; on a native Linux host
+the worker runs directly, with no container or network isolation claimed. The
+package receipt records the tested revision and artifact digest and states
+which route ran.
 Replay the retained bytes with `--verify-package`; this checks the receipt
 before extraction and does not rebuild the core.
 
