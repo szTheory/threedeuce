@@ -108,10 +108,11 @@ Do this first; it needs no ES-DE:
 sh ~/.local/bin/threedeuce-launch launch
 ```
 
-Extra RetroArch arguments follow the content, for example `--verbose`:
+`launch` takes the content path first. To pass extra RetroArch arguments, give
+the content path before them, for example `--verbose`:
 
 ```sh
-sh ~/.local/bin/threedeuce-launch launch --verbose
+sh ~/.local/bin/threedeuce-launch launch ~/.local/share/threedeuce/threedeuce-diagnostic.td3diag --verbose
 ```
 
 ## Add it to ES-DE

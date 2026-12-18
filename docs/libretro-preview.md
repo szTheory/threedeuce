@@ -62,10 +62,13 @@ to `~/.local/bin/threedeuce-launch`, and a content copy to
 `<roms-dir>/threedeuce/`. Set `THREEDEUCE_CORE_DIR` to override `<core-dir>` for
 an unusual install.
 
-Launch from the command line with `sh ~/.local/bin/threedeuce-launch launch`;
-extra RetroArch arguments such as `--verbose` follow. For ES-DE, merge the
-entry's `<system>` block into `~/ES-DE/custom_systems/es_systems.xml` after
-making a backup, and never overwrite an EmuDeck-managed file.
+Launch from the command line with `sh ~/.local/bin/threedeuce-launch launch`.
+`launch` takes the content path first; to pass extra RetroArch arguments such as
+`--verbose`, give the content path before them, for example
+`sh ~/.local/bin/threedeuce-launch launch ~/.local/share/threedeuce/threedeuce-diagnostic.td3diag --verbose`.
+For ES-DE, merge the entry's `<system>` block into
+`~/ES-DE/custom_systems/es_systems.xml` after making a backup, and never
+overwrite an EmuDeck-managed file.
 
 On the Deck setup the owner reported, holding physical Xbox B (RetroPad A
 logical; keyboard X in a desktop preview) turns the mark red and plays a short
