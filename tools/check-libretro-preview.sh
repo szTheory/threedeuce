@@ -153,13 +153,11 @@ if "%ROMPATH%" not in text("path"):
     sys.exit(1)
 if ".td3diag" not in text("extension"):
     sys.exit(1)
-command = system.find("command")
-if command is None:
+commands = system.findall("command")
+if len(commands) != 1:
     sys.exit(1)
-command_line = "".join(command.itertext())
-if "~/.local/bin/threedeuce-launch" not in command_line:
-    sys.exit(1)
-if "%ROM%" not in command_line:
+command_line = "".join(commands[0].itertext())
+if command_line != "~/.local/bin/threedeuce-launch launch %ROM%":
     sys.exit(1)
 PY
   then
