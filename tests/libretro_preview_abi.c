@@ -873,11 +873,24 @@ static void check_stock_admission(const char *fixture_path) {
           "1 MiB content refused when the opt-in is not 1");
   REQUIRE(log_count("THREEDEUCE_ADMISSION invalid-length") == (size_t)2,
           "1 MiB refusals without the opt-in name the length");
+  REQUIRE(log_count("THREEDEUCE_STOCK ") == (size_t)0,
+          "refusals without the opt-in log no stock start line");
+  clear_logs();
+  REQUIRE(load_bytes(bytes, STOCK_IMAGE_SIZE, "1"),
+          "1 MiB content admitted with the opt-in");
+  REQUIRE(log_count("THREEDEUCE_STOCK admitted size=1048576") == (size_t)1,
+          "stock admission logs the fixed start line exactly once");
+  REQUIRE(strstr(captured_logs, fixture_path) == NULL &&
+              strchr(captured_logs, '/') == NULL,
+          "the stock start line carries no path");
+  api.unload_game();
   clear_logs();
   fixture[FIXTURE_SIZE - (size_t)1] ^= UINT8_C(1);
   REQUIRE(!load_bytes(fixture, FIXTURE_SIZE, "1") &&
               log_count("THREEDEUCE_ADMISSION invalid-content") == (size_t)1,
           "the opt-in does not admit a modified 512 KiB image");
+  REQUIRE(log_count("THREEDEUCE_STOCK ") == (size_t)0,
+          "the modified-content refusal logs no stock start line");
   (void)free(bytes);
   (void)free(fixture);
 }
@@ -900,6 +913,8 @@ static void check_stock_held_frame(void) {
     return;
   }
   REQUIRE(declared_a_button, "load declares the port-zero A descriptor");
+  REQUIRE(log_count("THREEDEUCE_STOCK admitted size=1048576") == (size_t)1,
+          "the opted-in stock load logs the start line once");
   for (run = (size_t)0; run < (size_t)3; run += (size_t)1) {
     api.run();
     REQUIRE(stock_picture_shown(), "stock-form list draws the authored picture");
