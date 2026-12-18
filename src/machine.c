@@ -427,6 +427,7 @@ static machine_status read_byte_at(const machine *instance, uint32_t address,
 static machine_status write_byte_at(machine *instance, uint32_t address,
                                     uint8_t value);
 static void try_start_sector(machine *instance);
+static void parse_sector_command(machine *instance);
 static void switch_mode(machine *instance, uint32_t control);
 static int saved_status_slot(const machine *instance, unsigned *out_index);
 
@@ -999,6 +1000,30 @@ static machine_status write_word_at(machine *instance, uint32_t address,
      words keep their typed refusals. */
   if (address == MACHINE_XBUS_POLL) {
     count_inert(instance);
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  /* Assumption (from the public 1994 Portfolio OS header, 2026-12-18): a word
+     store in the command window appends its low 8 bits as the next command
+     byte in store order, mirroring the byte path. The cast drops the upper 24
+     bits; that they carry no command data is an assumption from that public
+     header, not measured hardware. A seventh byte parses the command, an
+     eighth store sets the rejected result and appends nothing, and the bus
+     answers OK in both cases. */
+  if (address >= MACHINE_XBUS_COMMAND && address < MACHINE_XBUS_END) {
+    if (instance->xbus_command_length >= MACHINE_SECTOR_COMMAND_SIZE) {
+      instance->sector_result = MACHINE_SECTOR_REJECTED;
+    } else {
+      instance->xbus_command[instance->xbus_command_length] = (uint8_t)value;
+      instance->xbus_command_length += (size_t)1;
+      if (instance->xbus_command_length < MACHINE_SECTOR_COMMAND_SIZE) {
+        instance->sector_result = MACHINE_SECTOR_INCOMPLETE;
+      } else {
+        parse_sector_command(instance);
+      }
+    }
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);

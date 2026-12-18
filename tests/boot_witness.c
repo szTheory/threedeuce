@@ -7929,6 +7929,188 @@ static void test_xbus_poll_write(void) {
   machine_destroy(instance);
 }
 
+/* XBUS-03: a word store in the command window appends its low 8 bits as the
+   next command byte in store order, mirroring the byte path. Seven stores parse
+   the one-sector READ command, an eighth sets the rejected result and appends
+   nothing while the bus answers OK, and the byte command path is unchanged. */
+static void test_xbus_command_word_path(void) {
+  machine *instance;
+  uint8_t *image;
+  event_log log;
+  machine_stop stop;
+  size_t index;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  {
+    /* Seven word stores, each with distinct non-zero upper 24 bits. */
+    static const guest_op command[] = {
+        {OP_STR, 0x03400500U, 0x00000000U},
+        {OP_STR, 0x03400580U, 0xab000010U},
+        {OP_STR, 0x03400584U, 0xcd000000U},
+        {OP_STR, 0x03400588U, 0xef000000U},
+        {OP_STR, 0x0340058cU, 0x12000001U},
+        {OP_STR, 0x03400590U, 0x34000001U},
+        {OP_STR, 0x03400594U, 0x56000000U},
+        {OP_STR, 0x03400598U, 0x78000001U},
+    };
+    build_access_image(image, command, COUNT_OF(command));
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(command), NULL, NULL,
+                            &stop) == MACHINE_STATUS_BUDGET,
+            "seven word command stores all succeed");
+    REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_IN_FLIGHT,
+            "seven word command stores parse the one-sector read command");
+  }
+  {
+    /* The same seven bytes in store order, at a scrambled order of distinct
+       addresses: store order, not address order, drives the buffer. */
+    static const guest_op scrambled[] = {
+        {OP_STR, 0x03400500U, 0x00000000U},
+        {OP_STR, 0x034005a0U, 0x11000010U},
+        {OP_STR, 0x03400588U, 0x22000000U},
+        {OP_STR, 0x034005b4U, 0x33000000U},
+        {OP_STR, 0x03400580U, 0x44000001U},
+        {OP_STR, 0x0340059cU, 0x55000001U},
+        {OP_STR, 0x034005bcU, 0x66000000U},
+        {OP_STR, 0x03400590U, 0x77000001U},
+    };
+    build_access_image(image, scrambled, COUNT_OF(scrambled));
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(scrambled), NULL, NULL,
+                            &stop) == MACHINE_STATUS_BUDGET,
+            "a scrambled address order of word command stores all succeed");
+    REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_IN_FLIGHT,
+            "store order, not address order, parses the command");
+  }
+  {
+    /* Two stores to the same address append two bytes; seven total parse. */
+    static const guest_op repeated[] = {
+        {OP_STR, 0x03400500U, 0x00000000U},
+        {OP_STR, 0x03400580U, 0xaa000010U},
+        {OP_STR, 0x03400580U, 0xbb000000U},
+        {OP_STR, 0x03400584U, 0xcc000000U},
+        {OP_STR, 0x03400588U, 0xdd000001U},
+        {OP_STR, 0x0340058cU, 0xee000001U},
+        {OP_STR, 0x03400590U, 0xff000000U},
+        {OP_STR, 0x03400594U, 0x11000001U},
+    };
+    build_access_image(image, repeated, COUNT_OF(repeated));
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(repeated), NULL, NULL,
+                            &stop) == MACHINE_STATUS_BUDGET,
+            "two stores to one command word both succeed");
+    REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_IN_FLIGHT,
+            "a second store to the same address appends a second byte");
+  }
+  {
+    /* The eighth store is rejected without an append and answers bus OK. */
+    static const guest_op overlong[] = {
+        {OP_STR, 0x03400500U, 0x00000000U},
+        {OP_STR, 0x03400580U, 0xaa000010U},
+        {OP_STR, 0x03400584U, 0xbb000000U},
+        {OP_STR, 0x03400588U, 0xcc000000U},
+        {OP_STR, 0x0340058cU, 0xdd000001U},
+        {OP_STR, 0x03400590U, 0xee000001U},
+        {OP_STR, 0x03400594U, 0xff000000U},
+        {OP_STR, 0x03400598U, 0x11000001U},
+        {OP_STR, 0x034005bcU, 0x220000ffU},
+    };
+    const machine_event *eighth = NULL;
+    (void)memset(&log, 0, sizeof(log));
+    build_access_image(image, overlong, COUNT_OF(overlong));
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(overlong), observe,
+                            &log, &stop) == MACHINE_STATUS_BUDGET,
+            "the eighth command word store does not fault");
+    REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_REJECTED,
+            "the eighth word store sets the rejected result");
+    for (index = 0U; index < log.count; index += 1U) {
+      if (log.events[index].kind == MACHINE_EVENT_WRITE &&
+          log.events[index].address == UINT32_C(0x034005bc)) {
+        eighth = &log.events[index];
+        break;
+      }
+    }
+    REQUIRE(eighth != NULL && eighth->bus_status == MACHINE_BUS_OK,
+            "the eighth word store answers bus OK");
+  }
+  {
+    /* The last word of the command window is accepted and advances the length. */
+    static const guest_op last_word[] = {
+        {OP_STR, 0x03400500U, 0x00000000U},
+        {OP_STR, 0x034005bcU, 0x00000010U},
+    };
+    const machine_event *last = NULL;
+    (void)memset(&log, 0, sizeof(log));
+    build_access_image(image, last_word, COUNT_OF(last_word));
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(last_word), observe,
+                            &log, &stop) == MACHINE_STATUS_BUDGET,
+            "the last command word store succeeds");
+    REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_INCOMPLETE,
+            "the last command word store advances the command length");
+    for (index = 0U; index < log.count; index += 1U) {
+      if (log.events[index].kind == MACHINE_EVENT_WRITE &&
+          log.events[index].address == UINT32_C(0x034005bc)) {
+        last = &log.events[index];
+        break;
+      }
+    }
+    REQUIRE(last != NULL && last->bus_status == MACHINE_BUS_OK,
+            "the last command word store answers bus OK");
+  }
+  {
+    /* The last poll word and the first word after the window are refused and
+       leave the sector result unchanged. */
+    static const struct {
+      guest_op op;
+      machine_status status;
+      machine_stage stage;
+    } neighbours[] = {
+        {{OP_STR, 0x0340057cU, 0x10U}, MACHINE_STATUS_DATA_UNMAPPED,
+         MACHINE_STAGE_DATA_WRITE},
+        {{OP_STR, 0x034005c0U, 0x10U}, MACHINE_STATUS_DATA_UNMAPPED,
+         MACHINE_STAGE_DATA_WRITE},
+    };
+    size_t row;
+    for (row = 0U; row < COUNT_OF(neighbours); row += 1U) {
+      machine_status status;
+      const guest_op ops[] = {
+          {OP_STR, 0x03400500U, 0x00000000U},
+          neighbours[row].op,
+      };
+      build_access_image(image, ops, COUNT_OF(ops));
+      load_fixture(instance, image);
+      status = machine_advance(instance, 1U + 3U * COUNT_OF(ops), NULL, NULL,
+                               &stop);
+      if (status != neighbours[row].status ||
+          stop.stage != neighbours[row].stage ||
+          machine_sector_status(instance) != MACHINE_SECTOR_IDLE) {
+        (void)fprintf(stderr, "command window neighbour row %zu\n", row);
+        REQUIRE(0, "a word beside the command window keeps its refusal");
+      }
+    }
+  }
+  {
+    /* A fresh select leaves the sector idle with no command bytes, so the seven
+       valid bytes still parse: no phantom byte was appended. */
+    static const guest_op select_only[] = {
+        {OP_STR, 0x03400500U, 0x00000000U},
+    };
+    build_access_image(image, select_only, COUNT_OF(select_only));
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(select_only), NULL,
+                            NULL, &stop) == MACHINE_STATUS_BUDGET,
+            "a select of device zero succeeds");
+    REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_IDLE,
+            "a fresh select leaves the sector idle with no command bytes");
+  }
+  free(image);
+  machine_destroy(instance);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--write-xbus-poll-write") == 0) {
     return export_xbus_poll_write_fixture(argv[2]) ? EXIT_SUCCESS
@@ -8259,6 +8441,7 @@ int main(int argc, char **argv) {
   test_expansion_timing_write();
   test_expansion_control_read();
   test_xbus_poll_write();
+  test_xbus_command_word_path();
   test_decoder_sweep();
   test_return_property();
   if (failures != 0U) {
