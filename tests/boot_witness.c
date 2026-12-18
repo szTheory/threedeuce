@@ -7695,6 +7695,22 @@ static void test_expansion_timing_write(void) {
       REQUIRE(0, "each other access keeps its typed refusal and is not counted");
     }
   }
+  {
+    /* The count does not name a register: an encoder store followed by a
+       refused neighbour of the timing word leaves a count of one, the same
+       value one timing word store gives. */
+    static const guest_op mixed[] = {
+        {OP_STR, 0x03100000U, 0x5aU},
+        {OP_STR, 0x0340040cU, 0x5aU},
+    };
+    build_access_image(image, mixed, COUNT_OF(mixed));
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 8U, NULL, NULL, &stop) ==
+                    MACHINE_STATUS_DATA_UNMAPPED &&
+                stop.stage == MACHINE_STAGE_DATA_WRITE &&
+                machine_inert_accesses(instance) == UINT64_C(1),
+            "an encoder store then a refused timing neighbour counts one");
+  }
   free(image);
   machine_destroy(instance);
 }

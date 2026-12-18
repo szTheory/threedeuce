@@ -416,7 +416,9 @@ The masks, timer words, fence enable and fence words are only stored. Real hardw
 probably take vertical interrupts during this part of the boot.
 
 The machine counts the word writes it accepts and drops: those to
-`0x03400408` and to the four encoder offsets above. It counts reads and
+`0x03400408` and to the four encoder offsets above. The count does not
+identify the register: one encoder store followed by a refused neighbour of
+`0x03400408` counts one, as one timing word store does. It counts reads and
 refused writes never. The horizontal delay and the MADAM revision strobe stay
 outside the count. The tracer reports the count in an `inert-accesses` line
 only when it is above zero. The machine also keeps a latch of every CLIO
@@ -677,9 +679,12 @@ does not use up the line. They report fetches only: they do not show that the
 kernel handler works or did the right thing.
 
 A `ram-device-return` line reports the first fetch of `0x000210f0` that meets
-all five conditions: a successful DRAM fetch, in user mode, after `swi-return`,
-whose previous fetch was in supervisor mode, and whose previous user-mode fetch
-was a software interrupt word at `0x000210ec`, the word before it. The address
+all four controlled conditions: a successful DRAM fetch, in user mode, after
+`swi-return`, whose previous fetch was in supervisor mode, and whose previous
+user-mode fetch was at `0x000210ec`, the word before it. The tracer also checks
+that the word there is a software interrupt word. That fifth clause has no
+reachable negative, because a software interrupt is the only way from user to
+supervisor mode, so it is defensive and no guest controls it. The address
 comes from static reading of where the RAM device's `CreateItem` software
 interrupt returns. The line shows a user-mode fetch of that address straight
 after supervisor mode, preceded by a user-mode software interrupt at the word
