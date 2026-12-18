@@ -8,8 +8,10 @@ authored `td3diag` fixture, the `threedeuce-deck.sh` launch script, the
 
 ## Build and verify
 
-From a full source checkout, qualify an exact committed revision and retain the
-result only after the installed ABI and isolated RetroArch launch pass:
+From a full source checkout — the scripts named here live in the source
+checkout and are not part of this package — qualify an exact committed
+revision and retain the result only after the installed ABI and isolated
+RetroArch launch pass:
 
 ```sh
 tools/check.sh
@@ -41,8 +43,8 @@ saves, or external assets.
 The core can take exactly a 1 MiB image only when the owner sets a separate
 local stock option that this package neither contains nor enables; the package
 carries no firmware. After a guest stop the last good frame stays on screen with
-no sound. The tracked Deck runbook documents the owner-local form in
-`docs/deck-preview.md`.
+no sound. The Deck runbook is a separate document in the source checkout, not
+shipped in this package; it records the owner-local form.
 
 ## Steam Deck and ES-DE
 
@@ -90,13 +92,14 @@ not exercised by this install.
 | Component | Provenance | License and rights |
 | --- | --- | --- |
 | `libretro.h` used to build the core | RetroArch commit `69a4f0ea1e8aaf442ae4858f2e7f2b31a1776576`; SHA-256 `bd3398d29c3763d18617087020ff56b5450a48a63123403a4b674f8e79947acb` | The upstream header's MIT-style notice below applies to this header only. |
-| `threedeuce-diagnostic.td3diag` | Generated from this repository's original `fixtures/play_image.h` by `tools/check.sh --write-play-fixture`; SHA-256 `8ced648b2c86cabd4af36274044173815cf0843514684ad4cbeaf08a0ac35ca9` | Authored Threedeuce reset guest; contains no OEM firmware, retail software, or third-party guest assets. |
+| `threedeuce-diagnostic.td3diag` | Generated from this repository's original `fixtures/play_image.h` (source-checkout context; neither the fixture header nor the generator script is in this package) by the source checkout's `tools/check.sh --write-play-fixture`; SHA-256 `8ced648b2c86cabd4af36274044173815cf0843514684ad4cbeaf08a0ac35ca9` | Authored Threedeuce reset guest; contains no OEM firmware, retail software, or third-party guest assets. |
 | Core adapter, core info, and install notes | This repository | Threedeuce project source. The package is a local preview artifact, not a public release. |
 
 The diagnostic is an original test program created for Threedeuce. Its known
 pixels, controller response, and finite PCM cue are documented in
-`docs/device-witnesses.md` in the source checkout. The guest timing and display
-model are deterministic preview behavior, not measured hardware accuracy.
+`docs/device-witnesses.md` in the source checkout, which is not shipped in this
+package. The guest timing and display model are deterministic preview behavior,
+not measured hardware accuracy.
 
 ## Upstream header notice
 
