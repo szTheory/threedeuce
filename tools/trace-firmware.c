@@ -30,10 +30,19 @@
    static reading. */
 #define TRACE_SWI_VECTOR UINT32_C(0x00000008)
 #define TRACE_SWI_RETURN UINT32_C(0x00020a30)
+/* The software interrupt opcode bits of an ARM word. */
+#define TRACE_SWI_OPCODE_MASK UINT32_C(0x0f000000)
 #define TRACE_SUPERVISOR_MODE UINT32_C(0x13)
 /* Where the RAM device's software interrupt returns. The address is from static
    reading and is unobserved. */
 #define TRACE_RAM_DEVICE_RETURN UINT32_C(0x000210f0)
+/* The public select, poll and command windows of the expansion bus, sixteen
+   words each. The data window after them is not one. The bounds are the
+   machine's own. */
+#define TRACE_XBUS_SELECT MACHINE_XBUS_SELECT
+#define TRACE_XBUS_POLL MACHINE_XBUS_POLL
+#define TRACE_XBUS_COMMAND MACHINE_XBUS_COMMAND
+#define TRACE_XBUS_END MACHINE_XBUS_END
 /* How many returns from supervisor to user mode after swi-return are listed. */
 #define TRACE_PRIVATE_RETURN_LIMIT 256U
 /* Branch edges are kept for the first 64 KiB of the unpacked image, one per
@@ -63,9 +72,14 @@ typedef struct trace_state {
   unsigned private_returns;
   uint32_t last_fetch_value;
   uint32_t last_fetch_mode;
+  /* The last successful user-mode fetch: its address and word. */
+  uint32_t last_user_address;
+  uint32_t last_user_word;
+  int last_user_seen;
   /* The last fetch from the C entry on, or 0 if it was not from DRAM. */
   uint32_t previous_fetch;
   unsigned char branch_seen[TRACE_BRANCH_SOURCES];
+  int expansion_access_seen;
   int data_fault_seen;
   uint32_t data_fault_address;
   uint32_t data_fault_value;
@@ -196,14 +210,23 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
                  " mode=%02" PRIx32 "\n",
                  event->tick, event->address, event->mode);
   }
-  /* last_fetch_mode still holds the previous fetch here. The line means a
-     user-mode fetch of the address straight after supervisor mode, no more: it
-     does not show which call, if any, returned there, or with what value. A
-     supervisor MSR that falls through into user mode meets it too. */
+  /* last_fetch_mode and the last user fetch still hold the previous fetches
+     here. The line means a user-mode fetch of the address straight after
+     supervisor mode, preceded by a user-mode software interrupt at the word
+     before it. It does not show which call that was or that its handler did
+     its work. The software-interrupt-word clause has no reachable negative
+     today, because a software interrupt is the only way from user to
+     supervisor mode. It stays as defence for the next exception type and is
+     not a controlled condition: four conditions are controlled. The address
+     clause is what the MSR and other software interrupt guests control. */
   if (swi_return_before && !state->ram_return_seen &&
       event->mode == TRACE_USER_MODE &&
       state->last_fetch_mode == TRACE_SUPERVISOR_MODE &&
-      event->address == TRACE_RAM_DEVICE_RETURN) {
+      event->address == TRACE_RAM_DEVICE_RETURN &&
+      state->last_user_seen &&
+      state->last_user_address == TRACE_RAM_DEVICE_RETURN - UINT32_C(4) &&
+      (state->last_user_word & TRACE_SWI_OPCODE_MASK) ==
+          TRACE_SWI_OPCODE_MASK) {
     state->ram_return_seen = 1;
     (void)printf("ram-device-return tick=%" PRIu64 " address=%08" PRIx32
                  " mode=%02" PRIx32 "\n",
@@ -290,6 +313,34 @@ static void trace_event(void *context, const machine_event *event) {
   if (event->kind == MACHINE_EVENT_FETCH) {
     state->last_fetch_value = event->value;
     state->last_fetch_mode = event->mode;
+    if (event->mode == TRACE_USER_MODE &&
+        event->bus_status == MACHINE_BUS_OK) {
+      state->last_user_address = event->address;
+      state->last_user_word = event->value;
+      state->last_user_seen = 1;
+    }
+  }
+  /* The first read or write in the select, poll or command windows, whatever
+     the bus answered. The select and poll answers come from the authored
+     sector model, so the line records that a window was touched, not what
+     real hardware would have said. The machine reports a width only for a
+     refused access. */
+  if ((event->kind == MACHINE_EVENT_READ ||
+       event->kind == MACHINE_EVENT_WRITE) &&
+      !state->expansion_access_seen && event->address >= TRACE_XBUS_SELECT &&
+      event->address < TRACE_XBUS_END) {
+    const char *window = event->address < TRACE_XBUS_POLL      ? "select"
+                         : event->address < TRACE_XBUS_COMMAND ? "poll"
+                                                               : "command";
+    state->expansion_access_seen = 1;
+    (void)printf("expansion-access tick=%" PRIu64 " kind=%s access=%s bus=%s",
+                 event->tick, window,
+                 event->kind == MACHINE_EVENT_WRITE ? "write" : "read",
+                 bus_name(event->bus_status));
+    if (event->access != MACHINE_ACCESS_NONE) {
+      (void)printf(" width=%s", width_name(event->access));
+    }
+    (void)putchar('\n');
   }
   if ((event->kind == MACHINE_EVENT_READ ||
        event->kind == MACHINE_EVENT_WRITE) &&
@@ -301,6 +352,27 @@ static void trace_event(void *context, const machine_event *event) {
     state->data_fault_access = event->access;
   }
 }
+
+#ifdef TRACE_AUTHORED_MEDIA
+/* The gate is the only user of this block: tools/trace-stock.sh never defines
+   TRACE_AUTHORED_MEDIA, and a stock run must not hold a sector provider. It
+   answers any sector of three with a fixed authored pattern. */
+#define TRACE_MEDIA_EXTENT UINT64_C(6144)
+static int trace_provide_sector(void *context, uint32_t lba, uint8_t *scratch,
+                                size_t capacity, size_t *out_actual) {
+  size_t index;
+  (void)context;
+  if (scratch == NULL || out_actual == NULL || lba >= UINT32_C(3)) {
+    return 0;
+  }
+  for (index = (size_t)0; index < capacity; index += (size_t)1) {
+    scratch[index] =
+        (uint8_t)(UINT32_C(0xa5) ^ ((uint32_t)index & UINT32_C(0xff)));
+  }
+  *out_actual = capacity;
+  return 1;
+}
+#endif
 
 static int read_image(const char *path, uint8_t *bytes, size_t capacity,
                       size_t *out_length) {
@@ -354,6 +426,16 @@ int main(int argc, char **argv) {
                  machine_status_name(status));
     return EXIT_FAILURE;
   }
+#ifdef TRACE_AUTHORED_MEDIA
+  status = machine_attach_media(instance, TRACE_MEDIA_EXTENT,
+                                trace_provide_sector, NULL);
+  if (status != MACHINE_STATUS_OK) {
+    (void)printf("media-attach-failed status=%s\n",
+                 machine_status_name(status));
+    machine_destroy(instance);
+    return EXIT_FAILURE;
+  }
+#endif
   if (argc == 2) {
     bytes = (uint8_t *)malloc(capacity);
     if (bytes == NULL) {
@@ -403,6 +485,16 @@ int main(int argc, char **argv) {
        trace.operator_create_seen)) {
     (void)printf("private-instruction value=%08" PRIx32 "\n",
                  trace.last_fetch_value);
+  }
+  if (machine_inert_accesses(instance) > UINT64_C(0)) {
+    (void)printf("inert-accesses count=%" PRIu64 "\n",
+                 machine_inert_accesses(instance));
+  }
+  /* Raised is not delivered: the line says a pending bit was set, not that the
+     guest took an interrupt. */
+  if (machine_raised_interrupts(instance) != UINT32_C(0)) {
+    (void)printf("interrupt-raised sources=%08" PRIx32 "\n",
+                 machine_raised_interrupts(instance));
   }
   (void)printf("first-stop reason=%s stage=%s tick=%" PRIu64
                " address=%08" PRIx32 "\n",

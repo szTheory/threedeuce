@@ -403,6 +403,7 @@ a branch to `0x0340c000` runs two zero words and stops at `0x0340c008`.
 | `0x03400200` / `0x03400204` | Timer control 0 to 7, set / clear | any | the control bits, at both addresses | 0 |
 | `0x03400208` / `0x0340020c` | Timer control 8 to 15, set / clear | any | the control bits, at both addresses | 0 |
 | `0x03400220` | Timer slack | bits 9:0 | stored | 0 |
+| `0x03400408` | CLIO expansion bus type (timing fields) | any word | no effect | none |
 | `0x0340c000` | FMV card ID word | none | 0 | fixed |
 | `0x0340c004` | FMV card Uncle word | 0 | 0 | 0 |
 
@@ -414,9 +415,24 @@ its clear at `0x03400044` behave as before.
 The masks, timer words, fence enable and fence words are only stored. Real hardware would
 probably take vertical interrupts during this part of the boot.
 
+The machine counts the word writes it accepts and drops: those to
+`0x03400408` and to the four encoder offsets above. The count does not
+identify the register: one encoder store followed by a refused neighbour of
+`0x03400408` counts one, as one timing word store does. It counts reads and
+refused writes never. The horizontal delay and the MADAM revision strobe stay
+outside the count. The tracer reports the count in an `inert-accesses` line
+only when it is above zero. The machine also keeps a latch of every CLIO
+pending bit it has raised since reset, which the guest cannot clear. A set
+latch bit means the bit was raised, not that anything was delivered.
+
 These are assumptions that no board measurement supports:
 
 - Every stored word above resets to zero.
+- A word write of any value to `0x03400408` has no effect. No board was
+  measured and whether real hardware needs the timing fields is not known. A
+  read, a byte store, a block store, an unaligned store and the neighbouring
+  words at `0x03400400`, `0x03400404` and `0x0340040c` still stop at the bus
+  boundary.
 - The CLIO revision is `0x02020000` on an FZ-1.
 - `0x0340c000` reads zero: no expansion card fitted; no board measured; whether
   real hardware aborts or returns another value is not known.
@@ -511,6 +527,8 @@ use this bounded procedure:
    device return, the
    processor mode on the checkpoint lines, faulting data address with its
    direction and width,
+   the first expansion bus access (`expansion-access`), the inert access count, the raised interrupt
+   sources,
    the memory configuration value after a DRAM entry, guest-work and first-stop fields; it
    omits the local path and other registers. Lines that start with `private-`
    carry what comes from the image or describes it: a refused write value,
@@ -571,6 +589,29 @@ sizing guest therefore also asserts its final MSYSBits value. A `data-fault`
 line gives the address of the last refused data access, its direction
 (`read` or `write`) and its width (`word`, `byte` or `block`), just before a
 `first-stop` in a data stage. Neither line carries instruction or data words.
+
+An `expansion-access` line reports the first read or write of any width and
+any bus status in the select window (`0x03400500` to `0x0340053f`), the poll
+window (`0x03400540` to `0x0340057f`) or the command window (`0x03400580` to
+`0x034005bf`), with its tick, `kind` (`select`, `poll` or `command`), `access`
+and `bus` status. It prints once, ahead of any `data-fault` line, and a refused
+access counts. A `width` field appears only when the machine reports one, which
+it does for a refused access. The words just below and just above the three
+windows print nothing. The select and poll answers come from the authored
+sector model, so the line records that the firmware touched a window and what
+the bus answered, not what real hardware would have answered.
+
+An `inert-accesses` line is printed only when the count described above is
+above zero.
+
+An `interrupt-raised` line shows every pending bit the machine has raised
+since reset, as eight hex digits, and prints only when one is nonzero. Raised
+is not delivered: no interrupt entry exists in the machine. Only the gate can
+reach a nonzero value with an authored guest, because the authored sector
+provider exists under `TRACE_AUTHORED_MEDIA`, which only `tools/check.sh`
+defines. `tools/trace-stock.sh` never defines it, and the gate runs the stock
+runner's own binary on the authored sector guest to show that it prints no such
+line.
 
 Four lines are private. After a `data-fault` line for a write,
 `private-value` gives the refused word or byte; for a block store it is the
@@ -638,13 +679,19 @@ does not use up the line. They report fetches only: they do not show that the
 kernel handler works or did the right thing.
 
 A `ram-device-return` line reports the first fetch of `0x000210f0` that meets
-all four conditions: a successful DRAM fetch, in user mode, after `swi-return`,
-whose previous fetch was in supervisor mode. The address comes from static
-reading of where the RAM device's `CreateItem` software interrupt returns. The
-line shows a user-mode fetch of that address straight after supervisor mode. It
-does not show that this call returned: any other return from supervisor mode to
-the address, or an `MSR` to user mode in the instruction before it, meets the
-same conditions. Nor does it show a valid item or a working driver.
+all four controlled conditions: a successful DRAM fetch, in user mode, after
+`swi-return`, whose previous fetch was in supervisor mode, and whose previous
+user-mode fetch was at `0x000210ec`, the word before it. The tracer also checks
+that the word there is a software interrupt word. That fifth clause has no
+reachable negative, because a software interrupt is the only way from user to
+supervisor mode, so it is defensive and no guest controls it. The address
+comes from static reading of where the RAM device's `CreateItem` software
+interrupt returns. The line shows a user-mode fetch of that address straight
+after supervisor mode, preceded by a user-mode software interrupt at the word
+before it. It does not show which call that was or that its handler did its
+work. An `MSR` to user mode that falls through, and a software interrupt
+elsewhere whose handler returns to the address, do not print it. Nor does it
+show a valid item or a working driver.
 
 The first-stop tick is the zero-based attempted instruction where a guest
 fault occurs. `guest-work attempted` is the total attempt count, including a

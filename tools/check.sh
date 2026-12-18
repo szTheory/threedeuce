@@ -255,6 +255,46 @@ check_transcript() {
   sed 's/^private-/authored private-/' "$2" | cmp "$1" -
 }
 
+# The authored sector guest is the one guest that makes the machine raise an
+# interrupt source. The tracer compiled with TRACE_AUTHORED_MEDIA, which only
+# this gate does, holds an authored provider, so it prints the interrupt line.
+# The plain build, which is how tools/trace-stock.sh builds it, has no media,
+# so the same guest prints none.
+write_sector_guest() {
+  [ -f "$task_dir/sector.bin" ] && return 0
+  compile_sector
+  "$task_dir/sector_witness" --write-fixture "$task_dir/sector.bin"
+}
+
+trace_media_control() {
+  write_sector_guest
+  # Intentional word splitting supplies the compiler flag list.
+  # shellcheck disable=SC2086
+  "$cc" $strict_flags -O2 -DTRACE_AUTHORED_MEDIA src/machine.c \
+    tools/trace-firmware.c -o "$task_dir/trace-firmware-media"
+  for run in 1 2; do
+    "$task_dir/trace-firmware-media" "$task_dir/sector.bin" \
+      > "$task_dir/media-$run.out"
+    "$task_dir/trace-firmware" "$task_dir/sector.bin" \
+      > "$task_dir/nomedia-$run.out"
+    check_transcript tests/transcripts/xbus-irq.txt "$task_dir/media-$run.out"
+    check_transcript tests/transcripts/xbus-irq-none.txt \
+      "$task_dir/nomedia-$run.out"
+    # The pair must keep its contrast even if both transcripts are rewritten.
+    if ! grep -q '^interrupt-raised' "$task_dir/media-$run.out" ||
+      grep -q '^interrupt-raised' "$task_dir/nomedia-$run.out"; then
+      echo "interrupt-raised contrast lost between media and no-media" >&2
+      exit 1
+    fi
+    if grep -qF "$task_dir" "$task_dir/media-$run.out" \
+      "$task_dir/nomedia-$run.out"; then
+      echo "trace disclosed a host path" >&2
+      exit 1
+    fi
+  done
+  echo "trace media control: pass"
+}
+
 trace_smoke() {
   compile_witness
   compile_trace
@@ -312,6 +352,17 @@ trace_smoke() {
   #   pass shows.
   # fault-read, -byte, -block: one refused access each. The width is observed,
   #   and only a write keeps its value, on a private line.
+  # inert-write: a word store the machine accepts and drops, then a word store
+  #   to the next word, which stays refused and is not counted.
+  # xbus-select, -poll, -command: the first access in each of the three
+  #   expansion windows prints one line with its kind, although each guest
+  #   makes a second access in another window. The answers come from the
+  #   authored model, so the line records that the window was touched.
+  # xbus-poll-write: a refused first access counts, and its line carries the
+  #   width the machine reports, ahead of the data fault.
+  # xbus-below, -above: the word before the select window and the first word
+  #   after the command window print no access line.
+  # xbus-irq, xbus-irq-none: see trace_media_control, which runs them.
   # kernel-create-skip, -create-loop: the creation address counts only after a
   #   C entry, and only once.
   # kernel-operator-early: the operator entry counts only after a C entry. This
@@ -324,6 +375,10 @@ trace_smoke() {
   #   returned to before swi-return (too early), fetched in supervisor mode
   #   after a supervisor fetch (no user mode), and branched to in user mode (no
   #   return). The one return after swi-return goes elsewhere.
+  # kernel-ram-device-msr, -swi: the checkpoint is fetched in user mode straight
+  #   after supervisor mode, with no software interrupt at the word before it.
+  #   One falls through an MSR to user mode, the other is returned to from a
+  #   software interrupt elsewhere. The return line must not print.
   for name in fixture full-rom remap-fault loop config-remap config-stop \
     dram-entry dram-stay sizing-entry sizing-wrong vram-entry \
     kernel-entry kernel-other kernel-bypass kernel-vram kernel-rom \
@@ -333,7 +388,9 @@ trace_smoke() {
     kernel-operator-svc kernel-operator-skip kernel-swi fault-read fault-byte \
     fault-block kernel-create-skip kernel-create-loop kernel-operator-early \
     kernel-operator-twice kernel-ram-device \
-    kernel-ram-device-none; do
+    kernel-ram-device-none kernel-ram-device-msr kernel-ram-device-swi \
+    inert-write xbus-select xbus-poll xbus-command xbus-poll-write \
+    xbus-below xbus-above; do
     "$task_dir/boot_witness" "--write-$name" "$task_dir/$name.bin"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" > "$task_dir/$name.out"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" \
@@ -392,6 +449,7 @@ trace_smoke() {
     exit 1
   fi
   [ "$open_output" = 'host-open-failed' ]
+  trace_media_control
   echo "boot trace smoke: pass"
 }
 
@@ -450,6 +508,16 @@ trace_stock_control() {
       "$(stock_git rev-parse HEAD)" "${digest%% *}" | cmp - "$slot/record" ||
     [ ! -x "$slot/trace-firmware" ] || [ ! -f "$slot/trace.timing" ]; then
     stock_fail 'first run'
+  fi
+  # The runner's own binary holds no sector provider: on the authored sector
+  # guest it prints the no-media transcript, never the gate-only build's.
+  write_sector_guest
+  "$slot/trace-firmware" "$task_dir/sector.bin" > "$task_dir/stock-sector.out"
+  if ! check_transcript tests/transcripts/xbus-irq-none.txt \
+    "$task_dir/stock-sector.out" ||
+    check_transcript tests/transcripts/xbus-irq.txt \
+      "$task_dir/stock-sector.out" > /dev/null; then
+    stock_fail 'the stock binary holds a sector provider'
   fi
 
   # stock_refuses VALUE MESSAGE

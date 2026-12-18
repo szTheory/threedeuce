@@ -14,6 +14,12 @@
 #define MACHINE_FRAME_HEIGHT UINT32_C(240)
 #define MACHINE_AUDIO_RATE UINT32_C(44100)
 #define MACHINE_SECTOR_SIZE ((size_t)2048)
+/* The expansion bus select, poll and command windows, sixteen words each.
+   MACHINE_XBUS_END is the first word after the command window. */
+#define MACHINE_XBUS_SELECT UINT32_C(0x03400500)
+#define MACHINE_XBUS_POLL UINT32_C(0x03400540)
+#define MACHINE_XBUS_COMMAND UINT32_C(0x03400580)
+#define MACHINE_XBUS_END UINT32_C(0x034005c0)
 
 typedef struct machine machine;
 
@@ -204,6 +210,12 @@ machine_status machine_read_register(const machine *instance,
 machine_status machine_inspect_word(const machine *instance, uint32_t address,
                                     uint32_t *out_value);
 uint64_t machine_ticks(const machine *instance);
+/* Writes the model accepted and dropped since the last reset. 0 for a null
+   instance. */
+uint64_t machine_inert_accesses(const machine *instance);
+/* Every CLIO pending bit raised since the last reset, kept after the guest
+   clears it. Raised is not delivered. 0 for a null instance. */
+uint32_t machine_raised_interrupts(const machine *instance);
 machine_mapping machine_current_mapping(const machine *instance);
 
 const char *machine_status_name(machine_status status);
