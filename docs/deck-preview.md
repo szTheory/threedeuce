@@ -17,10 +17,10 @@ inside the archive.
 - Authored diagnostic only. Never publish, tag or upload the package.
 - Never put a firmware or BIOS file anywhere in this procedure. If anything
   asks for one, stop.
-- Never set `THREEDEUCE_PREVIEW_STOCK`. The shipped helper and the launch path
-  it installs have no stock opt-in, and the helper unsets the variable on every
-  run. The core's own gated stock option is documented separately in the source
-  notes and is not exercised by this procedure.
+- The shipped helper and the launch path it installs have no stock opt-in, and
+  the helper unsets `THREEDEUCE_PREVIEW_STOCK` on every run. The owner's own
+  local stock launch is a separate act, described in the marked section below;
+  it is never part of the authored procedure or a report.
 - Keep absolute paths, user names, machine names and pasted frontend logs out of
   any report. Use the template at the end.
 
@@ -36,8 +36,8 @@ diagnostic and a clean unload.
 
 This covers the authored diagnostic on that setup only. RetroPad A stays the
 logical input; Xbox B is the physical button that worked there. The ES-DE
-install kind and version were not recorded. Stock firmware is a later phase and
-is not claimed here.
+install kind and version were not recorded. Stock firmware is not observed
+here; the owner-local form is described in the marked section below.
 
 ## The three questions
 
@@ -187,16 +187,64 @@ picture: blue mark top left upright and recognizable? yes/no/not observed
 pad: red + sound? yes/no/not observed     (which physical button)
 FPS: <number or not observed>
 exit: clean / hung / not observed
+stock attempt (optional)
+start line seen: yes/no
+first-stop reason word:
+picture held: yes/no
 anything else:
 ```
 
-## Firmware (later phase; nothing to do here)
+## Stock firmware (owner, local)
 
-The Opera firmware is the owner's own file and stays on the owner's storage,
-never in this package, these steps, any report or any chat. A later phase adds
-an explicit local opt-in. This package's helper has no stock path and accepts
-only a `.td3diag` file of the authored 524288-byte size; the core refuses any
-non-authored image at load.
+This section is the owner's own local act. It is not part of the package or the
+authored procedure, and agents and scripts must not run it unattended. The
+Opera firmware is the owner's own file and stays on the owner's storage, never
+in this package, these steps, any report or any chat.
+
+The core takes exactly a 1 MiB image only when `THREEDEUCE_PREVIEW_STOCK` is set
+for that launch. This recipe invokes the frontend directly; it never goes
+through the shipped helper, which unsets the opt-in and refuses non-authored
+content.
+
+The per-launch form is the default. For the Flatpak install kind, pass the
+opt-in into the one launch with `--env`:
+
+```sh
+flatpak run --env=THREEDEUCE_PREVIEW_STOCK=1 org.libretro.RetroArch \
+  -L <core-dir>/threedeuce_libretro.so <firmware-image>
+```
+
+For the native and AppImage install kinds, set the variable as a shell prefix
+for the one launch:
+
+```sh
+THREEDEUCE_PREVIEW_STOCK=1 retroarch \
+  -L <core-dir>/threedeuce_libretro.so <firmware-image>
+```
+
+The session form exports the opt-in and then unsets it afterwards:
+
+```sh
+export THREEDEUCE_PREVIEW_STOCK=1
+flatpak run org.libretro.RetroArch -L <core-dir>/threedeuce_libretro.so <firmware-image>
+unset THREEDEUCE_PREVIEW_STOCK
+```
+
+A successful admission prints the fixed start line:
+
+```
+THREEDEUCE_STOCK admitted size=1048576
+```
+
+The first guest stop prints one path-free diagnostic:
+
+```
+THREEDEUCE_STOP reason=... stage=... tick=...
+```
+
+Expect the firmware's one 240-line picture, held after the first unsupported
+access, with no sound from then on. Use `~/`, `%ROMPATH%` or an angle-bracket
+placeholder for every path; never an absolute home path.
 
 ## Uninstall
 

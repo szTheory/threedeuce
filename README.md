@@ -43,3 +43,6 @@ Each such launch takes one of the recorded runs granted by
 `tools/try-preview.sh --stock --owner` takes no run and skips that check. It is
 for a person only: agents and scripts must never pass `--owner`. The script does
 not enforce this.
+
+On a Steam Deck, the owner-local form is the marked stock section of
+`docs/deck-preview.md`; the macOS `--stock` command above is the host-only path.

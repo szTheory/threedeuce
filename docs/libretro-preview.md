@@ -38,10 +38,11 @@ Press RetroPad A to make the marker red and play a short stereo cue. The
 package contains the authored reset guest, not OEM firmware, retail games,
 saves, or external assets.
 
-The core takes a 1 MiB image only when `THREEDEUCE_PREVIEW_STOCK=1` is set, and
-the package never contains one. After a guest stop the last good frame stays on
-screen with no sound. The source checkout's stock option is documented in
-`README.md`.
+The core can take exactly a 1 MiB image only when the owner sets a separate
+local stock option that this package neither contains nor enables; the package
+carries no firmware. After a guest stop the last good frame stays on screen with
+no sound. The tracked Deck runbook documents the owner-local form in
+`docs/deck-preview.md`.
 
 ## Steam Deck and ES-DE
 
