@@ -525,6 +525,8 @@ use this bounded procedure:
    device return, the
    processor mode on the checkpoint lines, faulting data address with its
    direction and width,
+   the first expansion bus access, the inert access count, the raised interrupt
+   sources,
    the memory configuration value after a DRAM entry, guest-work and first-stop fields; it
    omits the local path and other registers. Lines that start with `private-`
    carry what comes from the image or describes it: a refused write value,
@@ -585,6 +587,29 @@ sizing guest therefore also asserts its final MSYSBits value. A `data-fault`
 line gives the address of the last refused data access, its direction
 (`read` or `write`) and its width (`word`, `byte` or `block`), just before a
 `first-stop` in a data stage. Neither line carries instruction or data words.
+
+An `expansion-access` line reports the first read or write of any width and
+any bus status in the select window (`0x03400500` to `0x0340053f`), the poll
+window (`0x03400540` to `0x0340057f`) or the command window (`0x03400580` to
+`0x034005bf`), with its tick, `kind` (`select`, `poll` or `command`), `access`
+and `bus` status. It prints once, ahead of any `data-fault` line, and a refused
+access counts. A `width` field appears only when the machine reports one, which
+it does for a refused access. The words just below and just above the three
+windows print nothing. The select and poll answers come from the authored
+sector model, so the line records that the firmware touched a window and what
+the bus answered, not what real hardware would have answered.
+
+An `inert-accesses` line is printed only when the count described above is
+above zero.
+
+An `interrupt-raised` line shows every pending bit the machine has raised
+since reset, as eight hex digits, and prints only when one is nonzero. Raised
+is not delivered: no interrupt entry exists in the machine. Only the gate can
+reach a nonzero value with an authored guest, because the authored sector
+provider exists under `TRACE_AUTHORED_MEDIA`, which only `tools/check.sh`
+defines. `tools/trace-stock.sh` never defines it, and the gate runs the stock
+runner's own binary on the authored sector guest to show that it prints no such
+line.
 
 Four lines are private. After a `data-fault` line for a write,
 `private-value` gives the refused word or byte; for a block store it is the

@@ -7586,6 +7586,31 @@ static int export_xbus_command_fixture(const char *path) {
   return export_ops_fixture(path, ops, COUNT_OF(ops));
 }
 
+/* A refused first access still counts: a word store to the poll word, which
+   has no write handler. */
+static int export_xbus_poll_write_fixture(const char *path) {
+  const guest_op ops[] = {
+      {OP_STR, UINT32_C(0x03400540), UINT32_C(1)},
+  };
+  return export_ops_fixture(path, ops, COUNT_OF(ops));
+}
+
+/* The word below the select window and the first word after the command
+   window: neither is an expansion window, so no access line. */
+static int export_xbus_below_fixture(const char *path) {
+  const guest_op ops[] = {
+      {OP_LDR(4), UINT32_C(0x034004fc), UINT32_C(0)},
+  };
+  return export_ops_fixture(path, ops, COUNT_OF(ops));
+}
+
+static int export_xbus_above_fixture(const char *path) {
+  const guest_op ops[] = {
+      {OP_LDR(4), UINT32_C(0x034005c0), UINT32_C(0)},
+  };
+  return export_ops_fixture(path, ops, COUNT_OF(ops));
+}
+
 /* DEV-02: a word store of any value to the expansion bus type register
    succeeds with no effect and is counted. Every other access to it, and the
    words beside it, keep their typed refusals and are not counted. */
@@ -7675,6 +7700,16 @@ static void test_expansion_timing_write(void) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 3 && strcmp(argv[1], "--write-xbus-poll-write") == 0) {
+    return export_xbus_poll_write_fixture(argv[2]) ? EXIT_SUCCESS
+                                                   : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-xbus-below") == 0) {
+    return export_xbus_below_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-xbus-above") == 0) {
+    return export_xbus_above_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (argc == 3 && strcmp(argv[1], "--write-xbus-select") == 0) {
     return export_xbus_select_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -7900,7 +7935,8 @@ int main(int argc, char **argv) {
                   "--write-fault-byte PATH|--write-fault-block PATH|"
                   "--write-inert-write PATH|"
                   "--write-xbus-select PATH|--write-xbus-poll PATH|"
-                  "--write-xbus-command PATH]\n");
+                  "--write-xbus-command PATH|--write-xbus-poll-write PATH|"
+                  "--write-xbus-below PATH|--write-xbus-above PATH]\n");
     return EXIT_FAILURE;
   }
 
