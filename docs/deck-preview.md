@@ -7,8 +7,10 @@ The package carries no firmware.
 `threedeuce-libretro-linux-x86_64.tar.gz` holds exactly seven members: the
 `threedeuce_libretro.so` core, its `threedeuce_libretro.info` core info, the
 authored `threedeuce-diagnostic.td3diag` fixture, the `threedeuce-deck.sh`
-launch script, the `es_systems.threedeuce.xml` ES-DE entry, these steps as
-`INSTALL.md`, and a `SHA256SUMS` manifest over the other six.
+launch script, the `es_systems.threedeuce.xml` ES-DE entry, the package install
+note (the source checkout's `docs/libretro-preview.md`) as `INSTALL.md`, and a
+`SHA256SUMS` manifest over the other six. This runbook is separate and is not
+inside the archive.
 
 ## Rules
 
