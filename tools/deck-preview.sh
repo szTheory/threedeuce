@@ -19,6 +19,7 @@ native_cores=$HOME/.config/retroarch/cores
 data_dir=$HOME/.local/share/threedeuce
 bin_dir=$HOME/.local/bin
 self_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+self_path=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")
 
 yn() { if "$@" > /dev/null 2>&1; then echo yes; else echo no; fi; }
 have_flatpak_app() { command -v flatpak > /dev/null 2>&1 && flatpak info "$1" > /dev/null 2>&1; }
@@ -71,7 +72,7 @@ install_all() {
   cp "$info_name" "$data_dir/$info_name"
   cp "$entry_name" "$data_dir/$entry_name"
   cp "$fixture_name" "$data_dir/$fixture_name"
-  cp "$0" "$bin_dir/threedeuce-launch"
+  cp "$self_path" "$bin_dir/threedeuce-launch"
   chmod 755 "$bin_dir/threedeuce-launch"
   if emudeck_roms; then roms=$HOME/Emulation/roms; else roms=$HOME/ROMs; fi
   mkdir -p "$roms/threedeuce"

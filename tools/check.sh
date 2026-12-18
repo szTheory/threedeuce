@@ -1126,6 +1126,24 @@ deck_helper_control() {
     esac
   done
 
+  # CR-01: the runbook's own relative form must work -- invoked from the parent
+  # directory as `sh package/threedeuce-deck.sh install`. The helper cd's into
+  # its own directory, so an unpinned "$0" would break the launcher copy.
+  deck_relative_home=$deck_dir/relative-home
+  mkdir -p "$deck_relative_home"
+  if ! (
+    cd "$deck_dir" &&
+      env -u THREEDEUCE_CORE -u THREEDEUCE_RETROARCH \
+        THREEDEUCE_CORE_DIR="$deck_relative_home/.config/retroarch/cores" \
+        HOME="$deck_relative_home" \
+        sh package/threedeuce-deck.sh install > "$deck_log" 2>&1
+  ); then
+    deck_fail 'relative-path install'
+  fi
+  [ -f "$deck_relative_home/.local/bin/threedeuce-launch" ] &&
+    [ -x "$deck_relative_home/.local/bin/threedeuce-launch" ] ||
+    deck_fail 'relative-path install launcher'
+
   if ! env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR -u THREEDEUCE_RETROARCH \
       HOME="$deck_home" sh "$deck_pkg/threedeuce-deck.sh" detect \
       > "$deck_log" 2>&1; then
