@@ -52,10 +52,16 @@ worker_build() {
   cp "$build_dir/$core_name" "$stage_dir/$core_name"
   cp "$source_root/packaging/$info_name" "$stage_dir/$info_name"
   cp "$build_dir/$fixture_name" "$stage_dir/$fixture_name"
+  cp "$source_root/tools/deck-preview.sh" "$stage_dir/threedeuce-deck.sh"
+  chmod 755 "$stage_dir/threedeuce-deck.sh"
+  cp "$source_root/packaging/es_systems.threedeuce.xml" \
+    "$stage_dir/es_systems.threedeuce.xml"
   cp "$source_root/docs/libretro-preview.md" "$stage_dir/INSTALL.md"
-  (cd "$stage_dir" && sha256sum "$core_name" "$info_name" "$fixture_name" INSTALL.md > SHA256SUMS)
+  (cd "$stage_dir" && sha256sum "$core_name" "$info_name" "$fixture_name" \
+    threedeuce-deck.sh es_systems.threedeuce.xml INSTALL.md > SHA256SUMS)
   tar -czf "$work_root/$archive_name" -C "$stage_dir" \
-    "$core_name" "$info_name" "$fixture_name" INSTALL.md SHA256SUMS
+    "$core_name" "$info_name" "$fixture_name" threedeuce-deck.sh \
+    es_systems.threedeuce.xml INSTALL.md SHA256SUMS
 }
 
 worker_validate_archive() {
@@ -76,6 +82,8 @@ expected = {
     "threedeuce_libretro.so",
     "threedeuce_libretro.info",
     "threedeuce-diagnostic.td3diag",
+    "threedeuce-deck.sh",
+    "es_systems.threedeuce.xml",
     "INSTALL.md",
     "SHA256SUMS",
 }
@@ -84,7 +92,7 @@ try:
         members = archive.getmembers()
         names = [member.name for member in members]
         if len(names) != len(expected) or set(names) != expected:
-            raise ValueError("archive member list differs from the five-file allowlist")
+            raise ValueError("archive member list differs from the seven-file allowlist")
         if not all(member.isfile() for member in members):
             raise ValueError("archive contains a non-regular member")
 except (OSError, tarfile.TarError, ValueError) as error:
@@ -97,10 +105,13 @@ PY
   mkdir -p "$extract_dir"
   tar -xzf "$archive_path" -C "$extract_dir"
   (cd "$extract_dir" && \
-    sha256sum "$core_name" "$info_name" "$fixture_name" INSTALL.md | \
-    cmp -s SHA256SUMS -) || fail "Package manifest does not exactly match the four payload files"
+    sha256sum "$core_name" "$info_name" "$fixture_name" threedeuce-deck.sh \
+      es_systems.threedeuce.xml INSTALL.md | \
+    cmp -s SHA256SUMS -) || fail "Package manifest does not exactly match the six payload files"
   [ -f "$extract_dir/$core_name" ] && [ -f "$extract_dir/$info_name" ] &&
-    [ -f "$extract_dir/$fixture_name" ] && [ -f "$extract_dir/INSTALL.md" ] ||
+    [ -f "$extract_dir/$fixture_name" ] && [ -f "$extract_dir/INSTALL.md" ] &&
+    [ -f "$extract_dir/threedeuce-deck.sh" ] &&
+    [ -f "$extract_dir/es_systems.threedeuce.xml" ] ||
     fail "Package member is missing after extraction"
   [ "$(basename "$extract_dir/$core_name" .so)" = \
     "$(basename "$extract_dir/$info_name" .info)" ] ||
@@ -209,6 +220,55 @@ EOF
     tail -n 100 "$log_path" >&2 || true
     fail "RetroArch did not expose the pixel-verified guest startup marker"
   fi
+
+  # The installed path: extract, install into a task-local home, then launch the
+  # installed content through the installed launcher. The helper's own output and
+  # RetroArch's log are kept apart, so only the helper's output is held path-free.
+  task_home=$runtime_dir/home
+  mkdir -p "$task_home"
+  helper_install_log=$runtime_dir/helper-install.log
+  if env HOME="$task_home" sh "$extract_dir/threedeuce-deck.sh" install \
+      > "$helper_install_log" 2>&1; then
+    printf '%s\n' "deck helper install: pass"
+  else
+    tail -n 100 "$helper_install_log" >&2 || true
+    fail "Deck helper refused the intact package"
+  fi
+  launcher=$task_home/.local/bin/threedeuce-launch
+  installed_content=$task_home/.local/share/threedeuce/$fixture_name
+  [ -f "$launcher" ] && [ -x "$launcher" ] ||
+    fail "Deck helper did not install an executable launcher"
+  [ -f "$installed_content" ] ||
+    fail "Deck helper did not install the authored content"
+  helper_log=$runtime_dir/helper-launch.log
+  frontend_log=$runtime_dir/helper-retroarch.log
+  rm -f "$frontend_log"
+  if env HOME="$task_home" \
+      XDG_CONFIG_HOME="$runtime_dir/xdg/config" \
+      XDG_DATA_HOME="$runtime_dir/xdg/data" \
+      XDG_CACHE_HOME="$runtime_dir/xdg/cache" \
+      XDG_STATE_HOME="$runtime_dir/xdg/state" \
+      XDG_RUNTIME_DIR="$runtime_dir/xdg/runtime" \
+      LIBGL_ALWAYS_SOFTWARE=1 \
+      timeout --signal=TERM --kill-after=3s "${startup_limit}s" \
+      xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' \
+      sh "$launcher" launch "$installed_content" --verbose \
+      --config "$config_path" --log-file "$frontend_log" --max-frames 12 \
+      > "$helper_log" 2>&1; then
+    :
+  else
+    tail -n 100 "$helper_log" >&2 || true
+    fail "Installed launcher did not reach the bounded frame limit"
+  fi
+  if grep -Fq 'THREEDEUCE_STARTUP frame=blue tick=208542' "$frontend_log"; then
+    printf '%s\n' "deck helper launch: pass"
+  else
+    fail "Installed launcher did not expose the pixel-verified guest startup marker"
+  fi
+  if grep -Fq "$task_home" "$helper_log" "$helper_install_log"; then
+    fail "Deck helper output disclosed the task-local home path"
+  fi
+  printf '%s\n' "deck helper output carries no home path"
 }
 
 worker_installed_checks() {
@@ -472,6 +532,7 @@ PY
       fixtures/play_image.h fixtures/stock_image.h tests/play_witness.c \
       third_party/libretro/libretro.h \
       packaging/threedeuce_libretro.info docs/libretro-preview.md \
+      tools/deck-preview.sh packaging/es_systems.threedeuce.xml \
       tools/check-libretro-preview.sh tests/libretro_preview_abi.c tools/check.sh; do
       [ -f "$repo_root/$relative_path" ] || fail "Required source input is missing: $relative_path"
       mkdir -p "$source_dir/$(dirname "$relative_path")"
