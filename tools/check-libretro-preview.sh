@@ -1057,11 +1057,16 @@ PY
       worker_installed_checks "$source_root" "$work_root" "$extract_dir" both
       digest_after=$(sha256sum "$package_root/$archive_name" | awk '{print $1}')
       [ "$digest_before" = "$digest_after" ] || fail "Retained artifact digest changed during replay"
+      # Capture the retained core path before the corruption control: that
+      # control validates a planted archive and the shared extract_dir global
+      # follows worker_validate_archive's argument, leaving it pointing at a
+      # directory the refusal never creates.
+      retained_core=$extract_dir/$core_name
       worker_corruption_control "$work_root" "$expected_sha" \
         "$package_root/$archive_name"
       # Re-measure the ceiling from the retained core and compare it with the
       # receipt; the headroom figure is measured at qualification, not replayed.
-      retained_ceiling=$(worker_glibc_ceiling "$extract_dir/$core_name")
+      retained_ceiling=$(worker_glibc_ceiling "$retained_core")
       retained_receipt_values=$(python3 - "$package_root/$receipt_name" <<'PY'
 import json
 import sys
