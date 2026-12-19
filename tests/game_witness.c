@@ -18,6 +18,18 @@
 #define GAME_SCORE_COLUMNS ((size_t)16)
 #define GAME_STREAK_COLUMNS ((size_t)8)
 
+#define IDLE_BLUE UINT32_C(0xff4080ff)
+#define PROMPT_AMBER UINT32_C(0xffffb000)
+#define HIT_GREEN UINT32_C(0xff00e060)
+#define MISS_RED UINT32_C(0xffff3030)
+#define WHITE UINT32_C(0xffffffff)
+#define BLACK UINT32_C(0xff000000)
+
+#define STATE_IDLE UINT32_C(0)
+#define STATE_PROMPT UINT32_C(1)
+#define STATE_HIT UINT32_C(2)
+#define STATE_MISS UINT32_C(3)
+
 typedef struct game_observations {
   size_t frames;
   uint64_t frame_ticks[GAME_MAX_FRAMES];
@@ -45,6 +57,10 @@ static unsigned failures;
       failures += 1U;                                                          \
     }                                                                          \
   } while (0)
+
+static uint64_t field_tick(uint64_t frame) {
+  return (frame * UINT64_C(12512500000) + UINT64_C(59999)) / UINT64_C(60000);
+}
 
 static void observe_frame(void *context, uint64_t tick,
                           const uint32_t *pixels, uint32_t width,
@@ -216,6 +232,81 @@ static int silent_before(const game_observations *observations,
   return 1;
 }
 
+/* Checks a cue that begins after after_tick and ends before through_tick:
+   exactly 4000 non-zero pairs, both channels equal, the documented ascending
+   or descending half-period runs, first +4096 and last -4096, and silence on
+   every sample outside the cue. */
+static int cue_matches(const game_observations *observations,
+                       uint64_t after_tick, uint64_t through_tick, int hit) {
+  size_t index;
+  size_t count = (size_t)0;
+  size_t position = (size_t)0;
+  int16_t first = 0;
+  int16_t last = 0;
+  int ok = 1;
+  for (index = (size_t)0; index < observations->samples;
+       index += (size_t)1) {
+    int16_t sample = observations->left[index];
+    if (observations->sample_ticks[index] <= after_tick ||
+        observations->sample_ticks[index] > through_tick) {
+      if (observations->left[index] != 0 || observations->right[index] != 0) {
+        ok = 0;
+      }
+      continue;
+    }
+    if (sample == 0 && observations->right[index] == 0) {
+      continue;
+    }
+    if (observations->left[index] != observations->right[index]) {
+      ok = 0;
+    }
+    if (count == (size_t)0) {
+      first = sample;
+    }
+    last = sample;
+    {
+      size_t half = hit ? (position < (size_t)2000 ? (size_t)25 : (size_t)10)
+                        : (position < (size_t)2000 ? (size_t)50 : (size_t)100);
+      size_t within = position < (size_t)2000 ? position
+                                             : position - (size_t)2000;
+      int16_t expected = (within / half) % (size_t)2 == (size_t)0
+                             ? INT16_C(4096)
+                             : INT16_C(-4096);
+      if (sample != expected) {
+        ok = 0;
+      }
+    }
+    count += (size_t)1;
+    position += (size_t)1;
+  }
+  return ok && count == (size_t)4000 && first == INT16_C(4096) &&
+         last == INT16_C(-4096);
+}
+
+static int glyph_is(const uint32_t *field, size_t stride, size_t base,
+                    const char *rows) {
+  size_t row;
+  for (row = (size_t)0; row < (size_t)5; row += (size_t)1) {
+    size_t column;
+    for (column = (size_t)0; column < (size_t)3; column += (size_t)1) {
+      uint32_t expected = rows[row * (size_t)3 + column] == '1' ? WHITE
+                                                                : BLACK;
+      if (field[row * stride + base + column] != expected) {
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static int glyph1_is(const uint32_t *field, size_t stride, size_t base) {
+  return glyph_is(field, stride, base, "010110010010111");
+}
+
+static int glyph0_is(const uint32_t *field, size_t stride, size_t base) {
+  return glyph_is(field, stride, base, "111101101101111");
+}
+
 static void test_first_frame(void) {
   uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
   machine *instance;
@@ -246,38 +337,33 @@ static void test_first_frame(void) {
           "first valid VDL callback lands on the first field boundary");
   REQUIRE(same_observations(&seen, &split_seen),
           "whole and split first-field callbacks match exactly");
-  REQUIRE(seen.marker[0] == UINT32_C(0xff4080ff),
-          "first frame marker is idle blue");
-  REQUIRE(seen.background[0] == UINT32_C(0xff000000),
-          "first frame background is black");
-  REQUIRE(seen.outside[0] == UINT32_C(0xff000000),
-          "first frame outside the marker is black");
-  REQUIRE(seen.score[0][4][12] == UINT32_C(0xffffffff) &&
-              seen.score[0][4][13] == UINT32_C(0xffffffff) &&
-              seen.score[0][4][14] == UINT32_C(0xffffffff),
+  REQUIRE(seen.marker[0] == IDLE_BLUE, "first frame marker is idle blue");
+  REQUIRE(seen.background[0] == BLACK, "first frame background is black");
+  REQUIRE(seen.outside[0] == BLACK, "first frame outside the marker is black");
+  REQUIRE(seen.score[0][4][12] == WHITE && seen.score[0][4][13] == WHITE &&
+              seen.score[0][4][14] == WHITE,
           "score 0 bottom row is white at x=28..30");
-  REQUIRE(seen.streak[0][4][4] == UINT32_C(0xffffffff) &&
-              seen.streak[0][4][5] == UINT32_C(0xffffffff) &&
-              seen.streak[0][4][6] == UINT32_C(0xffffffff),
+  REQUIRE(seen.streak[0][4][4] == WHITE && seen.streak[0][4][5] == WHITE &&
+              seen.streak[0][4][6] == WHITE,
           "streak 0 bottom row is white at x=300..302");
   for (column = (size_t)0; column < GAME_SCORE_COLUMNS; column += (size_t)1) {
     if (column != (size_t)12 && column != (size_t)13 &&
         column != (size_t)14) {
-      REQUIRE(seen.score[0][4][column] == UINT32_C(0xff000000),
+      REQUIRE(seen.score[0][4][column] == BLACK,
               "score 0 field has no stray lit bottom-row pixel");
     }
   }
   for (column = (size_t)0; column < GAME_STREAK_COLUMNS; column += (size_t)1) {
     if (column != (size_t)4 && column != (size_t)5 && column != (size_t)6) {
-      REQUIRE(seen.streak[0][4][column] == UINT32_C(0xff000000),
+      REQUIRE(seen.streak[0][4][column] == BLACK,
               "streak 0 field has no stray lit bottom-row pixel");
     }
   }
-  REQUIRE(read_word(instance, GAME_STATE_ADDR, UINT32_C(0x00000000)),
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_IDLE),
           "first frame state is IDLE");
-  REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(0x00000000)),
+  REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(0)),
           "first frame score is zero");
-  REQUIRE(read_word(instance, GAME_STREAK_ADDR, UINT32_C(0x00000000)),
+  REQUIRE(read_word(instance, GAME_STREAK_ADDR, UINT32_C(0)),
           "first frame streak is zero");
   REQUIRE(read_word(instance, GAME_PACKET_ADDR, UINT32_C(0x80000000)),
           "first Player Bus field latches the released packet");
@@ -291,6 +377,295 @@ static void test_first_frame(void) {
           "idle wait and first frame are silent");
   machine_destroy(instance);
   machine_destroy(split);
+  (void)free(image);
+}
+
+static void test_prompt(void) {
+  uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
+  machine *instance;
+  if (image == NULL) {
+    REQUIRE(0, "prompt fixture allocation");
+    return;
+  }
+  game_image_build(image, GAME_IMAGE_SIZE);
+  instance = new_game_machine(image);
+  if (instance == NULL) {
+    REQUIRE(0, "prompt machine admission");
+    (void)free(image);
+    return;
+  }
+  (void)memset(&seen, 0, sizeof(seen));
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(30)), &seen),
+          "advance to the last idle frame");
+  REQUIRE(seen.frames == (size_t)30 && seen.marker[29] == IDLE_BLUE,
+          "frame 30 is still idle blue");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_IDLE),
+          "frame 30 state is IDLE");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(31)), &seen),
+          "advance to the first prompt frame");
+  REQUIRE(seen.frames == (size_t)31 && seen.marker[30] == PROMPT_AMBER,
+          "frame 31 is prompt amber");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_PROMPT),
+          "frame 31 state is PROMPT");
+  REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(0)) &&
+              read_word(instance, GAME_STREAK_ADDR, UINT32_C(0)),
+          "prompt leaves the score and streak unchanged");
+  REQUIRE(silent_before(&seen, field_tick(UINT64_C(31))),
+          "the prompt is silent");
+  machine_destroy(instance);
+  (void)free(image);
+}
+
+static void test_in_window_hit(void) {
+  uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
+  machine *instance;
+  if (image == NULL) {
+    REQUIRE(0, "hit fixture allocation");
+    return;
+  }
+  game_image_build(image, GAME_IMAGE_SIZE);
+  instance = new_game_machine(image);
+  if (instance == NULL) {
+    REQUIRE(0, "hit machine admission");
+    (void)free(image);
+    return;
+  }
+  (void)memset(&seen, 0, sizeof(seen));
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(39)), &seen),
+          "advance to the frame before the press");
+  REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+          "press is pending before the frame-40 latch");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(40)), &seen),
+          "frame 40 latches the press");
+  REQUIRE(seen.marker[39] == PROMPT_AMBER,
+          "frame 40 scanout still shows the prompt");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(41)), &seen),
+          "frame 41 shows the hit");
+  REQUIRE(seen.marker[40] == HIT_GREEN, "frame 41 is hit green");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_HIT),
+          "state is HIT");
+  REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(1)) &&
+              read_word(instance, GAME_STREAK_ADDR, UINT32_C(1)),
+          "score and streak both reach 1");
+  REQUIRE(glyph1_is(&seen.score[40][0][0], GAME_SCORE_COLUMNS, (size_t)12) &&
+              glyph1_is(&seen.streak[40][0][0], GAME_STREAK_COLUMNS,
+                        (size_t)4),
+          "score and streak render the digit 1");
+  REQUIRE(machine_set_logical_a(instance, 0) == MACHINE_STATUS_OK,
+          "release is pending before the frame-42 latch");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(42)), &seen),
+          "frame 42 latches the release");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(53)), &seen),
+          "advance through the result frame");
+  REQUIRE(seen.marker[52] == IDLE_BLUE, "frame 53 is idle blue");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_IDLE),
+          "state returns to IDLE");
+  REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(1)) &&
+              read_word(instance, GAME_STREAK_ADDR, UINT32_C(1)),
+          "score and streak persist through the result frame");
+  REQUIRE(cue_matches(&seen, field_tick(UINT64_C(40)),
+                      field_tick(UINT64_C(53)), 1),
+          "hit cue is 4000 ascending pairs with silence around it");
+  machine_destroy(instance);
+  (void)free(image);
+}
+
+static void test_out_of_window(void) {
+  uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
+  machine *instance;
+  if (image == NULL) {
+    REQUIRE(0, "early miss fixture allocation");
+    return;
+  }
+  game_image_build(image, GAME_IMAGE_SIZE);
+  instance = new_game_machine(image);
+  if (instance == NULL) {
+    REQUIRE(0, "early miss machine admission");
+    (void)free(image);
+    return;
+  }
+  (void)memset(&seen, 0, sizeof(seen));
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(29)), &seen),
+          "advance to the frame before the early press");
+  REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+          "early press is pending before the frame-30 latch");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(30)), &seen),
+          "frame 30 latches the early press");
+  REQUIRE(seen.marker[29] == IDLE_BLUE,
+          "frame 30 scanout is still idle blue");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_IDLE),
+          "frame 30 state is still IDLE");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(31)), &seen),
+          "frame 31 shows the early miss");
+  REQUIRE(seen.marker[30] == MISS_RED, "frame 31 is miss red");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_MISS),
+          "state is MISS");
+  REQUIRE(read_word(instance, GAME_STREAK_ADDR, UINT32_C(0)),
+          "early miss resets the streak");
+  REQUIRE(seen.marker[29] != PROMPT_AMBER && seen.marker[30] != PROMPT_AMBER,
+          "an early press never shows an amber frame");
+  REQUIRE(machine_set_logical_a(instance, 0) == MACHINE_STATUS_OK,
+          "release is pending before the frame-32 latch");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(32)), &seen),
+          "frame 32 latches the release");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(43)), &seen),
+          "advance through the miss result frame");
+  REQUIRE(seen.marker[42] == IDLE_BLUE, "frame 43 is idle blue");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_IDLE),
+          "state returns to IDLE after the early miss");
+  REQUIRE(cue_matches(&seen, field_tick(UINT64_C(30)),
+                      field_tick(UINT64_C(43)), 0),
+          "early miss cue is 4000 descending pairs with silence around it");
+  machine_destroy(instance);
+  (void)free(image);
+}
+
+static void test_no_press(void) {
+  uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
+  machine *instance;
+  if (image == NULL) {
+    REQUIRE(0, "no-press fixture allocation");
+    return;
+  }
+  game_image_build(image, GAME_IMAGE_SIZE);
+  instance = new_game_machine(image);
+  if (instance == NULL) {
+    REQUIRE(0, "no-press machine admission");
+    (void)free(image);
+    return;
+  }
+  (void)memset(&seen, 0, sizeof(seen));
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(31)), &seen),
+          "advance to the prompt");
+  REQUIRE(seen.marker[30] == PROMPT_AMBER, "frame 31 is prompt amber");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(61)), &seen),
+          "advance through the press window");
+  REQUIRE(seen.marker[60] == MISS_RED, "frame 61 is miss red");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_MISS),
+          "state is MISS after the window expires");
+  REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(0)) &&
+              read_word(instance, GAME_STREAK_ADDR, UINT32_C(0)),
+          "expiry leaves score 0 and streak 0");
+  REQUIRE(glyph0_is(&seen.streak[60][0][0], GAME_STREAK_COLUMNS, (size_t)4),
+          "streak field still renders the digit 0");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(73)), &seen),
+          "advance through the miss result frame");
+  REQUIRE(seen.marker[72] == IDLE_BLUE, "frame 73 is idle blue");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_IDLE),
+          "state returns to IDLE after the miss");
+  REQUIRE(cue_matches(&seen, field_tick(UINT64_C(60)),
+                      field_tick(UINT64_C(73)), 0),
+          "no-press miss cue is 4000 descending pairs with silence around it");
+  machine_destroy(instance);
+  (void)free(image);
+}
+
+static void test_held(void) {
+  uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
+  machine *instance;
+  if (image == NULL) {
+    REQUIRE(0, "held fixture allocation");
+    return;
+  }
+  game_image_build(image, GAME_IMAGE_SIZE);
+  instance = new_game_machine(image);
+  if (instance == NULL) {
+    REQUIRE(0, "held machine admission");
+    (void)free(image);
+    return;
+  }
+  (void)memset(&seen, 0, sizeof(seen));
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(39)), &seen),
+          "advance to the frame before the held press");
+  REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+          "held press is pending before the frame-40 latch");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(40)), &seen),
+          "frame 40 latches the held press");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(41)), &seen),
+          "frame 41 shows the single hit");
+  REQUIRE(seen.marker[40] == HIT_GREEN, "frame 41 is hit green");
+  REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(1)) &&
+              read_word(instance, GAME_STREAK_ADDR, UINT32_C(1)),
+          "held press scores exactly once");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(53)), &seen),
+          "advance through the result frame while A stays held");
+  REQUIRE(seen.marker[52] == IDLE_BLUE && seen.marker[52] != HIT_GREEN,
+          "frame 53 is idle blue");
+  REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(1)) &&
+              read_word(instance, GAME_STREAK_ADDR, UINT32_C(1)),
+          "the held packet never scores a second time");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(60)), &seen),
+          "hold through the last window frame");
+  REQUIRE(seen.marker[59] == IDLE_BLUE,
+          "no prompt opens while A is held");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_IDLE),
+          "state stays IDLE while A is held");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(69)), &seen),
+          "advance to the frame before the release");
+  REQUIRE(machine_set_logical_a(instance, 0) == MACHINE_STATUS_OK,
+          "release is pending before the frame-70 latch");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(70)), &seen),
+          "frame 70 latches the release");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(100)), &seen),
+          "advance to the next prompt");
+  REQUIRE(seen.marker[99] == PROMPT_AMBER, "frame 100 is prompt amber");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_PROMPT),
+          "the next prompt opens after the release");
+  REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(1)) &&
+              read_word(instance, GAME_STREAK_ADDR, UINT32_C(1)),
+          "the delayed prompt keeps the single hit's score and streak");
+  machine_destroy(instance);
+  (void)free(image);
+}
+
+static void test_window_boundary(void) {
+  uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
+  machine *instance;
+  if (image == NULL) {
+    REQUIRE(0, "window-boundary fixture allocation");
+    return;
+  }
+  game_image_build(image, GAME_IMAGE_SIZE);
+  instance = new_game_machine(image);
+  if (instance == NULL) {
+    REQUIRE(0, "window-boundary hit machine admission");
+    (void)free(image);
+    return;
+  }
+  (void)memset(&seen, 0, sizeof(seen));
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(59)), &seen),
+          "advance to the frame before the last window press");
+  REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+          "last-window press is pending before the frame-60 latch");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(60)), &seen),
+          "frame 60 latches the last-window press");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(61)), &seen),
+          "frame 61 shows the last-window hit");
+  REQUIRE(seen.marker[60] == HIT_GREEN,
+          "a press at frame 60 is a hit visible at frame 61");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_HIT) &&
+              read_word(instance, GAME_SCORE_ADDR, UINT32_C(1)),
+          "the last-window press scores");
+  machine_destroy(instance);
+
+  game_image_build(image, GAME_IMAGE_SIZE);
+  instance = new_game_machine(image);
+  if (instance == NULL) {
+    REQUIRE(0, "window-boundary miss machine admission");
+    (void)free(image);
+    return;
+  }
+  (void)memset(&seen, 0, sizeof(seen));
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(31)), &seen),
+          "advance to the prompt for the no-press boundary");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(61)), &seen),
+          "advance through the window with no press");
+  REQUIRE(seen.marker[60] == MISS_RED,
+          "no press at frame 60 is a miss at frame 61");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_MISS) &&
+              read_word(instance, GAME_STREAK_ADDR, UINT32_C(0)),
+          "the boundary miss resets the streak");
+  machine_destroy(instance);
   (void)free(image);
 }
 
@@ -314,15 +689,35 @@ static int write_fixture(const char *path) {
   return written == GAME_IMAGE_SIZE && close_status == 0;
 }
 
+static void run_all(void) {
+  test_first_frame();
+  test_prompt();
+  test_in_window_hit();
+  test_out_of_window();
+  test_no_press();
+  test_held();
+  test_window_boundary();
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--write-fixture") == 0) {
     return write_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (argc == 2 && strcmp(argv[1], "--quick") == 0) {
+    run_all();
+    if (failures != 0U) {
+      (void)fprintf(stderr, "game witness: %u assertion(s) failed\n",
+                    failures);
+      return EXIT_FAILURE;
+    }
+    (void)puts("game witness: pass");
+    return EXIT_SUCCESS;
+  }
   if (argc != 1) {
-    (void)fprintf(stderr, "usage: game_witness [--write-fixture PATH]\n");
+    (void)fprintf(stderr, "usage: game_witness [--quick|--write-fixture PATH]\n");
     return EXIT_FAILURE;
   }
-  test_first_frame();
+  run_all();
   if (failures != 0U) {
     (void)fprintf(stderr, "game witness: %u assertion(s) failed\n", failures);
     return EXIT_FAILURE;
