@@ -4,11 +4,11 @@ cd "$(git rev-parse --show-toplevel)"
 
 mode=${1:-full}
 if [ "$#" -gt 2 ]; then
-  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--game-quick|--sector-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-game-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
   exit 2
 fi
 case "$mode" in
-  --write-play-fixture|--write-stock-fixture|--write-sector-fixture)
+  --write-play-fixture|--write-game-fixture|--write-stock-fixture|--write-sector-fixture)
     if [ "$#" -ne 2 ]; then
       echo "fixture export requires one output path" >&2
       exit 2
@@ -46,6 +46,13 @@ compile_play() {
   # shellcheck disable=SC2086
   "$cc" $strict_flags -O2 src/machine.c tests/play_witness.c \
     -o "$task_dir/play_witness"
+}
+
+compile_game() {
+  # Intentional word splitting supplies the compiler flag list.
+  # shellcheck disable=SC2086
+  "$cc" $strict_flags -O2 src/machine.c tests/game_witness.c \
+    -o "$task_dir/game_witness"
 }
 
 compile_sector() {
@@ -1373,10 +1380,12 @@ case "$mode" in
     compile_witness
     compile_trace
     compile_play
+    compile_game
     compile_sector
     "$cc" $strict_flags -fsyntax-only src/libretro_preview.c
     "$task_dir/boot_witness"
     "$task_dir/play_witness"
+    "$task_dir/game_witness"
     "$task_dir/sector_witness"
     trace_smoke
     if [ "$(uname -s)" = Darwin ]; then
@@ -1404,6 +1413,10 @@ case "$mode" in
     compile_play
     "$task_dir/play_witness"
     ;;
+  --game-quick)
+    compile_game
+    "$task_dir/game_witness"
+    ;;
   --sector-quick)
     compile_sector
     "$task_dir/sector_witness"
@@ -1423,6 +1436,14 @@ case "$mode" in
     fi
     compile_play
     "$task_dir/play_witness" --write-fixture "$2"
+    ;;
+  --write-game-fixture)
+    if [ "$#" -ne 2 ]; then
+      echo "usage: tools/check.sh --write-game-fixture OUTPUT" >&2
+      exit 2
+    fi
+    compile_game
+    "$task_dir/game_witness" --write-fixture "$2"
     ;;
   --write-stock-fixture)
     if [ "$#" -ne 2 ]; then
@@ -1452,11 +1473,13 @@ case "$mode" in
     compile_witness
     compile_trace
     compile_play
+    compile_game
     compile_sector
     compile_libretro_sources
     "$cc" $strict_flags -fsyntax-only tools/measure-rtf.c
     "$task_dir/boot_witness"
     "$task_dir/play_witness"
+    "$task_dir/game_witness"
     "$task_dir/sector_witness"
 
     # The sanitizer build repeats the same finite, guest-budgeted source-only
@@ -1480,6 +1503,13 @@ case "$mode" in
     ASAN_OPTIONS=halt_on_error=1 \
       UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
       "$task_dir/play_witness-sanitized"
+    # shellcheck disable=SC2086
+    "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
+      -fsanitize=address,undefined src/machine.c tests/game_witness.c \
+      -o "$task_dir/game_witness-sanitized"
+    ASAN_OPTIONS=halt_on_error=1 \
+      UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+      "$task_dir/game_witness-sanitized"
     # shellcheck disable=SC2086
     "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
       -fsanitize=address,undefined src/machine.c tests/sector_witness.c \
@@ -1506,8 +1536,8 @@ case "$mode" in
     # Static analysis runs on the core and all host-side consumers. Analyzer
     # reports are confined to the task-owned temporary directory.
     for source in src/machine.c tests/boot_witness.c tests/play_witness.c \
-      tests/sector_witness.c tools/trace-firmware.c src/libretro_preview.c \
-      tests/libretro_preview_abi.c tools/measure-rtf.c; do
+      tests/game_witness.c tests/sector_witness.c tools/trace-firmware.c \
+      src/libretro_preview.c tests/libretro_preview_abi.c tools/measure-rtf.c; do
       analyze_source "$source"
     done
     trace_smoke
@@ -1536,7 +1566,7 @@ case "$mode" in
     echo "gate-time-seconds=$((end_time - start_time))"
     ;;
   *)
-    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--game-quick|--sector-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-game-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
     exit 2
     ;;
 esac
