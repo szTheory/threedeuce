@@ -30,6 +30,20 @@
 #define STATE_HIT UINT32_C(2)
 #define STATE_MISS UINT32_C(3)
 
+/* One-word mutations of the authored guest, each removing a single condition.
+   The offset is the instruction's image offset; the value is the replacement. */
+#define GAME_MUT_WINDOW_CHECK_OFFSET ((size_t)0x300)
+#define GAME_MUT_WINDOW_CHECK_VALUE UINT32_C(0xea00003d) /* always stay PROMPT */
+#define GAME_MUT_EDGE_CHECK_OFFSET ((size_t)0x258)
+#define GAME_MUT_EDGE_CHECK_VALUE UINT32_C(0xe1a01002) /* r1 = pressed, no edge */
+#define GAME_MUT_REARM_OFFSET ((size_t)0x20c)
+#define GAME_MUT_REARM_VALUE UINT32_C(0xe1a00000) /* drop the PBUS destination */
+#define GAME_MUT_RESTART_OFFSET ((size_t)0x8e0)
+#define GAME_MUT_RESTART_VALUE UINT32_C(0xea00001a) /* always skip the reset */
+#define GAME_MUT_MISS_CUE_OFFSET ((size_t)0x384)
+#define GAME_MUT_MISS_CUE_VALUE UINT32_C(0xea00000f) /* skip the cue setup */
+#define GAME_MUT_MARKER_COLOUR_OFFSET ((size_t)0x2d8)
+#define GAME_MUT_MARKER_COLOUR_VALUE UINT32_C(0xe1a00000) /* no prompt colour */
 
 typedef struct game_observations {
   size_t frames;
@@ -126,6 +140,20 @@ static int read_word(machine *instance, uint32_t address, uint32_t expected) {
          actual == expected;
 }
 
+static uint32_t read_value(machine *instance, uint32_t address) {
+  uint32_t actual = UINT32_C(0);
+  if (machine_inspect_word(instance, address, &actual) != MACHINE_STATUS_OK) {
+    return UINT32_C(0xffffffff);
+  }
+  return actual;
+}
+
+static void put_word(uint8_t *image, size_t offset, uint32_t value) {
+  image[offset] = (uint8_t)(value >> 24U);
+  image[offset + (size_t)1] = (uint8_t)(value >> 16U);
+  image[offset + (size_t)2] = (uint8_t)(value >> 8U);
+  image[offset + (size_t)3] = (uint8_t)value;
+}
 
 static int advance_to(machine *instance, uint64_t target,
                       game_observations *observations) {
@@ -1043,6 +1071,203 @@ static void test_digit_counts(void) {
   (void)free(image);
 }
 
+static void test_determinism(void) {
+  uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
+  machine *whole;
+  machine *split;
+  static const uint64_t checkpoints[] = {
+      UINT64_C(39),  UINT64_C(40),  UINT64_C(41),  UINT64_C(42),
+      UINT64_C(53),  UINT64_C(83),  UINT64_C(113), UINT64_C(124),
+      UINT64_C(125), UINT64_C(154), UINT64_C(155), UINT64_C(156)};
+  static const uint32_t word_addresses[] = {
+      GAME_STATE_ADDR, GAME_SCORE_ADDR, GAME_STREAK_ADDR, GAME_PREV_ADDR,
+      GAME_RESTART_ADDR};
+  size_t index;
+  if (image == NULL) {
+    REQUIRE(0, "determinism fixture allocation");
+    return;
+  }
+  game_image_build(image, GAME_IMAGE_SIZE);
+  whole = new_game_machine(image);
+  split = new_game_machine(image);
+  if (whole == NULL || split == NULL) {
+    REQUIRE(0, "determinism machine admission");
+    machine_destroy(whole);
+    machine_destroy(split);
+    (void)free(image);
+    return;
+  }
+  (void)memset(&seen, 0, sizeof(seen));
+  (void)memset(&split_seen, 0, sizeof(split_seen));
+  for (index = (size_t)0;
+       index < sizeof(checkpoints) / sizeof(checkpoints[0]);
+       index += (size_t)1) {
+    uint64_t target = field_tick(checkpoints[index]);
+    size_t word;
+    REQUIRE(advance_to(whole, target, &seen),
+            "determinism: whole replay reaches the checkpoint");
+    REQUIRE(advance_split_to(split, target, &split_seen),
+            "determinism: split replay reaches the checkpoint");
+    for (word = (size_t)0;
+         word < sizeof(word_addresses) / sizeof(word_addresses[0]);
+         word += (size_t)1) {
+      REQUIRE(read_value(whole, word_addresses[word]) ==
+                  read_value(split, word_addresses[word]),
+              "determinism: inspected words match at every checkpoint");
+    }
+    if (checkpoints[index] == UINT64_C(39) ||
+        checkpoints[index] == UINT64_C(124)) {
+      REQUIRE(machine_set_logical_a(whole, 1) == MACHINE_STATUS_OK &&
+                  machine_set_logical_a(split, 1) == MACHINE_STATUS_OK,
+              "determinism: press is pending on both machines");
+    }
+    if (checkpoints[index] == UINT64_C(41) ||
+        checkpoints[index] == UINT64_C(155)) {
+      REQUIRE(machine_set_logical_a(whole, 0) == MACHINE_STATUS_OK &&
+                  machine_set_logical_a(split, 0) == MACHINE_STATUS_OK,
+              "determinism: release is pending on both machines");
+    }
+  }
+  REQUIRE(same_observations(&seen, &split_seen),
+          "determinism: whole and split frames and PCM match exactly");
+  REQUIRE(read_value(whole, GAME_RESTART_ADDR) == UINT32_C(1) &&
+              read_value(whole, GAME_SCORE_ADDR) == UINT32_C(0),
+          "determinism: the fixed sequence ends in a completed restart");
+  machine_destroy(whole);
+  machine_destroy(split);
+  (void)free(image);
+}
+
+static void test_mutations(void) {
+  uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
+  machine *instance;
+  if (image == NULL) {
+    REQUIRE(0, "mutation fixture allocation");
+    return;
+  }
+
+  /* 1. No window check: a no-press run stays amber past frame 61. */
+  game_image_build(image, GAME_IMAGE_SIZE);
+  put_word(image, GAME_MUT_WINDOW_CHECK_OFFSET, GAME_MUT_WINDOW_CHECK_VALUE);
+  instance = new_game_machine(image);
+  if (instance != NULL) {
+    (void)memset(&seen, 0, sizeof(seen));
+    REQUIRE(advance_to(instance, field_tick(UINT64_C(31)), &seen) &&
+                advance_to(instance, field_tick(UINT64_C(61)), &seen),
+            "no window check: run to frame 61");
+    REQUIRE(seen.marker[60] == PROMPT_AMBER &&
+                read_word(instance, GAME_STATE_ADDR, STATE_PROMPT),
+            "no window check: the prompt stays amber past frame 61");
+    machine_destroy(instance);
+  } else {
+    REQUIRE(0, "no window check machine admission");
+  }
+
+  /* 2. No edge check: a held A re-misses after the result instead of idling. */
+  game_image_build(image, GAME_IMAGE_SIZE);
+  put_word(image, GAME_MUT_EDGE_CHECK_OFFSET, GAME_MUT_EDGE_CHECK_VALUE);
+  instance = new_game_machine(image);
+  if (instance != NULL) {
+    (void)memset(&seen, 0, sizeof(seen));
+    REQUIRE(advance_to(instance, field_tick(UINT64_C(39)), &seen) &&
+                machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK &&
+                advance_to(instance, field_tick(UINT64_C(40)), &seen) &&
+                advance_to(instance, field_tick(UINT64_C(41)), &seen) &&
+                advance_to(instance, field_tick(UINT64_C(53)), &seen) &&
+                advance_to(instance, field_tick(UINT64_C(60)), &seen),
+            "no edge check: hold A through the result");
+    REQUIRE(seen.marker[59] == MISS_RED &&
+                read_word(instance, GAME_STATE_ADDR, STATE_MISS),
+            "no edge check: a held A re-misses instead of staying idle");
+    machine_destroy(instance);
+  } else {
+    REQUIRE(0, "no edge check machine admission");
+  }
+
+  /* 3. No rearm: the packet never updates, so a held A still sees prompts. */
+  game_image_build(image, GAME_IMAGE_SIZE);
+  put_word(image, GAME_MUT_REARM_OFFSET, GAME_MUT_REARM_VALUE);
+  instance = new_game_machine(image);
+  if (instance != NULL) {
+    (void)memset(&seen, 0, sizeof(seen));
+    REQUIRE(advance_to(instance, field_tick(UINT64_C(31)), &seen),
+            "no rearm: the first prompt opens");
+    REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+            "no rearm: hold A after the first prompt");
+    REQUIRE(advance_to(instance, field_tick(UINT64_C(73)), &seen) &&
+                advance_to(instance, field_tick(UINT64_C(103)), &seen),
+            "no rearm: advance to the next prompt");
+    REQUIRE(seen.marker[102] == PROMPT_AMBER &&
+                read_word(instance, GAME_STATE_ADDR, STATE_PROMPT),
+            "no rearm: a held A still sees the prompt");
+    machine_destroy(instance);
+  } else {
+    REQUIRE(0, "no rearm machine admission");
+  }
+
+  /* 4. No restart threshold: the score is not reset and the counter stays 0. */
+  game_image_build(image, GAME_IMAGE_SIZE);
+  put_word(image, GAME_MUT_RESTART_OFFSET, GAME_MUT_RESTART_VALUE);
+  instance = new_game_machine(image);
+  if (instance != NULL) {
+    (void)memset(&seen, 0, sizeof(seen));
+    REQUIRE(advance_to(instance, field_tick(UINT64_C(39)), &seen) &&
+                machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK &&
+                advance_to(instance, field_tick(UINT64_C(40)), &seen) &&
+                advance_to(instance, field_tick(UINT64_C(41)), &seen) &&
+                machine_set_logical_a(instance, 0) == MACHINE_STATUS_OK &&
+                advance_to(instance, field_tick(UINT64_C(42)), &seen) &&
+                advance_to(instance, field_tick(UINT64_C(53)), &seen) &&
+                machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK &&
+                advance_to(instance, field_tick(UINT64_C(60)), &seen) &&
+                advance_to(instance, field_tick(UINT64_C(89)), &seen),
+            "no restart: hold through 30 latches");
+    REQUIRE(read_word(instance, GAME_RESTART_ADDR, UINT32_C(0)) &&
+                read_word(instance, GAME_SCORE_ADDR, UINT32_C(1)),
+            "no restart: the score is not reset and the counter stays 0");
+    machine_destroy(instance);
+  } else {
+    REQUIRE(0, "no restart machine admission");
+  }
+
+  /* 5. No miss cue: PCM is silent on a miss. */
+  game_image_build(image, GAME_IMAGE_SIZE);
+  put_word(image, GAME_MUT_MISS_CUE_OFFSET, GAME_MUT_MISS_CUE_VALUE);
+  instance = new_game_machine(image);
+  if (instance != NULL) {
+    (void)memset(&seen, 0, sizeof(seen));
+    REQUIRE(advance_to(instance, field_tick(UINT64_C(31)), &seen) &&
+                advance_to(instance, field_tick(UINT64_C(61)), &seen),
+            "no miss cue: run to the no-press miss");
+    REQUIRE(seen.marker[60] == MISS_RED,
+            "no miss cue: the miss state is still shown");
+    REQUIRE(silent_after(&seen, field_tick(UINT64_C(60))),
+            "no miss cue: PCM is silent on the miss");
+    machine_destroy(instance);
+  } else {
+    REQUIRE(0, "no miss cue machine admission");
+  }
+
+  /* 6. No marker colour word: the marker stays blue at the prompt. */
+  game_image_build(image, GAME_IMAGE_SIZE);
+  put_word(image, GAME_MUT_MARKER_COLOUR_OFFSET,
+            GAME_MUT_MARKER_COLOUR_VALUE);
+  instance = new_game_machine(image);
+  if (instance != NULL) {
+    (void)memset(&seen, 0, sizeof(seen));
+    REQUIRE(advance_to(instance, field_tick(UINT64_C(31)), &seen),
+            "no marker colour: advance to the prompt");
+    REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_PROMPT) &&
+                seen.marker[30] == IDLE_BLUE,
+            "no marker colour: the marker stays blue at the prompt");
+    machine_destroy(instance);
+  } else {
+    REQUIRE(0, "no marker colour machine admission");
+  }
+
+  (void)free(image);
+}
+
 static int write_fixture(const char *path) {
   uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
   FILE *file;
@@ -1075,6 +1300,8 @@ static void run_quick(void) {
   test_restart_boundary();
   test_restart_requires_prior_result();
   test_restart_in_result();
+  test_determinism();
+  test_mutations();
 }
 
 static void run_full(void) {
