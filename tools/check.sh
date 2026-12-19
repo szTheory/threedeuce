@@ -673,8 +673,8 @@ try_preview_control() {
   mkdir -p "$try_repo/tools" "$try_repo/src" "$try_repo/fixtures" \
     "$try_repo/tests" "$try_repo/third_party/libretro"
   for file in tools/check.sh src/machine.c src/machine.h \
-    src/libretro_preview.c fixtures/play_image.h fixtures/stock_image.h \
-    tests/play_witness.c \
+    src/libretro_preview.c fixtures/play_image.h fixtures/game_image.h \
+    fixtures/stock_image.h tests/play_witness.c tests/game_witness.c \
     third_party/libretro/libretro.h; do
     cp "$file" "$try_repo/$file"
   done
@@ -778,7 +778,7 @@ try_preview_control() {
     /*/.local/try/"${content##*/}") ;;
     *) try_fail 'content argument' ;;
   esac
-  "$task_dir/play_witness" --write-fixture "$task_dir/try-expected.bin"
+  "$task_dir/game_witness" --write-fixture "$task_dir/try-expected.bin"
   cmp "$task_dir/try-expected.bin" "$content" || try_fail 'exported diagnostic'
   # Intentional word splitting supplies the compiler flag list.
   # shellcheck disable=SC2086
@@ -798,7 +798,7 @@ try_preview_control() {
     chmod +x "$task_dir/$1"
   }
   try_compiler try-no-core -shared
-  try_compiler try-no-fixture tests/play_witness.c
+  try_compiler try-no-fixture tests/game_witness.c
   # Run by a relative path with a decoy in CDPATH, then through relative and
   # absolute symlinks.
   mkdir -p "$task_dir/try-decoy/tools" "$task_dir/try links"
@@ -1136,7 +1136,7 @@ deck_helper_control() {
   cp packaging/threedeuce_libretro.info "$deck_pkg/$info_name"
   # A placeholder core: this control never loads it in a frontend.
   printf 'placeholder core; no frontend loads it here\n' > "$deck_pkg/$core_name"
-  "$task_dir/play_witness" --write-fixture "$deck_pkg/$fixture_name"
+  "$task_dir/game_witness" --write-fixture "$deck_pkg/$fixture_name"
   cp docs/libretro-preview.md "$deck_pkg/INSTALL.md"
   cp tools/deck-preview.sh "$deck_pkg/threedeuce-deck.sh"
   cp packaging/es_systems.threedeuce.xml "$deck_pkg/es_systems.threedeuce.xml"
@@ -1423,10 +1423,12 @@ case "$mode" in
     ;;
   --try-check)
     compile_play
+    compile_game
     try_preview_control
     ;;
   --deck-check)
     compile_play
+    compile_game
     deck_helper_control
     ;;
   --write-play-fixture)
