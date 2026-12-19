@@ -50,10 +50,10 @@ worker_build() {
   # Intentional word splitting supplies the fixed compiler flag list.
   # shellcheck disable=SC2086
   gcc $strict_flags -O2 "$source_root/src/machine.c" \
-    "$source_root/tests/play_witness.c" -o "$build_dir/play_witness"
-  "$build_dir/play_witness" --write-fixture "$build_dir/$fixture_name"
+    "$source_root/tests/game_witness.c" -o "$build_dir/game_witness"
+  "$build_dir/game_witness" --write-fixture "$build_dir/$fixture_name"
   actual_fixture_sha=$(sha256sum "$build_dir/$fixture_name" | awk '{print $1}')
-  [ "$actual_fixture_sha" = 8ced648b2c86cabd4af36274044173815cf0843514684ad4cbeaf08a0ac35ca9 ] ||
+  [ "$actual_fixture_sha" = 2ec3ec563690fbacf934e10efb44a501571011262077d35111fefd68c4a679d2 ] ||
     fail "Authored fixture digest mismatch"
 
   cp "$build_dir/$core_name" "$stage_dir/$core_name"
@@ -222,7 +222,7 @@ PY
     "$extract_dir/INSTALL.md" || fail "Header source provenance is missing"
   grep -Fq 'bd3398d29c3763d18617087020ff56b5450a48a63123403a4b674f8e79947acb' \
     "$extract_dir/INSTALL.md" || fail "Header digest provenance is missing"
-  grep -Fq '8ced648b2c86cabd4af36274044173815cf0843514684ad4cbeaf08a0ac35ca9' \
+  grep -Fq '2ec3ec563690fbacf934e10efb44a501571011262077d35111fefd68c4a679d2' \
     "$extract_dir/INSTALL.md" || fail "Fixture provenance is missing"
   grep -Fq '<core-dir>' "$extract_dir/INSTALL.md" &&
     grep -Fq '<roms-dir>' "$extract_dir/INSTALL.md" &&
@@ -1253,7 +1253,7 @@ receipt = {
         "video_vsync off; native host headroom, not Deck pacing"),
     "observed_play": "none; the run is a bounded startup under virtual X and no person observed it",
     "deck_observation": "not claimed by this receipt; the owner's Deck pass is recorded separately and is not agent evidence",
-    "guest_milestone": "actual RetroArch startup; adapter verified the authored 32x1 blue marker and black neighbors at machine tick 208542 before its completed video refresh",
+    "guest_milestone": "actual RetroArch startup; adapter verified the authored game's frame-1 blue marker at (160,120), black background and zero score and streak at machine tick 208542 before its completed video refresh",
     "checks": {
         "installed_abi": "pass",
         "guest_startup_pixels": "pass",
@@ -1527,6 +1527,7 @@ PY
     git archive HEAD | tar -x -C "$source_dir"
     for relative_path in src/machine.c src/machine.h src/libretro_preview.c \
       fixtures/play_image.h fixtures/stock_image.h tests/play_witness.c \
+      fixtures/game_image.h tests/game_witness.c \
       third_party/libretro/libretro.h \
       packaging/threedeuce_libretro.info docs/libretro-preview.md \
       tools/deck-preview.sh packaging/es_systems.threedeuce.xml \
