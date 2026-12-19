@@ -110,6 +110,9 @@ static char captured_logs[8192];
 static size_t captured_logs_length;
 
 static size_t log_count(const char *needle);
+static void clear_logs(void);
+static void keep_frame(void);
+static int frame_is_kept(void);
 static int audio_is_silent_from(size_t start);
 static int audio_is_silent_range(size_t start, size_t end);
 static int pcm_is_cue(size_t start_index, size_t first_half_period,
@@ -420,6 +423,7 @@ static int game_pixel_is(size_t frame_number, size_t x, size_t y,
 }
 
 /* rows is five top-to-bottom 3-character rows; '1' is the lit colour. */
+static const char GLYPH_ZERO[] = "111101101101111";
 static const char GLYPH_ONE[] = "010110010010111";
 
 static int game_glyph_is(size_t frame_number, size_t x, const char *rows,
@@ -673,6 +677,282 @@ static void check_game_hit(const char *fixture_path) {
   api.unload_game();
 }
 
+static void check_game_early_miss(const char *fixture_path) {
+  size_t frame_number;
+  size_t cue_start;
+  int amber_seen = 0;
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for the early miss frame");
+    return;
+  }
+  start_game_fields((size_t)43, 30, 32);
+  REQUIRE(game_pixel_is((size_t)30, (size_t)160, (size_t)120,
+                        UINT32_C(0xFF4080FF)),
+          "frame 30 is still idle blue before the early press");
+  REQUIRE(game_pixel_is((size_t)31, (size_t)160, (size_t)120,
+                        UINT32_C(0xFFFF3030)),
+          "frame 31 is miss red on the early press");
+  for (frame_number = (size_t)1; frame_number <= seen.frames;
+       frame_number += (size_t)1) {
+    if (game_pixel_is(frame_number, (size_t)160, (size_t)120,
+                      UINT32_C(0xFFFFB000))) {
+      amber_seen = 1;
+    }
+  }
+  REQUIRE(!amber_seen, "an early press never shows an amber frame");
+  REQUIRE(game_glyph_is((size_t)31, (size_t)28, GLYPH_ZERO,
+                        UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "frame 31 score still renders the digit 0");
+  REQUIRE(game_glyph_is((size_t)31, (size_t)300, GLYPH_ZERO,
+                        UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "frame 31 streak renders the digit 0");
+  cue_start = seen.frame_audio_totals[30];
+  REQUIRE(audio_is_silent_range((size_t)0, cue_start),
+          "every sample before the early miss cue is zero");
+  REQUIRE(pcm_is_cue(cue_start, (size_t)50, (size_t)100),
+          "the early miss cue is 4000 descending pairs with silence after it");
+  api.unload_game();
+}
+
+static void check_game_no_press_miss(const char *fixture_path) {
+  size_t cue_start;
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for the no-press miss frame");
+    return;
+  }
+  start_game_fields((size_t)73, 0, 0);
+  REQUIRE(game_pixel_is((size_t)60, (size_t)160, (size_t)120,
+                        UINT32_C(0xFFFFB000)),
+          "frame 60 is the last prompt frame");
+  REQUIRE(game_pixel_is((size_t)61, (size_t)160, (size_t)120,
+                        UINT32_C(0xFFFF3030)),
+          "frame 61 is miss red when the window expires");
+  REQUIRE(game_glyph_is((size_t)61, (size_t)28, GLYPH_ZERO,
+                        UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "frame 61 score still renders the digit 0");
+  REQUIRE(game_glyph_is((size_t)61, (size_t)300, GLYPH_ZERO,
+                        UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "frame 61 streak renders the digit 0");
+  REQUIRE(game_pixel_is((size_t)73, (size_t)160, (size_t)120,
+                        UINT32_C(0xFF4080FF)),
+          "frame 73 is idle blue again");
+  cue_start = seen.frame_audio_totals[60];
+  REQUIRE(audio_is_silent_range((size_t)0, cue_start),
+          "every sample before the no-press miss cue is zero");
+  REQUIRE(pcm_is_cue(cue_start, (size_t)50, (size_t)100),
+          "the no-press miss cue is 4000 descending pairs with silence after "
+          "it");
+  api.unload_game();
+}
+
+static void check_game_held(const char *fixture_path) {
+  size_t frame_number;
+  size_t cue_start;
+  size_t green_frames = (size_t)0;
+  size_t first_green = (size_t)0;
+  size_t last_green = (size_t)0;
+  int prompt_before_100 = 0;
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for the held button");
+    return;
+  }
+  start_game_fields((size_t)100, 40, 70);
+  REQUIRE(game_pixel_is((size_t)40, (size_t)160, (size_t)120,
+                        UINT32_C(0xFFFFB000)),
+          "frame 40 is the prompt before the held press");
+  REQUIRE(game_pixel_is((size_t)41, (size_t)160, (size_t)120,
+                        UINT32_C(0xFF00E060)),
+          "the held press scores at frame 41");
+  REQUIRE(game_glyph_is((size_t)41, (size_t)28, GLYPH_ONE,
+                        UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)) &&
+              game_glyph_is((size_t)41, (size_t)300, GLYPH_ONE,
+                            UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "the held press shows score 1 and streak 1");
+  REQUIRE(game_pixel_is((size_t)52, (size_t)160, (size_t)120,
+                        UINT32_C(0xFF00E060)),
+          "frame 52 is the last hit frame");
+  REQUIRE(game_pixel_is((size_t)53, (size_t)160, (size_t)120,
+                        UINT32_C(0xFF4080FF)),
+          "frame 53 is idle blue while A stays held");
+  for (frame_number = (size_t)1; frame_number <= (size_t)99;
+       frame_number += (size_t)1) {
+    if (game_pixel_is(frame_number, (size_t)160, (size_t)120,
+                      UINT32_C(0xFF00E060))) {
+      green_frames += (size_t)1;
+      if (first_green == (size_t)0) {
+        first_green = frame_number;
+      }
+      last_green = frame_number;
+    }
+  }
+  REQUIRE(green_frames == (size_t)12 && first_green == (size_t)41 &&
+              last_green == (size_t)52,
+          "the held button produces exactly one 12-frame hit");
+  for (frame_number = (size_t)53; frame_number <= (size_t)99;
+       frame_number += (size_t)1) {
+    if (game_pixel_is(frame_number, (size_t)160, (size_t)120,
+                      UINT32_C(0xFFFFB000))) {
+      prompt_before_100 = 1;
+    }
+  }
+  REQUIRE(!prompt_before_100, "the next prompt does not open before frame 100");
+  REQUIRE(game_pixel_is((size_t)100, (size_t)160, (size_t)120,
+                        UINT32_C(0xFFFFB000)),
+          "the next prompt opens at frame 100");
+  REQUIRE(game_glyph_is((size_t)99, (size_t)28, GLYPH_ONE,
+                        UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)) &&
+              game_glyph_is((size_t)99, (size_t)300, GLYPH_ONE,
+                            UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "score and streak stay 1 while A is held");
+  cue_start = seen.frame_audio_totals[40] + (size_t)1;
+  REQUIRE(pcm_is_cue(cue_start, (size_t)25, (size_t)10),
+          "the held button plays the hit cue exactly once");
+  api.unload_game();
+}
+
+static void check_game_replacement_preserved(const char *fixture_path) {
+  size_t cue_start;
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for the refused replacement");
+    return;
+  }
+  start_game_fields((size_t)31, 0, 0);
+  REQUIRE(seen.frames == (size_t)31,
+          "the prompt session runs to frame 31");
+  REQUIRE(game_pixel_is((size_t)31, (size_t)160, (size_t)120,
+                        UINT32_C(0xFFFFB000)),
+          "frame 31 is prompt amber before the replacement");
+  keep_frame();
+  REQUIRE(load_mutated_fixture(fixture_path),
+          "a same-size modified replacement is refused");
+  REQUIRE(seen.frames == (size_t)31,
+          "the refused replacement runs no fields");
+  REQUIRE(frame_is_kept(),
+          "the refused replacement leaves the last good frame untouched");
+  continue_game_fields((size_t)10, 40, 42);
+  REQUIRE(seen.frames == (size_t)41,
+          "the running session continues from frame 31 to frame 41");
+  REQUIRE(game_pixel_is((size_t)41, (size_t)160, (size_t)120,
+                        UINT32_C(0xFF00E060)),
+          "frame 41 is hit green after the refused replacement");
+  REQUIRE(game_glyph_is((size_t)41, (size_t)28, GLYPH_ONE,
+                        UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)) &&
+              game_glyph_is((size_t)41, (size_t)300, GLYPH_ONE,
+                            UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "the continued session shows score 1 and streak 1");
+  /* The cue is 5.44 fields long, so the session runs through the result
+     frame before the whole cue can be observed. */
+  continue_game_fields((size_t)12, 0, 0);
+  REQUIRE(seen.frames == (size_t)53,
+          "the continued session reaches the end of the result frame");
+  REQUIRE(game_pixel_is((size_t)53, (size_t)160, (size_t)120,
+                        UINT32_C(0xFF4080FF)),
+          "frame 53 is idle blue in the continued session");
+  cue_start = seen.frame_audio_totals[40] + (size_t)1;
+  REQUIRE(audio_is_silent_range((size_t)0, cue_start),
+          "every sample before the continued hit cue is zero");
+  REQUIRE(pcm_is_cue(cue_start, (size_t)25, (size_t)10),
+          "the hit cue plays in the continued session");
+  api.unload_game();
+}
+
+static void check_game_reset(const char *fixture_path) {
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for the reset");
+    return;
+  }
+  start_game_fields((size_t)41, 40, 42);
+  REQUIRE(game_pixel_is((size_t)41, (size_t)160, (size_t)120,
+                        UINT32_C(0xFF00E060)),
+          "the session reaches the hit frame before the reset");
+  REQUIRE(game_glyph_is((size_t)41, (size_t)28, GLYPH_ONE,
+                        UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "the session scores 1 before the reset");
+  clear_logs();
+  api.reset();
+  clear_observations();
+  controller_pressed = 0;
+  api.run();
+  REQUIRE(seen.frames == (size_t)1, "the reset runs one field");
+  REQUIRE(game_pixel_is((size_t)1, (size_t)160, (size_t)120,
+                        UINT32_C(0xFF4080FF)),
+          "the reset returns to frame 1 idle blue");
+  REQUIRE(game_pixel_is((size_t)1, (size_t)28, (size_t)20,
+                        UINT32_C(0xFFFFFFFF)) &&
+              game_pixel_is((size_t)1, (size_t)29, (size_t)20,
+                            UINT32_C(0xFFFFFFFF)) &&
+              game_pixel_is((size_t)1, (size_t)30, (size_t)20,
+                            UINT32_C(0xFFFFFFFF)),
+          "the reset score 0 bottom row is white at x=28..30");
+  REQUIRE(game_pixel_is((size_t)1, (size_t)300, (size_t)20,
+                        UINT32_C(0xFFFFFFFF)) &&
+              game_pixel_is((size_t)1, (size_t)301, (size_t)20,
+                            UINT32_C(0xFFFFFFFF)) &&
+              game_pixel_is((size_t)1, (size_t)302, (size_t)20,
+                            UINT32_C(0xFFFFFFFF)),
+          "the reset streak 0 bottom row is white at x=300..302");
+  REQUIRE(seen.audio_frames == (size_t)735 && audio_is_silent_from((size_t)0),
+          "the reset field carries 735 silent audio frames");
+  REQUIRE(log_count("THREEDEUCE_ADMISSION") == (size_t)0,
+          "the reset does not reload the content");
+  api.unload_game();
+}
+
+static void check_game_scalar_audio(const char *fixture_path) {
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for the scalar audio control");
+    return;
+  }
+  api.set_audio_batch(NULL);
+  api.set_audio(audio_sample);
+  start_game_fields((size_t)7, 0, 0);
+  REQUIRE(seen.batch_calls == (size_t)0,
+          "scalar audio makes no batch calls");
+  REQUIRE(seen.scalar_calls == seen.audio_frames,
+          "every scalar callback stores one stereo frame");
+  REQUIRE(seen.audio_frames == (size_t)5150,
+          "seven fields deliver their sample frames once");
+  REQUIRE(audio_is_silent_from((size_t)0), "the scalar fields are silent");
+  api.unload_game();
+  api.set_audio_batch(audio_batch);
+}
+
+static void check_game_controller_removal(const char *fixture_path) {
+  size_t run;
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for the controller removal control");
+    return;
+  }
+  clear_observations();
+  controller_pressed = 0;
+  api.set_audio_batch(audio_batch);
+  api.set_audio(audio_sample);
+  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
+  api.reset();
+  for (run = (size_t)0; run < (size_t)3; run += (size_t)1) {
+    api.run();
+  }
+  api.set_controller(0U, RETRO_DEVICE_NONE);
+  for (run = (size_t)0; run < (size_t)4; run += (size_t)1) {
+    api.run();
+  }
+  REQUIRE(seen.input_polls == 7U,
+          "controller removal keeps polling input");
+  REQUIRE(seen.input_reads == 3U,
+          "controller removal stops reading input");
+  REQUIRE(seen.frames == (size_t)7,
+          "controller removal keeps sending fields");
+  REQUIRE(game_pixel_is((size_t)7, (size_t)160, (size_t)120,
+                        UINT32_C(0xFF4080FF)),
+          "frame 7 is idle blue without a controller");
+  REQUIRE(audio_is_silent_from((size_t)0),
+          "controller removal leaves audio silent");
+  REQUIRE(seen.bad_video == 0U && seen.bad_audio == 0U,
+          "controller removal keeps the callbacks bounded");
+  api.unload_game();
+  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
+}
+
 static void check_format_refusal(const char *fixture_path) {
   uint8_t *bytes = read_fixture(fixture_path);
   struct retro_game_info game;
@@ -695,15 +975,24 @@ static void check_format_refusal(const char *fixture_path) {
 
 static void check_withheld_input_negative_control(const char *fixture_path) {
   size_t frame_number;
+  size_t cue_start;
+  int early_amber = 0;
   int hit_seen = 0;
   if (!load_fixture_path(fixture_path, 1)) {
     REQUIRE(0, "fixture admission for withheld-input negative control");
     return;
   }
-  start_game_fields((size_t)7, 0, 0);
+  start_game_fields((size_t)73, 0, 0);
   REQUIRE(game_pixel_is((size_t)1, (size_t)160, (size_t)120,
                         UINT32_C(0xFF4080FF)),
           "withheld A leaves frame 1 idle blue");
+  for (frame_number = (size_t)1; frame_number <= (size_t)30;
+       frame_number += (size_t)1) {
+    if (game_pixel_is(frame_number, (size_t)160, (size_t)120,
+                      UINT32_C(0xFFFFB000))) {
+      early_amber = 1;
+    }
+  }
   for (frame_number = (size_t)1; frame_number <= seen.frames;
        frame_number += (size_t)1) {
     if (game_pixel_is(frame_number, (size_t)160, (size_t)120,
@@ -711,8 +1000,19 @@ static void check_withheld_input_negative_control(const char *fixture_path) {
       hit_seen = 1;
     }
   }
+  REQUIRE(!early_amber, "withheld A never shows amber before frame 31");
   REQUIRE(!hit_seen, "withheld A never shows the hit colour");
-  REQUIRE(audio_is_silent_from((size_t)0), "withheld A stays silent");
+  REQUIRE(game_pixel_is((size_t)31, (size_t)160, (size_t)120,
+                        UINT32_C(0xFFFFB000)),
+          "withheld A still opens the prompt at frame 31");
+  REQUIRE(game_pixel_is((size_t)61, (size_t)160, (size_t)120,
+                        UINT32_C(0xFFFF3030)),
+          "withheld A misses at frame 61");
+  cue_start = seen.frame_audio_totals[60];
+  REQUIRE(audio_is_silent_range((size_t)0, cue_start),
+          "withheld A is silent through the prompt");
+  REQUIRE(pcm_is_cue(cue_start, (size_t)50, (size_t)100),
+          "withheld A plays only the miss cue at frame 61");
   api.unload_game();
 }
 
@@ -1151,6 +1451,13 @@ int main(int argc, char **argv) {
   check_game_admission(argv[2]);
   check_game_idle_and_prompt(argv[2]);
   check_game_hit(argv[2]);
+  check_game_early_miss(argv[2]);
+  check_game_no_press_miss(argv[2]);
+  check_game_held(argv[2]);
+  check_game_replacement_preserved(argv[2]);
+  check_game_reset(argv[2]);
+  check_game_scalar_audio(argv[2]);
+  check_game_controller_removal(argv[2]);
   check_format_refusal(argv[2]);
   check_withheld_input_negative_control(argv[2]);
   check_replay_lifecycle(argv[2]);
