@@ -8,20 +8,23 @@ The source-only witnesses run authored reset guests through the shared machine c
 tools/check.sh --boot-quick
 tools/check.sh --boot-trace-check
 tools/check.sh --play-quick
+tools/check.sh --game-quick
 tools/check.sh --sector-quick
 tools/check.sh
 tools/check.sh --write-play-fixture /tmp/threedeuce-play.bin
+tools/check.sh --write-game-fixture /tmp/threedeuce-game.bin
 tools/check.sh --write-sector-fixture /tmp/threedeuce-sector.bin
 ```
 
-The default gate runs strict C11 builds, boot/play/sector witnesses, trace smoke, static analysis, AddressSanitizer, UndefinedBehaviorSanitizer, and public-tree checks. Both fixtures are raw 524288-byte source-generated images; exports are disposable.
+The default gate runs strict C11 builds, boot/play/game/sector witnesses, trace smoke, static analysis, AddressSanitizer, UndefinedBehaviorSanitizer, and public-tree checks. The fixtures are raw 524288-byte source-generated images; exports are disposable.
 
 ## Interactive guest
 
-`fixtures/play_image.h` is an original Threedeuce reset guest. C code zero-fills a sparse big-endian word table; no assembler is needed at build/export time. No firmware or third-party guest code is included. Two exports were byte-identical:
+`fixtures/play_image.h` is an original Threedeuce reset guest. C code zero-fills a sparse big-endian word table; no assembler is needed at build/export time. No firmware or third-party guest code is included. It and `tests/play_witness.c` remain a test-only artifact: the preview no longer admits the play fixture. Two exports were byte-identical:
 
 | Fixture | Size | SHA-256 |
 | --- | ---: | --- |
+| Game guest | 524288 bytes | `2ec3ec563690fbacf934e10efb44a501571011262077d35111fefd68c4a679d2` |
 | Interactive guest | 524288 bytes | `8ced648b2c86cabd4af36274044173815cf0843514684ad4cbeaf08a0ac35ca9` |
 | Sector guest | 524288 bytes | `ef87bce0aa2700cc26d1099ab2305aea59d1fd5df853d751cb393a6228137843` |
 
@@ -38,6 +41,16 @@ The bitmap is read as line pairs: two lines share a 1280-byte row, and pixel `(x
 The guest DSP program is written through modeled N memory at `0x03301800`; a modeled CPU coefficient aperture starts at `0x03301c00`, with sample counter at `0x03301c04`. A bounded decoder extracts direct `MOVE` destination/source fields, reads EI values `0x23`/`0x22` in the guest's right-first operand order, and requires `SLEEP` before emitting to DACs `0x3fe` and `0x3ff`. The CPU aperture/counter are modeling choices; references establish the DSPP/DAC concepts but not this CPU-facing map. Each 44.1 kHz boundary restarts the bounded program as a SLEEP wake/reset approximation. Invalid/truncated programs produce silence and `MACHINE_DSP_INVALID`.
 
 Held A produces a signed 16-bit stereo 44.1 kHz callback cue. The first nonzero pair `(4096,-2048)` is at tick `417234`; after the initial opposite-polarity pair at `417518`, polarity changes in blocks of 32 DSP samples via the guest's sample-count bit-5 test. The full square-wave period is 64 samples, about 689 Hz. The cue lasts exactly 2572 sample pairs (about 58.3 ms), with the last nonzero pair at tick `1145976`; following pairs are silent while A remains held. Tests pin representative block boundaries, exact duration, and post-cue silence. They also cover idle replay, pre-latch pulse, omitted/out-of-range DMA, reset, split budgets, two isolated machines, disabled/out-of-range VDL, and a second-MOVE mutation that cannot leak partial output.
+
+## Game guest
+
+`fixtures/game_image.h` is an original reaction game. It draws a 320×240 black screen with a 32×32 marker centred at `(160,120)` (`x=144..175`, `y=104..135`). Frame 1 at tick `208542` is idle blue with score 0 at the top left and streak 0 at the top right, and it is silent. The marker has four states: idle blue, prompt amber, hit green and miss red.
+
+A press after the prompt appears scores once: the score and streak increase, the score saturating at 9999 and the streak at 99, and a 4000-pair rising cue plays. A press before the prompt, or an expired window with no press, is a miss: the streak returns to 0, the score is unchanged and a 4000-pair falling cue plays. The miss is the game's only error state and shows no text. The guest's only clocks are the machine's VCNT field parity and DSP sample counter, so no wall clock, floating point or instruction-count loop enters the game.
+
+Holding A for 30 consecutive field latches while the marker is idle restarts the game to blue with score 0, streak 0 and silence; the restart counter word `0x00001110` increments. A restart requires a completed prior result, so a hold that begins from reset is an early miss rather than a restart. There is no confirmation; the cleared score is the confirmation.
+
+`tools/check.sh --game-quick` replays a fixed input sequence on one machine advanced to each field boundary and on a second advanced in split budgets; the marker and background pixels, the score and streak fields, the state words and the PCM must match exactly at every checkpoint. Six one-word `put_word` mutations each remove one condition and produce their documented wrong outcome: no window check leaves the prompt amber past frame 61, no edge check re-misses a held A instead of idling, no rearm never updates the packet so a held A still sees prompts, no restart threshold keeps the score and leaves the counter 0, no miss cue leaves the miss silent, and no marker colour word stays blue at the prompt. The preview admits only these exact 524288 bytes; any other image is refused at load.
 
 ## Sector guest
 

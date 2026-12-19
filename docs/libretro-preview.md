@@ -35,10 +35,13 @@ For a manual local install, place `threedeuce_libretro.so` in RetroArch's Core
 Directory and `threedeuce_libretro.info` in its Core Info Directory. Set those
 in **Settings → Directory**; keep the matching filenames. Then use **Load
 Core** to select Threedeuce and **Load Content** to select
-`threedeuce-diagnostic.td3diag`. The guest displays its blue startup marker.
-Press RetroPad A to make the marker red and play a short stereo cue. The
-package contains the authored reset guest, not OEM firmware, retail games,
-saves, or external assets.
+`threedeuce-diagnostic.td3diag`. The game opens with a blue marker, score 0 at
+the top left and streak 0 at the top right. Press RetroPad A when the marker
+turns amber: a green marker is a hit, with a rising cue and a higher score and
+streak; a red marker is a miss, with a falling cue and a streak reset. Hold A
+for about half a second while the marker is blue to restart. The package
+contains the authored reaction game, not OEM firmware, retail games, saves, or
+external assets.
 
 The core can take exactly a 1 MiB image only when the owner sets a separate
 local stock option that this package neither contains nor enables; the package
@@ -92,7 +95,7 @@ not exercised by this install.
 | Component | Provenance | License and rights |
 | --- | --- | --- |
 | `libretro.h` used to build the core | RetroArch commit `69a4f0ea1e8aaf442ae4858f2e7f2b31a1776576`; SHA-256 `bd3398d29c3763d18617087020ff56b5450a48a63123403a4b674f8e79947acb` | The upstream header's MIT-style notice below applies to this header only. |
-| `threedeuce-diagnostic.td3diag` | Generated from this repository's original `fixtures/play_image.h` (source-checkout context; neither the fixture header nor the generator script is in this package) by the source checkout's `tools/check.sh --write-play-fixture`; SHA-256 `8ced648b2c86cabd4af36274044173815cf0843514684ad4cbeaf08a0ac35ca9` | Authored Threedeuce reset guest; contains no OEM firmware, retail software, or third-party guest assets. |
+| `threedeuce-diagnostic.td3diag` | Generated from this repository's original `fixtures/game_image.h` (source-checkout context; neither the fixture header nor the generator script is in this package) by the source checkout's `tools/check.sh --write-game-fixture`; SHA-256 `2ec3ec563690fbacf934e10efb44a501571011262077d35111fefd68c4a679d2` | Authored Threedeuce reaction game; contains no OEM firmware, retail software, or third-party guest assets. |
 | Core adapter, core info, and install notes | This repository | Threedeuce project source. The package is a local preview artifact, not a public release. |
 
 The diagnostic is an original test program created for Threedeuce. Its known
