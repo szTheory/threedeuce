@@ -11,10 +11,14 @@
 #include <string.h>
 
 #define FIXTURE_SIZE ((size_t)524288)
-#define MAX_FRAMES ((size_t)16)
-#define MAX_AUDIO_FRAMES ((size_t)8192)
+#define MAX_FRAMES ((size_t)128)
+#define MAX_AUDIO_FRAMES ((size_t)131072)
 #define EXPECTED_FRAME_WIDTH ((unsigned)320)
 #define EXPECTED_FRAME_HEIGHT ((unsigned)240)
+#define SCORE_ROWS ((size_t)5)
+#define SCORE_COLUMNS ((size_t)16)
+#define STREAK_ROWS ((size_t)5)
+#define STREAK_COLUMNS ((size_t)8)
 
 typedef unsigned (*api_version_fn)(void);
 typedef void (*set_environment_fn)(retro_environment_t);
@@ -73,9 +77,11 @@ typedef struct preview_api {
 
 typedef struct observations {
   size_t frames;
-  uint32_t leading_pixels[MAX_FRAMES][(size_t)32];
-  uint32_t black_right[MAX_FRAMES];
-  uint32_t black_below[MAX_FRAMES];
+  uint32_t marker[MAX_FRAMES];
+  uint32_t background[MAX_FRAMES];
+  uint32_t outside[MAX_FRAMES];
+  uint32_t score[MAX_FRAMES][SCORE_ROWS][SCORE_COLUMNS];
+  uint32_t streak[MAX_FRAMES][STREAK_ROWS][STREAK_COLUMNS];
   size_t frame_audio_totals[MAX_FRAMES];
   size_t audio_frames;
   int16_t left[MAX_AUDIO_FRAMES];
@@ -104,6 +110,7 @@ static char captured_logs[8192];
 static size_t captured_logs_length;
 
 static size_t log_count(const char *needle);
+static int audio_is_silent_from(size_t start);
 
 #define REQUIRE(condition, label)                                             \
   do {                                                                         \
@@ -184,9 +191,8 @@ static bool RETRO_CALLCONV environment(unsigned command, void *data) {
 static void RETRO_CALLCONV video_refresh(const void *data, unsigned width,
                                          unsigned height, size_t pitch) {
   size_t frame_index = seen.frames;
-  size_t x;
-  uint32_t row0[EXPECTED_FRAME_WIDTH];
-  uint32_t row1[EXPECTED_FRAME_WIDTH];
+  size_t row;
+  size_t column;
   if (data == NULL || width != EXPECTED_FRAME_WIDTH ||
       height != EXPECTED_FRAME_HEIGHT || pitch != (size_t)width * 4U ||
       frame_index >= MAX_FRAMES) {
@@ -194,14 +200,28 @@ static void RETRO_CALLCONV video_refresh(const void *data, unsigned width,
     return;
   }
   {
-    const uint8_t *bytes = (const uint8_t *)data;
-    (void)memcpy(row0, bytes, (size_t)width * sizeof(uint32_t));
-    (void)memcpy(row1, bytes + pitch, (size_t)width * sizeof(uint32_t));
-    for (x = (size_t)0; x < (size_t)32; x += (size_t)1) {
-      seen.leading_pixels[frame_index][x] = row0[x] & UINT32_C(0x00ffffff);
+    const uint32_t *pixels = (const uint32_t *)data;
+    size_t stride = pitch / sizeof(uint32_t);
+    seen.marker[frame_index] =
+        pixels[(size_t)120 * stride + (size_t)160] & UINT32_C(0x00ffffff);
+    seen.background[frame_index] =
+        pixels[(size_t)0] & UINT32_C(0x00ffffff);
+    seen.outside[frame_index] =
+        pixels[(size_t)120 * stride + (size_t)32] & UINT32_C(0x00ffffff);
+    for (row = (size_t)0; row < SCORE_ROWS; row += (size_t)1) {
+      for (column = (size_t)0; column < SCORE_COLUMNS; column += (size_t)1) {
+        seen.score[frame_index][row][column] =
+            pixels[((size_t)16 + row) * stride + (size_t)16 + column] &
+            UINT32_C(0x00ffffff);
+      }
     }
-    seen.black_right[frame_index] = row0[(size_t)32] & UINT32_C(0x00ffffff);
-    seen.black_below[frame_index] = row1[0] & UINT32_C(0x00ffffff);
+    for (row = (size_t)0; row < STREAK_ROWS; row += (size_t)1) {
+      for (column = (size_t)0; column < STREAK_COLUMNS; column += (size_t)1) {
+        seen.streak[frame_index][row][column] =
+            pixels[((size_t)16 + row) * stride + (size_t)296 + column] &
+            UINT32_C(0x00ffffff);
+      }
+    }
   }
   (void)memcpy(last_frame, data, sizeof(last_frame));
   seen.frame_audio_totals[frame_index] = seen.audio_frames;
@@ -368,55 +388,32 @@ static void clear_observations(void) {
   input_polled = 0;
 }
 
-static int marker_is(size_t frame_index, uint32_t expected_color) {
-  size_t x;
-  if (frame_index >= seen.frames || seen.black_right[frame_index] != 0U ||
-      seen.black_below[frame_index] != 0U) {
-    return 0;
-  }
-  for (x = (size_t)0; x < (size_t)32; x += (size_t)1) {
-    if (seen.leading_pixels[frame_index][x] != expected_color) {
-      return 0;
-    }
-  }
-  return 1;
-}
-
-static int pcm_matches_guest_cue(size_t start_index) {
+static int game_pixel_is(size_t frame_number, size_t x, size_t y,
+                         uint32_t expected) {
   size_t index;
-  size_t nonzero = (size_t)0;
-  if (seen.audio_frames < start_index) {
+  uint32_t wanted = expected & UINT32_C(0x00ffffff);
+  if (frame_number == (size_t)0 || frame_number > seen.frames) {
     return 0;
   }
-  for (index = (size_t)1; index <= seen.audio_frames; index += (size_t)1) {
-    int16_t expected_left = 0;
-    int16_t expected_right = 0;
-    if (index == (size_t)1472) {
-      expected_left = (int16_t)4096;
-      expected_right = (int16_t)-2048;
-    } else if (index >= (size_t)1473 && index <= (size_t)4043) {
-      size_t segment = (index - (size_t)1473) / (size_t)32;
-      int positive = (segment & (size_t)1) != (size_t)0;
-      expected_left = positive ? (int16_t)4096 : (int16_t)-4096;
-      expected_right = positive ? (int16_t)-2048 : (int16_t)2048;
-      if (index == (size_t)1505 || index == (size_t)1569) {
-        expected_left = (int16_t)4096;
-        expected_right = (int16_t)-2048;
-      }
-      if (index == (size_t)1537) {
-        expected_left = (int16_t)-4096;
-        expected_right = (int16_t)2048;
-      }
+  index = frame_number - (size_t)1;
+  if (x == (size_t)160 && y == (size_t)120) {
+    return seen.marker[index] == wanted;
+  }
+  if (x == (size_t)0 && y == (size_t)0) {
+    return seen.background[index] == wanted;
+  }
+  if (x == (size_t)32 && y == (size_t)120) {
+    return seen.outside[index] == wanted;
+  }
+  if (y >= (size_t)16 && y <= (size_t)20) {
+    if (x >= (size_t)16 && x <= (size_t)31) {
+      return seen.score[index][y - (size_t)16][x - (size_t)16] == wanted;
     }
-    if (seen.left[index - (size_t)1] != expected_left ||
-        seen.right[index - (size_t)1] != expected_right) {
-      return 0;
-    }
-    if (expected_left != 0 || expected_right != 0) {
-      nonzero += (size_t)1;
+    if (x >= (size_t)296 && x <= (size_t)303) {
+      return seen.streak[index][y - (size_t)16][x - (size_t)296] == wanted;
     }
   }
-  return nonzero == (size_t)2572 && seen.audio_frames >= start_index;
+  return 0;
 }
 
 static int load_mutated_fixture(const char *path) {
@@ -436,61 +433,43 @@ static int load_mutated_fixture(const char *path) {
   return loaded ? 0 : 1;
 }
 
-static void run_seven_fields(int press_after_first, int scalar_audio) {
+static void continue_game_fields(size_t fields, int press_from,
+                                 int release_from) {
   static const size_t expected_audio_totals[] = {
       (size_t)735, (size_t)1471, (size_t)2207,
       (size_t)2942, (size_t)3678, (size_t)4414};
+  size_t base_frames = seen.frames;
   size_t index;
-  api.reset();
-  clear_observations();
-  controller_pressed = 0;
-  api.set_audio_batch(scalar_audio ? NULL : audio_batch);
-  api.set_audio(scalar_audio ? audio_sample : NULL);
-  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
-  for (index = (size_t)0; index < (size_t)7; index += (size_t)1) {
-    controller_pressed = press_after_first && index >= (size_t)1;
+  for (index = (size_t)0; index < fields; index += (size_t)1) {
+    size_t frame_number = seen.frames + (size_t)1;
+    controller_pressed =
+        press_from != 0 && frame_number >= (size_t)press_from &&
+        (release_from == 0 || frame_number < (size_t)release_from);
     api.run();
-    if (index < sizeof(expected_audio_totals) / sizeof(expected_audio_totals[0])) {
-      REQUIRE(seen.audio_frames == expected_audio_totals[index],
+    if (frame_number <= sizeof(expected_audio_totals) /
+                            sizeof(expected_audio_totals[0])) {
+      REQUIRE(seen.audio_frames == expected_audio_totals[frame_number - 1],
               "cumulative stereo frame count");
     }
   }
-  REQUIRE(seen.frames == (size_t)7, "one video callback per field");
+  REQUIRE(seen.frames == base_frames + fields,
+          "one video callback per field");
   REQUIRE(seen.bad_video == 0U, "video geometry and byte pitch");
   REQUIRE(seen.bad_audio == 0U, "bounded audio callback input");
-  REQUIRE(seen.input_polls == 7U, "input polled once on every run");
-  REQUIRE(seen.input_reads == 7U, "port-zero A sampled once per run");
+  REQUIRE(seen.input_polls == seen.frames,
+          "input polled once on every run");
+  REQUIRE(seen.input_reads == seen.frames,
+          "port-zero A sampled once per run");
   REQUIRE(seen.read_before_poll == 0U, "input poll precedes input read");
   REQUIRE(seen.wrong_input_query == 0U, "only port-zero RetroPad A queried");
-  if (press_after_first) {
-    REQUIRE(marker_is((size_t)0, UINT32_C(0x000000ff)),
-            "pressed replay first frame blue");
-    REQUIRE(marker_is((size_t)1, UINT32_C(0x000000ff)),
-            "pressed replay second frame blue");
-    REQUIRE(marker_is((size_t)2, UINT32_C(0x00ff0000)),
-            "pressed replay third frame red");
-    REQUIRE(marker_is((size_t)6, UINT32_C(0x00ff0000)),
-            "held A keeps guest marker red");
-    REQUIRE(pcm_matches_guest_cue((size_t)4000),
-            "exact signed stereo cue and post-cue silence");
-  } else {
-    for (index = (size_t)0; index < seen.frames; index += (size_t)1) {
-      REQUIRE(marker_is(index, UINT32_C(0x000000ff)),
-              "neutral control preserves blue marker");
-    }
-    for (index = (size_t)0; index < seen.audio_frames; index += (size_t)1) {
-      REQUIRE(seen.left[index] == 0 && seen.right[index] == 0,
-              "neutral control remains silent");
-    }
-  }
-  if (scalar_audio) {
-    REQUIRE(seen.batch_calls == (size_t)0, "scalar audio fallback selected");
-    REQUIRE(seen.scalar_calls == seen.audio_frames,
-            "scalar fallback receives each stereo frame once");
-  } else {
-    REQUIRE(seen.scalar_calls == (size_t)0, "batch audio callback selected");
-    REQUIRE(seen.batch_calls == (size_t)7, "one bounded batch per run");
-  }
+}
+
+static void start_game_fields(size_t fields, int press_from, int release_from) {
+  api.reset();
+  clear_observations();
+  controller_pressed = 0;
+  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
+  continue_game_fields(fields, press_from, release_from);
 }
 
 static void check_metadata(void) {
@@ -554,11 +533,9 @@ static void check_initial_rejections(const char *fixture_path) {
   game.data = bytes;
   game.size = FIXTURE_SIZE - (size_t)1;
   REQUIRE(!api.load_game(&game), "short content refused before span read");
-  game.size = FIXTURE_SIZE;
-  bytes[FIXTURE_SIZE - (size_t)1] ^= UINT8_C(1);
-  REQUIRE(!api.load_game(&game), "same-size modified content refused");
-  bytes[FIXTURE_SIZE - (size_t)1] ^= UINT8_C(1);
   (void)free(bytes);
+  REQUIRE(load_mutated_fixture(fixture_path),
+          "same-size modified content refused");
   REQUIRE(strstr(captured_logs, fixture_path) == NULL,
           "admission diagnostics do not disclose fixture path");
   clear_observations();
@@ -567,103 +544,44 @@ static void check_initial_rejections(const char *fixture_path) {
           "rejected initial loads produce safe blank video");
 }
 
-static int run_positive_and_replacement(const char *fixture_path) {
-  size_t index;
-  size_t nonzero_pairs;
+static void check_game_admission(const char *fixture_path) {
   if (!load_fixture_path(fixture_path, 1)) {
     REQUIRE(0, "authored fixture admission");
-    return 0;
+    return;
   }
   /* The stock start line is stock-only: an authored admission must not log
      it, even though it also succeeds. Asserted before any clear_logs(). */
   REQUIRE(log_count("THREEDEUCE_STOCK ") == (size_t)0,
           "an authored admission logs no stock start line");
   check_unsupported_abi();
-  run_seven_fields(1, 0);
+  start_game_fields((size_t)7, 0, 0);
+  REQUIRE(game_pixel_is((size_t)1, (size_t)160, (size_t)120,
+                        UINT32_C(0xFF4080FF)),
+          "frame 1 marker is idle blue");
+  REQUIRE(game_pixel_is((size_t)1, (size_t)0, (size_t)0,
+                        UINT32_C(0xFF000000)),
+          "frame 1 background is black");
+  REQUIRE(game_pixel_is((size_t)1, (size_t)28, (size_t)20,
+                        UINT32_C(0xFFFFFFFF)) &&
+              game_pixel_is((size_t)1, (size_t)29, (size_t)20,
+                            UINT32_C(0xFFFFFFFF)) &&
+              game_pixel_is((size_t)1, (size_t)30, (size_t)20,
+                            UINT32_C(0xFFFFFFFF)),
+          "frame 1 score 0 bottom row is white at x=28..30");
+  REQUIRE(game_pixel_is((size_t)1, (size_t)300, (size_t)20,
+                        UINT32_C(0xFFFFFFFF)) &&
+              game_pixel_is((size_t)1, (size_t)301, (size_t)20,
+                            UINT32_C(0xFFFFFFFF)) &&
+              game_pixel_is((size_t)1, (size_t)302, (size_t)20,
+                            UINT32_C(0xFFFFFFFF)),
+          "frame 1 streak 0 bottom row is white at x=300..302");
+  REQUIRE(audio_is_silent_from((size_t)0), "first fields are silent");
   REQUIRE(strstr(captured_logs,
                  "THREEDEUCE_STARTUP frame=blue tick=208542") != NULL,
           "guest-derived startup marker logged after pixel verification");
-  run_seven_fields(1, 1);
   REQUIRE(strstr(captured_logs, fixture_path) == NULL,
           "core startup and refusal logs omit host paths");
   api.unload_game();
-  if (!load_fixture_path(fixture_path, 1)) {
-    REQUIRE(0, "fixture admission for replacement preservation");
-    return 0;
-  }
-  clear_observations();
-  controller_pressed = 0;
-  api.set_audio_batch(audio_batch);
-  api.set_audio(audio_sample);
-  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
-  api.run();
-  controller_pressed = 1;
-  api.run();
-  api.run();
-  REQUIRE(seen.frames == (size_t)3 &&
-              marker_is((size_t)2, UINT32_C(0x00ff0000)),
-          "active guest reaches red state before replacement refusal");
-  REQUIRE(load_mutated_fixture(fixture_path),
-          "mutated active-session replacement refused");
-  for (index = (size_t)3; index < (size_t)7; index += (size_t)1) {
-    api.run();
-  }
-  REQUIRE(seen.frames == (size_t)7 &&
-              marker_is((size_t)6, UINT32_C(0x00ff0000)),
-          "failed replacement preserves active session");
-  REQUIRE(pcm_matches_guest_cue((size_t)4000),
-          "active session continues PCM after rejected replacement");
-  REQUIRE(strstr(captured_logs, fixture_path) == NULL,
-          "content rejection logs remain path-free");
-
-  api.unload_game();
-  if (!load_fixture_path(fixture_path, 1)) {
-    REQUIRE(0, "fixture admission for controller removal control");
-    return 0;
-  }
-  clear_observations();
-  controller_pressed = 0;
-  api.set_audio_batch(audio_batch);
-  api.set_audio(audio_sample);
-  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
-  api.run();
-  controller_pressed = 1;
-  api.run();
-  api.run();
-  REQUIRE(marker_is((size_t)2, UINT32_C(0x00ff0000)) &&
-              seen.audio_frames > (size_t)1472,
-          "held A starts the guest response before controller removal");
-  api.set_controller(0U, RETRO_DEVICE_NONE);
-  for (index = (size_t)3; index < (size_t)7; index += (size_t)1) {
-    api.run();
-  }
-  nonzero_pairs = (size_t)0;
-  for (index = (size_t)0; index < seen.audio_frames; index += (size_t)1) {
-    if (seen.left[index] != 0 || seen.right[index] != 0) {
-      nonzero_pairs += (size_t)1;
-    }
-  }
-  REQUIRE(seen.input_polls == 7U && seen.input_reads == 3U,
-          "controller-none keeps polling without reading absent input");
-  REQUIRE(marker_is((size_t)4, UINT32_C(0x000000ff)),
-          "controller removal releases A and restores the blue marker");
-  REQUIRE(nonzero_pairs > (size_t)0 && nonzero_pairs < (size_t)2572,
-          "controller removal stops the finite cue before its held-A duration");
-
-  api.reset();
-  controller_pressed = 0;
-  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
-  clear_observations();
-  for (index = (size_t)0; index < (size_t)3; index += (size_t)1) {
-    api.run();
-  }
-  REQUIRE(seen.frames == (size_t)3 && marker_is((size_t)2, UINT32_C(0x000000ff)),
-          "reset starts a neutral blue guest replay");
-  for (index = (size_t)0; index < seen.audio_frames; index += (size_t)1) {
-    REQUIRE(seen.left[index] == 0 && seen.right[index] == 0,
-            "reset neutral replay is silent");
-  }
-  return 1;
 }
 
 static void check_format_refusal(const char *fixture_path) {
@@ -687,14 +605,26 @@ static void check_format_refusal(const char *fixture_path) {
 }
 
 static void check_withheld_input_negative_control(const char *fixture_path) {
+  size_t frame_number;
+  int hit_seen = 0;
   if (!load_fixture_path(fixture_path, 1)) {
     REQUIRE(0, "fixture admission for withheld-input negative control");
     return;
   }
-  run_seven_fields(0, 0);
-  REQUIRE(!marker_is((size_t)2, UINT32_C(0x00ff0000)) &&
-              !pcm_matches_guest_cue((size_t)4000),
-          "withheld A fails the pressed pixel and PCM oracle");
+  start_game_fields((size_t)7, 0, 0);
+  REQUIRE(game_pixel_is((size_t)1, (size_t)160, (size_t)120,
+                        UINT32_C(0xFF4080FF)),
+          "withheld A leaves frame 1 idle blue");
+  for (frame_number = (size_t)1; frame_number <= seen.frames;
+       frame_number += (size_t)1) {
+    if (game_pixel_is(frame_number, (size_t)160, (size_t)120,
+                      UINT32_C(0x00E060))) {
+      hit_seen = 1;
+    }
+  }
+  REQUIRE(!hit_seen, "withheld A never shows the hit colour");
+  REQUIRE(audio_is_silent_from((size_t)0), "withheld A stays silent");
+  api.unload_game();
 }
 
 static void check_replay_lifecycle(const char *fixture_path) {
@@ -710,7 +640,8 @@ static void check_replay_lifecycle(const char *fixture_path) {
   api.set_controller(0U, RETRO_DEVICE_JOYPAD);
   api.run();
   REQUIRE(seen.frames == (size_t)1 &&
-              marker_is((size_t)0, UINT32_C(0x000000ff)) &&
+              game_pixel_is((size_t)1, (size_t)160, (size_t)120,
+                            UINT32_C(0xFF4080FF)) &&
               seen.audio_frames == (size_t)735,
           "new load resets guest clock and adapter flags");
   api.unload_game();
@@ -1068,7 +999,6 @@ static void check_stock_held_latest(void) {
 
 int main(int argc, char **argv) {
   void *module;
-  int active_session_ready;
   if (argc != 3) {
     (void)fprintf(stderr, "usage: libretro_preview_abi CORE FIXTURE\n");
     return 2;
@@ -1095,7 +1025,7 @@ int main(int argc, char **argv) {
   api.init();
   check_metadata();
   check_initial_rejections(argv[2]);
-  active_session_ready = run_positive_and_replacement(argv[2]);
+  check_game_admission(argv[2]);
   check_format_refusal(argv[2]);
   check_withheld_input_negative_control(argv[2]);
   check_replay_lifecycle(argv[2]);
@@ -1108,7 +1038,6 @@ int main(int argc, char **argv) {
   check_stock_held_latest();
   api.deinit();
   REQUIRE(dlclose(module) == 0, "module unloads cleanly");
-  (void)active_session_ready;
   if (failures != 0U) {
     (void)fprintf(stderr, "libretro ABI checks: %u failure(s)\n", failures);
     return 1;

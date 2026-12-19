@@ -1527,7 +1527,7 @@ case "$mode" in
     "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
       -fsanitize=address,undefined tests/libretro_preview_abi.c -ldl \
       -o "$task_dir/preview-abi-sanitized"
-    "$task_dir/play_witness" --write-fixture "$task_dir/preview.td3diag"
+    "$task_dir/game_witness" --write-fixture "$task_dir/preview.td3diag"
     ASAN_OPTIONS=halt_on_error=1 \
       UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
       "$task_dir/preview-abi-sanitized" "$task_dir/preview-sanitized.so" \
