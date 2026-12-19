@@ -7,9 +7,12 @@
 
 #define GAME_IMAGE_SIZE ((size_t)524288)
 
+/* Consecutive pressed field latches required to restart from eligible IDLE. */
+#define GAME_RESTART_LATCHES UINT32_C(30)
+
 /* The authored reaction game's state words. The score and streak live in DRAM
-   so the seeded builder in the next plan can replace exactly the two startup
-   literals that hold them. */
+   so the seeded builder can replace exactly the two startup literals that hold
+   them. */
 #define GAME_STATE_OFFSET ((size_t)0x00)
 #define GAME_SCORE_OFFSET ((size_t)0x04)
 #define GAME_STREAK_OFFSET ((size_t)0x08)
@@ -128,29 +131,32 @@ static const game_fixture_word game_image_words[] = {
     {(size_t)0x194, UINT32_C(0xe2822e4e)},
     {(size_t)0x198, UINT32_C(0xe2588001)},
     {(size_t)0x19c, UINT32_C(0x1afffff8)},
-    {(size_t)0x1a0, UINT32_C(0xe59f0540)},
-    {(size_t)0x1a4, UINT32_C(0xe59f1540)},
-    {(size_t)0x1a8, UINT32_C(0xe59f2540)},
-    {(size_t)0x1ac, UINT32_C(0xe59f852c)},
-    {(size_t)0x1b0, UINT32_C(0xe5880000)},
-    {(size_t)0x1b4, UINT32_C(0xe5881004)},
-    {(size_t)0x1b8, UINT32_C(0xe5880008)},
-    {(size_t)0x1bc, UINT32_C(0xe5880500)},
-    {(size_t)0x1c0, UINT32_C(0xe5882504)},
-    {(size_t)0x1c4, UINT32_C(0xe5880508)},
-    {(size_t)0x1c8, UINT32_C(0xe5881a00)},
-    {(size_t)0x1cc, UINT32_C(0xe5881a04)},
-    {(size_t)0x1d0, UINT32_C(0xe5881a08)},
-    {(size_t)0x1d4, UINT32_C(0xe59f8508)},
-    {(size_t)0x1d8, UINT32_C(0xe5880000)},
-    {(size_t)0x1dc, UINT32_C(0xe5881004)},
-    {(size_t)0x1e0, UINT32_C(0xe5880008)},
-    {(size_t)0x1e4, UINT32_C(0xe5880500)},
-    {(size_t)0x1e8, UINT32_C(0xe5882504)},
-    {(size_t)0x1ec, UINT32_C(0xe5880508)},
-    {(size_t)0x1f0, UINT32_C(0xe5881a00)},
-    {(size_t)0x1f4, UINT32_C(0xe5881a04)},
-    {(size_t)0x1f8, UINT32_C(0xe5881a08)},
+    /* Reset HUD: render the score and streak from the state-block words so a
+       seeded image shows its seeded digits. The rest of the former fixed-zero
+       glyph block is padding; the renderers clear and redraw their fields. */
+    {(size_t)0x1a0, UINT32_C(0xe5930004)},
+    {(size_t)0x1a4, UINT32_C(0xeb0000e8)},
+    {(size_t)0x1a8, UINT32_C(0xe5930008)},
+    {(size_t)0x1ac, UINT32_C(0xeb000115)},
+    {(size_t)0x1b0, UINT32_C(0xe1a00000)},
+    {(size_t)0x1b4, UINT32_C(0xe1a00000)},
+    {(size_t)0x1b8, UINT32_C(0xe1a00000)},
+    {(size_t)0x1bc, UINT32_C(0xe1a00000)},
+    {(size_t)0x1c0, UINT32_C(0xe1a00000)},
+    {(size_t)0x1c4, UINT32_C(0xe1a00000)},
+    {(size_t)0x1c8, UINT32_C(0xe1a00000)},
+    {(size_t)0x1cc, UINT32_C(0xe1a00000)},
+    {(size_t)0x1d0, UINT32_C(0xe1a00000)},
+    {(size_t)0x1d4, UINT32_C(0xe1a00000)},
+    {(size_t)0x1d8, UINT32_C(0xe1a00000)},
+    {(size_t)0x1dc, UINT32_C(0xe1a00000)},
+    {(size_t)0x1e0, UINT32_C(0xe1a00000)},
+    {(size_t)0x1e4, UINT32_C(0xe1a00000)},
+    {(size_t)0x1e8, UINT32_C(0xe1a00000)},
+    {(size_t)0x1ec, UINT32_C(0xe1a00000)},
+    {(size_t)0x1f0, UINT32_C(0xe1a00000)},
+    {(size_t)0x1f4, UINT32_C(0xe1a00000)},
+    {(size_t)0x1f8, UINT32_C(0xe1a00000)},
     {(size_t)0x1fc, UINT32_C(0xe59f8484)},
     {(size_t)0x200, UINT32_C(0xe5846000)},
     {(size_t)0x204, UINT32_C(0xe3a01004)},
@@ -179,8 +185,10 @@ static const game_fixture_word game_image_words[] = {
     {(size_t)0x260, UINT32_C(0xe1c00002)},
     {(size_t)0x264, UINT32_C(0xe583004c)},
     {(size_t)0x268, UINT32_C(0xe583200c)},
-    {(size_t)0x26c, UINT32_C(0xe5930000)},
-    {(size_t)0x270, UINT32_C(0xe3500000)},
+    /* Restart-run bookkeeping runs before the state dispatch. The subroutine
+       leaves r0 = state and the flags for the caller's CMP r0,#0. */
+    {(size_t)0x26c, UINT32_C(0xeb000183)},
+    {(size_t)0x270, UINT32_C(0xe1a00000)},
     {(size_t)0x274, UINT32_C(0x0a000002)},
     {(size_t)0x278, UINT32_C(0xe3500001)},
     {(size_t)0x27c, UINT32_C(0x0a000019)},
@@ -563,14 +571,74 @@ static const game_fixture_word game_image_words[] = {
     {(size_t)0x860, UINT32_C(0x04210000)},
     {(size_t)0x864, UINT32_C(0x04210000)},
     {(size_t)0x868, UINT32_C(0x03000700)},
+    /* Restart-run subroutine. r1 = press edge, r2 = current pressed,
+       r3 = state block. A run starts on an eligible IDLE press edge and
+       continues over consecutive pressed latches across states; a released
+       latch clears it. The 30th consecutive pressed latch resets the game. */
+    {(size_t)0x880, UINT32_C(0xe3520000)}, /* CMP r2,#0 */
+    {(size_t)0x884, UINT32_C(0x0a000010)}, /* BEQ release */
+    {(size_t)0x888, UINT32_C(0xe3510000)}, /* CMP r1,#0 */
+    {(size_t)0x88c, UINT32_C(0x0a000008)}, /* BEQ held */
+    {(size_t)0x890, UINT32_C(0xe5930000)}, /* LDR r0,[r3] */
+    {(size_t)0x894, UINT32_C(0xe3500000)}, /* CMP r0,#0 */
+    {(size_t)0x898, UINT32_C(0x1a00002c)}, /* BNE done */
+    {(size_t)0x89c, UINT32_C(0xe5930030)}, /* LDR r0,[r3,#0x30] */
+    {(size_t)0x8a0, UINT32_C(0xe3500000)}, /* CMP r0,#0 */
+    {(size_t)0x8a4, UINT32_C(0x0a000029)}, /* BEQ done */
+    {(size_t)0x8a8, UINT32_C(0xe3a00001)}, /* MOV r0,#1 */
+    {(size_t)0x8ac, UINT32_C(0xe583002c)}, /* STR r0,[r3,#0x2c] */
+    {(size_t)0x8b0, UINT32_C(0xea000008)}, /* B check */
+    {(size_t)0x8b4, UINT32_C(0xe593002c)}, /* held: LDR r0,[r3,#0x2c] */
+    {(size_t)0x8b8, UINT32_C(0xe3500000)}, /* CMP r0,#0 */
+    {(size_t)0x8bc, UINT32_C(0x0a000023)}, /* BEQ done */
+    {(size_t)0x8c0, UINT32_C(0xe2800001)}, /* ADD r0,r0,#1 */
+    {(size_t)0x8c4, UINT32_C(0xe583002c)}, /* STR r0,[r3,#0x2c] */
+    {(size_t)0x8c8, UINT32_C(0xea000002)}, /* B check */
+    {(size_t)0x8cc, UINT32_C(0xe3a00000)}, /* release: MOV r0,#0 */
+    {(size_t)0x8d0, UINT32_C(0xe583002c)}, /* STR r0,[r3,#0x2c] */
+    {(size_t)0x8d4, UINT32_C(0xea00001d)}, /* B done */
+    {(size_t)0x8d8, UINT32_C(0xe593002c)}, /* check: LDR r0,[r3,#0x2c] */
+    {(size_t)0x8dc, UINT32_C(0xe350001e)}, /* CMP r0,#30 */
+    {(size_t)0x8e0, UINT32_C(0xba00001a)}, /* BLT done */
+    {(size_t)0x8e4, UINT32_C(0xe3a00000)}, /* MOV r0,#0 */
+    {(size_t)0x8e8, UINT32_C(0xe5830000)}, /* STR r0,[r3,#0] state */
+    {(size_t)0x8ec, UINT32_C(0xe5830004)}, /* STR r0,[r3,#4] score */
+    {(size_t)0x8f0, UINT32_C(0xe5830008)}, /* STR r0,[r3,#8] streak */
+    {(size_t)0x8f4, UINT32_C(0xe5830030)}, /* STR r0,[r3,#0x30] prior */
+    {(size_t)0x8f8, UINT32_C(0xe583002c)}, /* STR r0,[r3,#0x2c] count */
+    {(size_t)0x8fc, UINT32_C(0xe583001c)}, /* STR r0,[r3,#0x1c] window */
+    {(size_t)0x900, UINT32_C(0xe5830020)}, /* STR r0,[r3,#0x20] result */
+    {(size_t)0x904, UINT32_C(0xe5830024)}, /* STR r0,[r3,#0x24] cue sample */
+    {(size_t)0x908, UINT32_C(0xe5830028)}, /* STR r0,[r3,#0x28] cue phase */
+    {(size_t)0x90c, UINT32_C(0xe5830034)}, /* STR r0,[r3,#0x34] idle */
+    {(size_t)0x910, UINT32_C(0xe5830038)}, /* STR r0,[r3,#0x38] idle started */
+    {(size_t)0x914, UINT32_C(0xe583003c)}, /* STR r0,[r3,#0x3c] sign */
+    {(size_t)0x918, UINT32_C(0xe5830040)}, /* STR r0,[r3,#0x40] prev sample */
+    {(size_t)0x91c, UINT32_C(0xe583006c)}, /* STR r0,[r3,#0x6c] cue kind */
+    {(size_t)0x920, UINT32_C(0xe58a0000)}, /* STR r0,[r10] EI left */
+    {(size_t)0x924, UINT32_C(0xe58b0000)}, /* STR r0,[r11] EI right */
+    {(size_t)0x928, UINT32_C(0xe51f028c)}, /* LDR r0,[pc,#-0x28c] blue */
+    {(size_t)0x92c, UINT32_C(0xe5870014)}, /* STR r0,[r7,#0x14] palette 2 */
+    {(size_t)0x930, UINT32_C(0xe5930010)}, /* LDR r0,[r3,#0x10] counter */
+    {(size_t)0x934, UINT32_C(0xe2800001)}, /* ADD r0,r0,#1 */
+    {(size_t)0x938, UINT32_C(0xe5830010)}, /* STR r0,[r3,#0x10] */
+    {(size_t)0x93c, UINT32_C(0xe3a00000)}, /* MOV r0,#0 */
+    {(size_t)0x940, UINT32_C(0xebffff01)}, /* BL score renderer */
+    {(size_t)0x944, UINT32_C(0xe3a00000)}, /* MOV r0,#0 */
+    {(size_t)0x948, UINT32_C(0xebffff2e)}, /* BL streak renderer */
+    {(size_t)0x94c, UINT32_C(0xeafffeaa)}, /* B audio update */
+    {(size_t)0x950, UINT32_C(0xe5930000)}, /* done: LDR r0,[r3] */
+    {(size_t)0x954, UINT32_C(0xe3500000)}, /* CMP r0,#0 */
+    {(size_t)0x958, UINT32_C(0xe1a0f00e)}, /* MOV pc,lr */
 };
 
 /* Offsets of the two literal-pool words that carry the startup score and
-   streak. The seeded builder in the next plan overwrites exactly these. */
+   streak. The seeded builder overwrites exactly these; the guest's reset path
+   loads them into the state block and renders them. */
 #define GAME_INITIAL_SCORE_OFFSET ((size_t)0x6c8)
 #define GAME_INITIAL_STREAK_OFFSET ((size_t)0x6cc)
 
-static void game_image_build(uint8_t *out_bytes, size_t capacity) {
+static void game_image_build_core(uint8_t *out_bytes, size_t capacity) {
   size_t index;
   if (out_bytes == NULL || capacity < GAME_IMAGE_SIZE) {
     return;
@@ -586,6 +654,29 @@ static void game_image_build(uint8_t *out_bytes, size_t capacity) {
     out_bytes[offset + (size_t)2] = (uint8_t)(value >> 8U);
     out_bytes[offset + (size_t)3] = (uint8_t)value;
   }
+}
+
+/* Test-only hook: build the default guest, then replace the two startup score
+   and streak literals with the requested values. It is not a second content
+   format and is never admitted as preview content. */
+static void game_image_build_seeded(uint8_t *out_bytes, size_t capacity,
+                                    uint32_t score, uint32_t streak) {
+  if (out_bytes == NULL || capacity < GAME_IMAGE_SIZE) {
+    return;
+  }
+  game_image_build_core(out_bytes, capacity);
+  out_bytes[GAME_INITIAL_SCORE_OFFSET] = (uint8_t)(score >> 24U);
+  out_bytes[GAME_INITIAL_SCORE_OFFSET + (size_t)1] = (uint8_t)(score >> 16U);
+  out_bytes[GAME_INITIAL_SCORE_OFFSET + (size_t)2] = (uint8_t)(score >> 8U);
+  out_bytes[GAME_INITIAL_SCORE_OFFSET + (size_t)3] = (uint8_t)score;
+  out_bytes[GAME_INITIAL_STREAK_OFFSET] = (uint8_t)(streak >> 24U);
+  out_bytes[GAME_INITIAL_STREAK_OFFSET + (size_t)1] = (uint8_t)(streak >> 16U);
+  out_bytes[GAME_INITIAL_STREAK_OFFSET + (size_t)2] = (uint8_t)(streak >> 8U);
+  out_bytes[GAME_INITIAL_STREAK_OFFSET + (size_t)3] = (uint8_t)streak;
+}
+
+static void game_image_build(uint8_t *out_bytes, size_t capacity) {
+  game_image_build_seeded(out_bytes, capacity, UINT32_C(0), UINT32_C(0));
 }
 
 #endif

@@ -30,6 +30,7 @@
 #define STATE_HIT UINT32_C(2)
 #define STATE_MISS UINT32_C(3)
 
+
 typedef struct game_observations {
   size_t frames;
   uint64_t frame_ticks[GAME_MAX_FRAMES];
@@ -125,12 +126,13 @@ static int read_word(machine *instance, uint32_t address, uint32_t expected) {
          actual == expected;
 }
 
+
 static int advance_to(machine *instance, uint64_t target,
                       game_observations *observations) {
   machine_stop stop;
   uint64_t current = machine_ticks(instance);
   machine_sinks sinks = make_sinks(observations);
-  if (target < current) {
+  if (target < current || target - current >= UINT64_C(10000000)) {
     return 0;
   }
   return machine_advance_observed(instance, target - current, NULL, NULL,
@@ -305,6 +307,73 @@ static int glyph1_is(const uint32_t *field, size_t stride, size_t base) {
 
 static int glyph0_is(const uint32_t *field, size_t stride, size_t base) {
   return glyph_is(field, stride, base, "111101101101111");
+}
+
+static int glyph3_is(const uint32_t *field, size_t stride, size_t base) {
+  return glyph_is(field, stride, base, "111001111001111");
+}
+
+/* The UI-SPEC 3x5 glyph table, one 15-character row string per digit. */
+static const char *const game_glyph_rows[10] = {
+    "111101101101111", "010110010010111", "111001111100111",
+    "111001111001111", "101101111001001", "111100111001111",
+    "111100111101111", "111001010010010", "111101111101111",
+    "111101111001111"};
+
+/* Checks the exact lit pixels of a right-aligned, leading-zero-suppressed
+   field for a value that fits the field's digit capacity. Every column of the
+   full field is checked, so a shrinking digit count leaves no ghost pixels. */
+static int field_is(const uint32_t *field, size_t stride, size_t width,
+                    uint32_t value) {
+  size_t digits = (size_t)1;
+  uint32_t remaining = value;
+  size_t row;
+  size_t column;
+  while (remaining >= UINT32_C(10)) {
+    remaining /= UINT32_C(10);
+    digits += (size_t)1;
+  }
+  if (digits * (size_t)4 > width) {
+    return 0;
+  }
+  for (row = (size_t)0; row < (size_t)5; row += (size_t)1) {
+    for (column = (size_t)0; column < width; column += (size_t)1) {
+      int lit = 0;
+      size_t position;
+      for (position = (size_t)0; position < digits; position += (size_t)1) {
+        size_t start = width - (digits - position) * (size_t)4;
+        if (column >= start && column < start + (size_t)3) {
+          uint32_t divisor = UINT32_C(1);
+          uint32_t digit;
+          size_t step;
+          for (step = position + (size_t)1; step < digits; step += (size_t)1) {
+            divisor *= UINT32_C(10);
+          }
+          digit = (value / divisor) % UINT32_C(10);
+          if (game_glyph_rows[digit][row * (size_t)3 +
+                                     (column - start)] == '1') {
+            lit = 1;
+          }
+        }
+      }
+      if (field[row * stride + column] != (lit ? WHITE : BLACK)) {
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static int silent_after(const game_observations *observations,
+                        uint64_t through_tick) {
+  size_t index;
+  for (index = (size_t)0; index < observations->samples; index += (size_t)1) {
+    if (observations->sample_ticks[index] > through_tick &&
+        (observations->left[index] != 0 || observations->right[index] != 0)) {
+      return 0;
+    }
+  }
+  return 1;
 }
 
 static void test_first_frame(void) {
@@ -633,7 +702,8 @@ static void test_window_boundary(void) {
     return;
   }
   (void)memset(&seen, 0, sizeof(seen));
-  REQUIRE(advance_to(instance, field_tick(UINT64_C(59)), &seen),
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(31)), &seen) &&
+              advance_to(instance, field_tick(UINT64_C(59)), &seen),
           "advance to the frame before the last window press");
   REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
           "last-window press is pending before the frame-60 latch");
@@ -669,6 +739,310 @@ static void test_window_boundary(void) {
   (void)free(image);
 }
 
+static void test_restart(void) {
+  uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
+  machine *instance;
+  if (image == NULL) {
+    REQUIRE(0, "restart fixture allocation");
+    return;
+  }
+  game_image_build(image, GAME_IMAGE_SIZE);
+  instance = new_game_machine(image);
+  if (instance == NULL) {
+    REQUIRE(0, "restart machine admission");
+    (void)free(image);
+    return;
+  }
+  (void)memset(&seen, 0, sizeof(seen));
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(39)), &seen),
+          "restart: advance to the hit setup");
+  REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+          "restart: hit press is pending");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(40)), &seen),
+          "restart: hit press latches");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(41)), &seen),
+          "restart: hit is visible");
+  REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(1)),
+          "restart: setup scores once");
+  REQUIRE(machine_set_logical_a(instance, 0) == MACHINE_STATUS_OK,
+          "restart: release is pending");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(42)), &seen),
+          "restart: release latches");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(53)), &seen),
+          "restart: result returns to idle");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_IDLE),
+          "restart: state is idle before the hold");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(59)), &seen),
+          "restart: advance to the eligible hold");
+  REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+          "restart: hold press is pending");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(60)), &seen),
+          "restart: eligible hold starts");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(90)), &seen),
+          "restart: 30 consecutive pressed latches");
+  REQUIRE(read_word(instance, GAME_RESTART_ADDR, UINT32_C(1)),
+          "restart: counter increments");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_IDLE),
+          "restart: state returns to idle");
+  REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(0)) &&
+              read_word(instance, GAME_STREAK_ADDR, UINT32_C(0)),
+          "restart: score and streak clear");
+  REQUIRE(seen.marker[89] == IDLE_BLUE, "restart: frame is idle blue");
+  REQUIRE(field_is(&seen.score[89][0][0], GAME_SCORE_COLUMNS,
+                   GAME_SCORE_COLUMNS, UINT32_C(0)),
+          "restart: score field shows 0");
+  REQUIRE(field_is(&seen.streak[89][0][0], GAME_STREAK_COLUMNS,
+                   GAME_STREAK_COLUMNS, UINT32_C(0)),
+          "restart: streak field shows 0");
+  REQUIRE(silent_after(&seen, field_tick(UINT64_C(89))),
+          "restart: PCM is silent after the reset");
+  machine_destroy(instance);
+  (void)free(image);
+}
+
+static void test_restart_boundary(void) {
+  uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
+  machine *instance;
+  if (image == NULL) {
+    REQUIRE(0, "restart boundary fixture allocation");
+    return;
+  }
+  game_image_build(image, GAME_IMAGE_SIZE);
+  instance = new_game_machine(image);
+  if (instance == NULL) {
+    REQUIRE(0, "restart boundary machine admission");
+    (void)free(image);
+    return;
+  }
+  (void)memset(&seen, 0, sizeof(seen));
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(39)), &seen),
+          "restart boundary: advance to the hit setup");
+  REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+          "restart boundary: hit press is pending");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(40)), &seen),
+          "restart boundary: hit press latches");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(41)), &seen),
+          "restart boundary: hit is visible");
+  REQUIRE(machine_set_logical_a(instance, 0) == MACHINE_STATUS_OK,
+          "restart boundary: release is pending");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(42)), &seen),
+          "restart boundary: release latches");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(53)), &seen),
+          "restart boundary: result returns to idle");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(59)), &seen),
+          "restart boundary: advance to the eligible hold");
+  REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+          "restart boundary: hold press is pending");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(60)), &seen),
+          "restart boundary: eligible hold starts");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(89)), &seen),
+          "restart boundary: 29 consecutive pressed latches");
+  REQUIRE(read_word(instance, GAME_RESTART_ADDR, UINT32_C(0)),
+          "restart boundary: 29 latches do not restart");
+  REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(1)),
+          "restart boundary: 29 latches keep the score");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(90)), &seen),
+          "restart boundary: 30 consecutive pressed latches");
+  REQUIRE(read_word(instance, GAME_RESTART_ADDR, UINT32_C(1)),
+          "restart boundary: the 30th latch restarts");
+  REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(0)),
+          "restart boundary: the 30th latch clears the score");
+  machine_destroy(instance);
+  (void)free(image);
+}
+
+static void test_restart_requires_prior_result(void) {
+  uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
+  machine *instance;
+  if (image == NULL) {
+    REQUIRE(0, "restart prior fixture allocation");
+    return;
+  }
+  game_image_build(image, GAME_IMAGE_SIZE);
+  instance = new_game_machine(image);
+  if (instance == NULL) {
+    REQUIRE(0, "restart prior machine admission");
+    (void)free(image);
+    return;
+  }
+  (void)memset(&seen, 0, sizeof(seen));
+  REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+          "restart prior: hold press is pending from reset");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(1)), &seen),
+          "restart prior: first field latches the hold");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(2)), &seen),
+          "restart prior: early miss is visible");
+  REQUIRE(seen.marker[1] == MISS_RED,
+          "restart prior: a hold from reset starts as an early miss");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(31)), &seen),
+          "restart prior: 30 consecutive pressed latches");
+  REQUIRE(read_word(instance, GAME_RESTART_ADDR, UINT32_C(0)),
+          "restart prior: no prior result means no restart");
+  REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(0)) &&
+              read_word(instance, GAME_STREAK_ADDR, UINT32_C(0)),
+          "restart prior: score and streak stay 0");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_IDLE),
+          "restart prior: state returns to idle without a restart");
+  machine_destroy(instance);
+  (void)free(image);
+}
+
+static void test_restart_in_result(void) {
+  uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
+  machine *instance;
+  if (image == NULL) {
+    REQUIRE(0, "restart in result fixture allocation");
+    return;
+  }
+  game_image_build(image, GAME_IMAGE_SIZE);
+  instance = new_game_machine(image);
+  if (instance == NULL) {
+    REQUIRE(0, "restart in result machine admission");
+    (void)free(image);
+    return;
+  }
+  (void)memset(&seen, 0, sizeof(seen));
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(39)), &seen),
+          "restart in result: advance to the hit setup");
+  REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+          "restart in result: hit press is pending");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(40)), &seen),
+          "restart in result: hit press latches");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(41)), &seen),
+          "restart in result: hit is visible");
+  REQUIRE(machine_set_logical_a(instance, 0) == MACHINE_STATUS_OK,
+          "restart in result: release is pending");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(42)), &seen),
+          "restart in result: release latches");
+  REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+          "restart in result: hold press is pending in HIT");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(43)), &seen),
+          "restart in result: hold starts in HIT");
+  REQUIRE(read_word(instance, GAME_STATE_ADDR, STATE_HIT),
+          "restart in result: state is HIT at the hold start");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(73)), &seen),
+          "restart in result: hold through 30 latches");
+  REQUIRE(read_word(instance, GAME_RESTART_ADDR, UINT32_C(0)),
+          "restart in result: a hold started in HIT does not restart");
+  REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(1)),
+          "restart in result: the score is kept");
+  machine_destroy(instance);
+  (void)free(image);
+}
+
+static void test_digit_glyph_3(void) {
+  uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
+  machine *instance;
+  if (image == NULL) {
+    REQUIRE(0, "digit glyph fixture allocation");
+    return;
+  }
+  game_image_build(image, GAME_IMAGE_SIZE);
+  instance = new_game_machine(image);
+  if (instance == NULL) {
+    REQUIRE(0, "digit glyph machine admission");
+    (void)free(image);
+    return;
+  }
+  (void)memset(&seen, 0, sizeof(seen));
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(39)), &seen),
+          "digit glyph: advance to the first hit");
+  REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+          "digit glyph: first press is pending");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(40)), &seen) &&
+              advance_to(instance, field_tick(UINT64_C(41)), &seen),
+          "digit glyph: first hit");
+  REQUIRE(machine_set_logical_a(instance, 0) == MACHINE_STATUS_OK,
+          "digit glyph: first release is pending");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(42)), &seen) &&
+              advance_to(instance, field_tick(UINT64_C(53)), &seen),
+          "digit glyph: first result");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(91)), &seen),
+          "digit glyph: advance to the second hit");
+  REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+          "digit glyph: second press is pending");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(92)), &seen) &&
+              advance_to(instance, field_tick(UINT64_C(93)), &seen),
+          "digit glyph: second hit");
+  REQUIRE(machine_set_logical_a(instance, 0) == MACHINE_STATUS_OK,
+          "digit glyph: second release is pending");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(94)), &seen) &&
+              advance_to(instance, field_tick(UINT64_C(105)), &seen),
+          "digit glyph: second result");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(143)), &seen),
+          "digit glyph: advance to the third hit");
+  REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+          "digit glyph: third press is pending");
+  REQUIRE(advance_to(instance, field_tick(UINT64_C(144)), &seen) &&
+              advance_to(instance, field_tick(UINT64_C(145)), &seen),
+          "digit glyph: third hit");
+  REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(3)) &&
+              read_word(instance, GAME_STREAK_ADDR, UINT32_C(3)),
+          "digit glyph: score and streak reach 3");
+  REQUIRE(glyph3_is(&seen.score[144][0][0], GAME_SCORE_COLUMNS, (size_t)12) &&
+              glyph3_is(&seen.streak[144][0][0], GAME_STREAK_COLUMNS,
+                        (size_t)4),
+          "digit glyph: the 3 glyph is drawn across all five rows");
+  REQUIRE(field_is(&seen.score[144][0][0], GAME_SCORE_COLUMNS,
+                   GAME_SCORE_COLUMNS, UINT32_C(3)) &&
+              field_is(&seen.streak[144][0][0], GAME_STREAK_COLUMNS,
+                       GAME_STREAK_COLUMNS, UINT32_C(3)),
+          "digit glyph: the full fields show 3 with no ghost pixels");
+  machine_destroy(instance);
+  (void)free(image);
+}
+
+static void test_digit_counts(void) {
+  static const uint32_t values[] = {UINT32_C(9), UINT32_C(10), UINT32_C(99),
+                                    UINT32_C(100), UINT32_C(9999)};
+  uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
+  size_t index;
+  if (image == NULL) {
+    REQUIRE(0, "digit counts fixture allocation");
+    return;
+  }
+  for (index = (size_t)0; index < sizeof(values) / sizeof(values[0]);
+       index += (size_t)1) {
+    uint32_t value = values[index];
+    uint32_t streak = value > UINT32_C(99) ? UINT32_C(99) : value;
+    machine *instance;
+    game_image_build_seeded(image, GAME_IMAGE_SIZE, value, streak);
+    instance = new_game_machine(image);
+    if (instance == NULL) {
+      REQUIRE(0, "digit counts machine admission");
+      continue;
+    }
+    (void)memset(&seen, 0, sizeof(seen));
+    REQUIRE(advance_to(instance, GAME_FIRST_FIELD, &seen),
+            "digit counts: first frame");
+    REQUIRE(field_is(&seen.score[0][0][0], GAME_SCORE_COLUMNS,
+                     GAME_SCORE_COLUMNS, value),
+            "digit counts: the seeded score renders exactly");
+    REQUIRE(field_is(&seen.streak[0][0][0], GAME_STREAK_COLUMNS,
+                     GAME_STREAK_COLUMNS, streak),
+            "digit counts: the seeded streak renders exactly");
+    if (value == UINT32_C(9999)) {
+      REQUIRE(advance_to(instance, field_tick(UINT64_C(39)), &seen),
+              "digit counts: advance to the saturating hit");
+      REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+              "digit counts: saturating press is pending");
+      REQUIRE(advance_to(instance, field_tick(UINT64_C(40)), &seen) &&
+                  advance_to(instance, field_tick(UINT64_C(41)), &seen),
+              "digit counts: saturating hit");
+      REQUIRE(read_word(instance, GAME_SCORE_ADDR, UINT32_C(9999)) &&
+                  read_word(instance, GAME_STREAK_ADDR, UINT32_C(99)),
+              "digit counts: the maxima are saturated");
+      REQUIRE(field_is(&seen.score[40][0][0], GAME_SCORE_COLUMNS,
+                       GAME_SCORE_COLUMNS, UINT32_C(9999)) &&
+                  field_is(&seen.streak[40][0][0], GAME_STREAK_COLUMNS,
+                           GAME_STREAK_COLUMNS, UINT32_C(99)),
+              "digit counts: the maxima still render exactly");
+    }
+    machine_destroy(instance);
+  }
+  (void)free(image);
+}
+
 static int write_fixture(const char *path) {
   uint8_t *image = (uint8_t *)malloc(GAME_IMAGE_SIZE);
   FILE *file;
@@ -689,7 +1063,7 @@ static int write_fixture(const char *path) {
   return written == GAME_IMAGE_SIZE && close_status == 0;
 }
 
-static void run_all(void) {
+static void run_quick(void) {
   test_first_frame();
   test_prompt();
   test_in_window_hit();
@@ -697,6 +1071,16 @@ static void run_all(void) {
   test_no_press();
   test_held();
   test_window_boundary();
+  test_restart();
+  test_restart_boundary();
+  test_restart_requires_prior_result();
+  test_restart_in_result();
+}
+
+static void run_full(void) {
+  run_quick();
+  test_digit_glyph_3();
+  test_digit_counts();
 }
 
 int main(int argc, char **argv) {
@@ -704,7 +1088,7 @@ int main(int argc, char **argv) {
     return write_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (argc == 2 && strcmp(argv[1], "--quick") == 0) {
-    run_all();
+    run_quick();
     if (failures != 0U) {
       (void)fprintf(stderr, "game witness: %u assertion(s) failed\n",
                     failures);
@@ -717,7 +1101,7 @@ int main(int argc, char **argv) {
     (void)fprintf(stderr, "usage: game_witness [--quick|--write-fixture PATH]\n");
     return EXIT_FAILURE;
   }
-  run_all();
+  run_full();
   if (failures != 0U) {
     (void)fprintf(stderr, "game witness: %u assertion(s) failed\n", failures);
     return EXIT_FAILURE;
