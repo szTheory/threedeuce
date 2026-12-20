@@ -715,9 +715,10 @@ static void test_xbus_reselect_drops_response(void) {
    points from values the op array captured: STAT_VALID and the first two
    authored bytes after the identify; STAT_VALID and the third authored byte
    after the same-unit re-select; a dropped response after a different-unit
-   select; and a cleared status after the drain. A cursor reset would fail the
-   third-byte assertion, and a dropped response would fail the retention
-   assertion. */
+   select; and a cleared status after a drain whose last read is the authored
+   0xe1. A cursor reset would fail the third-byte assertion, a dropped response
+   would fail the retention assertion, and a drain that never queued would fail
+   the last-byte assertion. */
 static void check_same_unit_retains_response(const guest_op *ops, size_t count,
                                              const char *label) {
   uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
@@ -751,6 +752,10 @@ static void check_same_unit_retains_response(const guest_op *ops, size_t count,
           "a different-unit select drops the response and clears STAT_VALID");
   REQUIRE(reg_is(instance, 11U, UINT32_C(0)),
           "draining the response clears STAT_VALID");
+  /* The last drain read captured the final authored byte, so this proves the
+     second identify queued a response and every byte was drained. */
+  REQUIRE(reg_is(instance, 0U, UINT32_C(0xe1)),
+          "the second identify queued and the drain reached its last byte");
   machine_destroy(instance);
 }
 
