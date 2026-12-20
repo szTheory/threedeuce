@@ -37,15 +37,15 @@ Presence is a labelled model. Unit zero and the `0x0F`/`0x8F` special buffer are
 
 `AbortBits` at `0x03300020` latches bit 2 when the abort is entered. A zero write clears the latch and a nonzero write keeps the existing unmapped refusal.
 
-The tracer reports the first identify, the first status-valid poll read, the first status response read, the first data-abort entry and the first data-abort return, once each. The abort entry and return are keyed on the explicit exception event, never on a fetch at the vector, so an authored jump to `0x10` prints no delivery line. The identify and status lines are keyed on the authored model and carry no command or status bytes.
+The tracer reports the first identify, the first status-valid poll read, the first status response read, the first data-abort entry and the first data-abort return, once each. The abort entry and return are keyed on the explicit exception event, never on a fetch at the vector, so an authored jump to `0x10` prints no delivery line. The identify and status lines are keyed on the authored model and carry no firmware-derived command or status bytes. The command accumulator follows the machine: only an accepted command-window write appends and only a write to exactly the select register clears. When a command write precedes the aborting poll, the first poll read after the command is the refused one, so the `expansion-status` line carries `bus=abort` and no value.
 
 Raised, pending and delivered are distinct. Raised is the sticky latch that `machine_raised_interrupts` reports; pending is the `0x03400040` level, cleared by a `0x03400044` write; delivered is an actual interrupt entry, which this phase does not perform. Identify raises bit 2 and nothing delivers it here. The data abort is an exception entry, not an interrupt delivery.
 
 ## Authored controls
 
-The witness covers the `#8`, `#4` and `#0` returns, the no-written-status refusal, the shifted `MOVS pc, lr` refusal and the bank-leak return. It covers the abort entry state, a successful retry, a re-abort when the handler changes nothing, the presence overrides, an unaligned poll read, a split budget, side-effect-free inspection, block and swap no-commit, and a terminal fetch from the poll window. It also covers the identify, status-valid, status-read, cursor, rollback, post-drain, eighth-byte and unchanged `0x10` READ controls.
+The witness covers the `#8`, `#4` and `#0` returns, the no-written-status refusal, the shifted `MOVS pc, lr` refusal and the bank-leak return. It covers the abort entry state, a successful retry, a byte-width poll abort and retry, a re-abort when the handler changes nothing, the presence overrides, an unaligned poll read, a split budget, side-effect-free inspection, block and swap no-commit, and a terminal fetch from the poll window. It also covers the identify, status-valid, status-read, cursor, rollback, post-drain, reselect-drop, eighth-byte, nonzero-unit identify rejection and unchanged `0x10` READ controls.
 
-Every control fails when its guard is removed. The plan summary records the fourteen guard-removal probes and the owning check for each.
+Every control fails when its guard is removed. The plan summary records the twenty guard-removal probes and the owning check for each. The two tracer controls are the `xbus-identify-refused` transcript (a refused command-window write must not append) and the `data-abort-status` transcript (the `expansion-status` line must render `bus=abort`).
 
 ## Limits and labelled assumptions
 
