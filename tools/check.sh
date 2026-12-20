@@ -243,9 +243,16 @@ preview_limit_control() {
 }
 
 # The exported game fixture and every place that pins its digest must agree, so
-# generator drift is caught on the host before the gate or the container.
+# generator drift is caught on the host before the gate or the container. An
+# optional expected digest compares only, so the negative control can plant a
+# wrong value without touching the three pinned sites.
 game_fixture_pin() {
   game_expected=2ec3ec563690fbacf934e10efb44a501571011262077d35111fefd68c4a679d2
+  compare_only=0
+  if [ "$#" -gt 0 ]; then
+    game_expected=$1
+    compare_only=1
+  fi
   "$task_dir/game_witness" --write-fixture "$task_dir/game-pin.td3diag"
   if command -v sha256sum > /dev/null 2>&1; then
     game_actual=$(sha256sum "$task_dir/game-pin.td3diag" | awk '{print $1}')
@@ -257,12 +264,33 @@ game_fixture_pin() {
   fi
   [ "$game_actual" = "$game_expected" ] ||
     { echo "game fixture digest drifted from the pinned value" >&2; exit 1; }
-  for site in tools/check-libretro-preview.sh docs/device-witnesses.md \
-    docs/libretro-preview.md; do
-    grep -Fq "$game_expected" "$site" ||
-      { echo "game fixture digest missing from $site" >&2; exit 1; }
-  done
+  if [ "$compare_only" -eq 0 ]; then
+    for site in tools/check-libretro-preview.sh docs/device-witnesses.md \
+      docs/libretro-preview.md; do
+      grep -Fq "$game_expected" "$site" ||
+        { echo "game fixture digest missing from $site" >&2; exit 1; }
+    done
+  fi
   echo "game fixture pin: pass"
+}
+
+# A planted wrong digest must still be refused with the named drift sentence, so
+# a weakened comparison cannot leave the canonical gate green. Needs the witness
+# built first. A host with no SHA-256 tool skips both the pin and this control.
+game_fixture_pin_control() {
+  pin_log=$task_dir/game-pin-control.log
+  if (game_fixture_pin 0000000000000000000000000000000000000000000000000000000000000000) \
+    > "$pin_log" 2>&1; then
+    if grep -Fq 'game fixture pin: skipped' "$pin_log"; then
+      echo "game fixture pin control: skipped (neither sha256sum nor shasum is available)"
+      return 0
+    fi
+    echo "game fixture pin control: a wrong digest was accepted" >&2
+    exit 1
+  fi
+  grep -Fq 'game fixture digest drifted from the pinned value' "$pin_log" ||
+    { echo "game fixture pin control: a wrong digest did not name the drift" >&2; exit 1; }
+  echo "game fixture pin control: pass"
 }
 
 # commit_planted REPOSITORY [MESSAGE]
@@ -1440,6 +1468,7 @@ case "$mode" in
     compile_game
     "$task_dir/game_witness" --quick
     game_fixture_pin
+    game_fixture_pin_control
     ;;
   --sector-quick)
     compile_sector
@@ -1507,6 +1536,7 @@ case "$mode" in
     "$task_dir/play_witness"
     "$task_dir/game_witness"
     game_fixture_pin
+    game_fixture_pin_control
     "$task_dir/sector_witness"
 
     # The sanitizer build repeats the same finite, guest-budgeted source-only
