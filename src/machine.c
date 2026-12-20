@@ -12,8 +12,8 @@
 #define MACHINE_PSR_CONTROL UINT32_C(0x000000ff)
 #define MACHINE_PSR_MODE UINT32_C(0x0000001f)
 #define MACHINE_PSR_IRQ_DISABLE UINT32_C(0x00000080)
-/* Bit 6 masks FIQ. Unused until Phase 26; status_source_accepted already
-   accepts it because only the reserved bit below is refused. */
+/* Bit 6 masks FIQ. Phase 27 gates delivery on it; status_source_accepted
+   already accepts it because only the reserved bit below is refused. */
 #define MACHINE_PSR_FIQ_DISABLE UINT32_C(0x00000040)
 /* Bit 5 of the control byte is reserved. */
 #define MACHINE_PSR_RESERVED_CONTROL UINT32_C(0x00000020)
@@ -135,9 +135,13 @@
 #define MACHINE_DSP_EI_BASE UINT32_C(0x03301c00)
 #define MACHINE_DSP_SAMPLE_COUNT UINT32_C(0x03301c04)
 #define MACHINE_CLIO_XBUS_IRQ UINT32_C(0x20000000)
-/* Expansion-bus interrupt 2: raised when an identify response is queued.
-   Delivery is not modelled; the pending/raised latches hold it. */
+/* Expansion-bus interrupt 2: raised when an identify response is queued. It is
+   a FIQ source once its mask bank 0 bit is set and CPSR F is clear. */
 #define MACHINE_CLIO_XBUS_BUS_IRQ UINT32_C(0x00000004)
+/* Only pending bits 2 (expansion bus) and 29 (expansion DMA) are FIQ sources.
+   Exact bit equality: no other pending bit is delivered. */
+#define MACHINE_CLIO_FIQ_SOURCES                                               \
+  (MACHINE_CLIO_XBUS_BUS_IRQ | MACHINE_CLIO_XBUS_IRQ)
 #define MACHINE_WORK_HZ UINT64_C(12500000)
 #define MACHINE_FIELD_DENOM UINT64_C(60000)
 #define MACHINE_FIELD_NUMERATOR (MACHINE_WORK_HZ * UINT64_C(1001))
@@ -2825,6 +2829,16 @@ static void tag_mode(void *context, const machine_event *event) {
   tap->observer(tap->context, &tagged);
 }
 
+/* A FIQ is deliverable only when a source bit is pending, unmasked in mask
+   bank 0 (a set bit unmasks) and CPSR F is clear. The helper reads state only:
+   entry does not acknowledge, so the pending word is never written here. */
+static int fiq_deliverable(const machine *instance) {
+  uint32_t pending = instance->clio_irq_pending & MACHINE_CLIO_FIQ_SOURCES;
+  uint32_t unmasked = instance->clio_set_clear[0] & MACHINE_CLIO_FIQ_SOURCES;
+  return (pending & unmasked) != UINT32_C(0) &&
+         (instance->cpsr_control & MACHINE_PSR_FIQ_DISABLE) == UINT32_C(0);
+}
+
 machine_status machine_advance_observed(machine *instance, uint64_t budget,
                                        machine_observer_fn observer,
                                        void *observer_context,
@@ -2863,11 +2877,21 @@ machine_status machine_advance_observed(machine *instance, uint64_t budget,
   }
 
   while (used < budget) {
-    uint32_t instruction_address = instance->pc;
+    uint32_t instruction_address;
     uint32_t instruction = UINT32_C(0);
     uint64_t tick = instance->ticks;
     machine_status status;
     machine_stage stage = MACHINE_STAGE_FETCH;
+    /* The FIQ check runs once at the instruction boundary, before the next
+       fetch. Entry consumes no tick; the vector fetch is the next tick. */
+    if (fiq_deliverable(instance)) {
+      enter_exception(instance, MACHINE_PSR_MODE_FIQ, UINT32_C(0x1c),
+                      instance->pc + UINT32_C(4),
+                      MACHINE_PSR_FIQ_DISABLE | MACHINE_PSR_IRQ_DISABLE,
+                      MACHINE_EXCEPTION_FIQ, UINT32_C(0x1c), instance->ticks,
+                      instance->pc, observer, observer_context);
+    }
+    instruction_address = instance->pc;
     status = read_word_at(instance, instruction_address, &instruction);
     emit_fetch(instance, observer, observer_context, tick, instruction_address,
                status == MACHINE_STATUS_OK ? instruction : UINT32_C(0),

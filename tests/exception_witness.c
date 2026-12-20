@@ -111,6 +111,17 @@ static machine *new_exception_machine(const uint8_t *image) {
 #define XBUS_DMA_ADDRESS UINT32_C(0x03300540)
 #define XBUS_DMA_LENGTH UINT32_C(0x03300544)
 
+/* FIQ delivery: the authored vector, a handler placed clear of the ops code,
+   the CLIO pending read/clear and the two mask banks. The ops guest runs from
+   the permanent ROM window, so its instruction addresses carry that base. */
+#define FIQ_VECTOR UINT32_C(0x1c)
+#define FIQ_HANDLER UINT32_C(0x200)
+#define FIQ_PENDING UINT32_C(0x03400040)
+#define FIQ_PENDING_CLEAR UINT32_C(0x03400044)
+#define FIQ_MASK0_SET UINT32_C(0x03400048)
+#define FIQ_MASK1_SET UINT32_C(0x03400068)
+#define FIQ_CODE_BASE UINT32_C(0x03000000)
+
 /* Access guest: each operation loads r2 with an address and r3 with a value
    from ROM literals and then runs one transfer word. It runs from the
    permanent ROM window and ends in the caller's terminator. */
@@ -1919,6 +1930,122 @@ static int write_named_fixture(const char *name, const char *path) {
   return okay;
 }
 
+/* The FIQ vector jumps to a handler that captures SPSR, CPSR, LR and the five
+   FIQ-bank registers into the shared r3-r7, clears pending bit 2 and returns
+   with SUBS pc, lr, #4. The captured registers survive the return so the test
+   can read them from the restored SVC bank. */
+static void put_fiq_entry_handler(uint8_t *image) {
+  put_be32(image, (size_t)FIQ_VECTOR, UINT32_C(0xea000077)); /* B 0x200. */
+  put_be32(image, (size_t)0x200, UINT32_C(0xe14f0000)); /* MRS r0, SPSR. */
+  put_be32(image, (size_t)0x204, UINT32_C(0xe10f1000)); /* MRS r1, CPSR. */
+  put_be32(image, (size_t)0x208, UINT32_C(0xe1a0200e)); /* MOV r2, lr. */
+  put_be32(image, (size_t)0x20c, UINT32_C(0xe1a03008)); /* MOV r3, r8. */
+  put_be32(image, (size_t)0x210, UINT32_C(0xe1a04009)); /* MOV r4, r9. */
+  put_be32(image, (size_t)0x214, UINT32_C(0xe1a0500a)); /* MOV r5, r10. */
+  put_be32(image, (size_t)0x218, UINT32_C(0xe1a0600b)); /* MOV r6, r11. */
+  put_be32(image, (size_t)0x21c, UINT32_C(0xe1a0700c)); /* MOV r7, r12. */
+  put_be32(image, (size_t)0x220, UINT32_C(0xe59f8014)); /* LDR r8, [0x23c]. */
+  put_be32(image, (size_t)0x224, UINT32_C(0xe3a09004)); /* MOV r9, #4. */
+  put_be32(image, (size_t)0x228, UINT32_C(0xe5889000)); /* STR r9, [r8]. */
+  put_be32(image, (size_t)0x22c, UINT32_C(0xe25ef004)); /* SUBS pc, lr, #4. */
+  put_be32(image, (size_t)0x23c, FIQ_PENDING_CLEAR);
+}
+
+/* CPU-10/FIQ-01: an identify raises pending bit 2 with its mask bank 0 bit set
+   and F clear, so the next instruction boundary enters FIQ at 0x1c. The
+   handler captures the entry state, clears the pending bit and returns with
+   SUBS pc, lr, #4. */
+static void test_fiq_entry_state(void) {
+  static const guest_op ops[] = {
+      {UINT32_C(0xe3a08011), 0U, 0U}, /* MOV r8, #0x11. */
+      {UINT32_C(0xe3a09022), 0U, 0U}, /* MOV r9, #0x22. */
+      {UINT32_C(0xe3a0a033), 0U, 0U}, /* MOV r10, #0x33. */
+      {UINT32_C(0xe3a0b044), 0U, 0U}, /* MOV r11, #0x44. */
+      {UINT32_C(0xe3a0c055), 0U, 0U}, /* MOV r12, #0x55. */
+      {OP_STR, FIQ_MASK0_SET, 0x00000004U}, /* Unmask bit 2. */
+      {UINT32_C(0xe321f013), 0U, 0U}, /* MSR CPSR_c, #0x13: I and F clear. */
+      {OP_STR, XBUS_SELECT, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x00U, 0x00000083U},
+      {OP_STR, XBUS_COMMAND + 0x04U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x08U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x0cU, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x10U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x14U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x18U, 0x00000000U},
+  };
+  const uint32_t next = FIQ_CODE_BASE + UINT32_C(0x40) +
+                        (uint32_t)COUNT_OF(ops) * UINT32_C(12);
+  uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
+  machine *instance;
+  machine_stop stop;
+  event_log log = {0};
+  const machine_event *entry;
+  const machine_event *ret;
+  uint32_t value = UINT32_C(0);
+  REQUIRE(image != NULL, "fiq-entry fixture allocation");
+  if (image == NULL) {
+    return;
+  }
+  build_ops_image(image, ops, COUNT_OF(ops), UINT32_C(0xe1a00000)); /* NOP. */
+  put_be32(image, (size_t)(next - FIQ_CODE_BASE + UINT32_C(4)), OP_SPIN);
+  put_fiq_entry_handler(image);
+  instance = new_exception_machine(image);
+  free(image);
+  REQUIRE(instance != NULL, "fiq-entry machine create");
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance_observed(instance, UINT64_C(80), observe, &log, NULL,
+                                   &stop) == MACHINE_STATUS_BUDGET &&
+              stop.cpu_address == next + UINT32_C(4),
+          "the FIQ handler returns to the spin after the identify");
+  entry = find_exception(&log, MACHINE_EXCEPTION_FIQ, 0U);
+  REQUIRE(entry != NULL, "one FIQ entry is observed");
+  if (entry != NULL) {
+    REQUIRE(entry->from_mode == UINT32_C(0x13) &&
+                entry->to_mode == UINT32_C(0x11) &&
+                entry->vector == FIQ_VECTOR &&
+                entry->saved_address == next + UINT32_C(4),
+            "the FIQ entry names SVC, FIQ, vector 0x1c and the next instruction "
+            "plus four");
+  }
+  REQUIRE(find_exception(&log, MACHINE_EXCEPTION_FIQ, 1U) == NULL,
+          "the cleared pending bit is not re-delivered");
+  ret = find_exception(&log, MACHINE_EXCEPTION_RETURN, 0U);
+  REQUIRE(ret != NULL, "the FIQ handler returns with SUBS pc, lr, #4");
+  if (ret != NULL) {
+    REQUIRE(ret->from_mode == UINT32_C(0x11) &&
+                ret->to_mode == UINT32_C(0x13) && ret->saved_address == next,
+            "the FIQ return restores SVC and targets the next instruction");
+  }
+  REQUIRE(reg_is(instance, 0U, UINT32_C(0x13)),
+          "SPSR_fiq is the old CPSR exactly");
+  REQUIRE(machine_read_register(instance, 1U, &value) == MACHINE_STATUS_OK &&
+              (value & UINT32_C(0x1f)) == UINT32_C(0x11) &&
+              (value & UINT32_C(0x40)) != UINT32_C(0) &&
+              (value & UINT32_C(0x80)) != UINT32_C(0),
+          "FIQ entry sets F and I in FIQ mode");
+  REQUIRE(reg_is(instance, 2U, next + UINT32_C(4)),
+          "LR_fiq is the next instruction plus four");
+  REQUIRE(reg_is(instance, 3U, UINT32_C(0)) && reg_is(instance, 4U, UINT32_C(0)) &&
+              reg_is(instance, 5U, UINT32_C(0)) &&
+              reg_is(instance, 6U, UINT32_C(0)) &&
+              reg_is(instance, 7U, UINT32_C(0)),
+          "the handler sees the reset-zero FIQ bank, not the SVC sentinels");
+  REQUIRE(reg_is(instance, 8U, UINT32_C(0x11)) &&
+              reg_is(instance, 9U, UINT32_C(0x22)) &&
+              reg_is(instance, 10U, UINT32_C(0x33)) &&
+              reg_is(instance, 11U, UINT32_C(0x44)) &&
+              reg_is(instance, 12U, UINT32_C(0x55)),
+          "the SVC bank is restored intact after the return");
+  REQUIRE(machine_inspect_word(instance, FIQ_PENDING, &value) ==
+                  MACHINE_STATUS_OK &&
+              (value & UINT32_C(0x04)) == UINT32_C(0),
+          "the handler clear leaves pending bit 2 clear");
+  assert_non_exception_fields_zero(&log);
+  machine_destroy(instance);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && strncmp(argv[1], "--write-", 8U) == 0) {
     return write_named_fixture(argv[1] + 8, argv[2]) ? EXIT_SUCCESS
@@ -1944,6 +2071,7 @@ int main(int argc, char **argv) {
   test_xbus_eighth_byte();
   test_xbus_identify_nonzero_unit();
   test_xbus_read_path_unchanged();
+  test_fiq_entry_state();
   test_abort_entry_state();
   test_abort_retry();
   test_abort_byte_poll();
