@@ -430,9 +430,8 @@ trace_smoke() {
   #   authored model, so the line records that the window was touched.
   # xbus-poll-write: a refused byte store to the poll word counts, and its line
   #   carries the width the machine reports, ahead of the data fault.
-  # xbus-poll-write-inert: a word store to the poll word is accepted with no
-  #   effect and counted inert, so the line carries no width and the count
-  #   reaches one.
+  # xbus-poll-write-inert: a word store to the poll word stores its low-nibble
+  #   enables, so the line carries no width and no count line is printed.
   # xbus-control-read: a word read of the control register below the select
   #   window prints one control line with its value, and no access line.
   # xbus-control-byte: a refused byte read of the control register still prints
@@ -440,7 +439,8 @@ trace_smoke() {
   # xbus-command-word: the word-width identify sequence. A select store, a
   #   control read, seven command word stores and a poll read print the access,
   #   control, command and status lines in that order; the command line carries
-  #   no value or width and the status line carries the modeled sector result.
+  #   no value or width and the status line carries the modeled poll byte, not
+  #   the sector result.
   # xbus-below, -above: the word before the select window and the first word
   #   after the command window print no access line.
   # xbus-irq, xbus-irq-none: see trace_media_control, which runs them.

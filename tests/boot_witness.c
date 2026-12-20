@@ -7634,8 +7634,8 @@ static int export_xbus_poll_write_fixture(const char *path) {
   return export_ops_fixture(path, ops, COUNT_OF(ops));
 }
 
-/* XBUS-01 positive: a word store to the poll word is accepted with no effect
-   and counted inert. */
+/* XBUS-04/XBUS-05: a word store to the poll word stores its low-nibble
+   enables and is no longer counted inert. */
 static int export_xbus_poll_write_inert_fixture(const char *path) {
   const guest_op ops[] = {
       {OP_STR, UINT32_C(0x03400540), UINT32_C(1)},
@@ -7886,10 +7886,12 @@ static void test_expansion_control_read(void) {
   machine_destroy(instance);
 }
 
-/* XBUS-01: a word store to exactly the poll word is accepted with no effect
-   and counted inert. The existing word and byte reads still return the sector
-   result. Byte, block and unaligned stores at the poll word, and word stores to
-   the neighbouring words, keep their typed refusals and are not counted. */
+/* XBUS-01/XBUS-04/XBUS-05: a word store to the poll word stores its low
+   nibble as the enables and is no longer counted inert. The word read returns
+   the byte zero-extended and the byte reads return the matching lane; the
+   status bits stay clear and a bit-7 write reads back clear. Byte, block and
+   unaligned stores at the poll word, and word stores to the neighbouring
+   words, keep their typed refusals and are not counted. */
 static void test_xbus_poll_write(void) {
   static const struct {
     guest_op op;
@@ -7908,15 +7910,19 @@ static void test_xbus_poll_write(void) {
        MACHINE_STAGE_DATA_WRITE},
   };
   static const guest_op accepted[] = {
-      {OP_STR, 0x03400500U, 0x00000001U}, /* Select device one: rejected. */
-      {OP_STR, 0x03400540U, 0x00000000U},
-      {OP_STR, 0x03400540U, 0xa5a5a5a5U},
+      {OP_STR, 0x03400500U, 0x00000000U}, /* Select present device zero. */
+      {OP_LDR(6), 0x03400540U, 0U},       /* Bit 7 clear before any store. */
+      {OP_STR, 0x03400540U, 0x0000000fU},
+      {OP_LDR(4), 0x03400540U, 0U},
+      {OP_STR, 0x03400540U, 0xa5a5a5a5U}, /* Bit 7 set: not stored. */
+      {OP_LDR(5), 0x03400540U, 0U},
   };
   machine *instance;
   uint8_t *image;
   event_log log;
   machine_stop stop;
   uint32_t word = 0U;
+  uint32_t lane = 0U;
   size_t row;
   size_t index;
   size_t poll_writes = 0U;
@@ -7930,8 +7936,8 @@ static void test_xbus_poll_write(void) {
   REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(accepted), observe, &log,
                           &stop) == MACHINE_STATUS_BUDGET,
           "two word stores of different values to the poll word both succeed");
-  REQUIRE(machine_inert_accesses(instance) == UINT64_C(2),
-          "both poll word stores are counted inert");
+  REQUIRE(machine_inert_accesses(instance) == UINT64_C(0),
+          "a poll word store is no longer counted inert");
   for (index = 0U; index < log.count; index += 1U) {
     if (log.events[index].kind == MACHINE_EVENT_WRITE &&
         log.events[index].address == UINT32_C(0x03400540)) {
@@ -7941,35 +7947,47 @@ static void test_xbus_poll_write(void) {
     }
   }
   REQUIRE(poll_writes == 2U, "both poll word stores are observed");
+  REQUIRE(machine_read_register(instance, 6U, &word) == MACHINE_STATUS_OK &&
+              word == UINT32_C(0),
+          "bit 7 reads back clear before a store that sets it");
+  REQUIRE(machine_read_register(instance, 4U, &word) == MACHINE_STATUS_OK &&
+              word == UINT32_C(0x0f),
+          "the word read returns the stored low-nibble enables");
+  REQUIRE(machine_read_register(instance, 5U, &word) == MACHINE_STATUS_OK &&
+              word == UINT32_C(0x05),
+          "a bit-7 store leaves only the low nibble and bit 7 reads back clear");
   REQUIRE(machine_inspect_word(instance, 0x03400540U, &word) ==
                   MACHINE_STATUS_OK &&
-              word == (uint32_t)MACHINE_SECTOR_REJECTED,
-          "the poll word read still returns the sector result");
+              word == UINT32_C(0x05),
+          "the poll word reads the last stored low nibble, not the sector result");
 
   {
-    /* A byte read of the poll word's low byte still answers with the sector
-       result. Select device one again so the result is not the idle zero. */
+    /* The byte lanes: store 0x0f, then read the low and high byte; store
+       0xa5a5a5a5, then read the low byte again. Both selects target present
+       device zero. */
     static const guest_op byte_read[] = {
-        {OP_STR, 0x03400500U, 0x00000001U},
+        {OP_STR, 0x03400500U, 0x00000000U},
+        {OP_STR, 0x03400540U, 0x0000000fU},
         {OP_LDRB(4), 0x03400543U, 0U},
+        {OP_LDRB(5), 0x03400540U, 0U},
+        {OP_STR, 0x03400540U, 0xa5a5a5a5U},
+        {OP_LDRB(6), 0x03400543U, 0U},
     };
-    const machine_event *read = NULL;
     (void)memset(&log, 0, sizeof(log));
     build_access_image(image, byte_read, COUNT_OF(byte_read));
     load_fixture(instance, image);
     REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(byte_read), observe,
                             &log, &stop) == MACHINE_STATUS_BUDGET,
             "a byte read of the poll word succeeds");
-    for (index = 0U; index < log.count; index += 1U) {
-      if (log.events[index].kind == MACHINE_EVENT_READ &&
-          log.events[index].address == UINT32_C(0x03400543)) {
-        read = &log.events[index];
-        break;
-      }
-    }
-    REQUIRE(read != NULL && read->bus_status == MACHINE_BUS_OK &&
-                read->value == (uint32_t)MACHINE_SECTOR_REJECTED,
-            "the byte poll read still returns the sector result");
+    REQUIRE(machine_read_register(instance, 4U, &lane) == MACHINE_STATUS_OK &&
+                lane == UINT32_C(0x0f),
+            "the least-significant byte lane carries the enables");
+    REQUIRE(machine_read_register(instance, 5U, &lane) == MACHINE_STATUS_OK &&
+                lane == UINT32_C(0),
+            "the most-significant byte lane is zero");
+    REQUIRE(machine_read_register(instance, 6U, &lane) == MACHINE_STATUS_OK &&
+                lane == UINT32_C(0x05),
+            "the low byte reads the stored nibble after a bit-7 store");
   }
 
   for (row = 0U; row < COUNT_OF(refusals); row += 1U) {
