@@ -213,6 +213,12 @@ struct machine {
   uint8_t xbus_selected;
   uint8_t xbus_command[7];
   size_t xbus_command_length;
+  /* Authored poll/status model: the low nibble of the poll byte is the stored
+     enables, and a queued identify response drains one byte per read. */
+  uint8_t xbus_poll_enables;
+  uint8_t xbus_status[12];
+  size_t xbus_status_length;
+  size_t xbus_status_cursor;
   uint32_t sector_lba;
   uint32_t sector_destination;
   uint32_t sector_length;
@@ -399,6 +405,10 @@ static void reset_device_state(machine *instance) {
   instance->xbus_selected = UINT8_C(0xff);
   (void)memset(instance->xbus_command, 0, sizeof(instance->xbus_command));
   instance->xbus_command_length = (size_t)0;
+  instance->xbus_poll_enables = UINT8_C(0);
+  (void)memset(instance->xbus_status, 0, sizeof(instance->xbus_status));
+  instance->xbus_status_length = (size_t)0;
+  instance->xbus_status_cursor = (size_t)0;
   instance->sector_lba = UINT32_C(0);
   instance->sector_destination = UINT32_C(0);
   instance->sector_length = UINT32_C(0);
@@ -629,6 +639,20 @@ static int set_clear_word(uint32_t address, size_t *out_slot, int *out_clear) {
   return 0;
 }
 
+/* Authored model (public 1994 Portfolio OS header, 2026-12-18): the low nibble
+   of the poll byte carries the stored enables and the high nibble the status.
+   STAT_VALID is set while the queued identify response has bytes left;
+   READ_VALID, WRIT_VALID and MEDIA_ACCESS stay clear because there is no data
+   FIFO and no disc. The bit positions are facts from that header; the exact
+   composer value is a labelled assumption. */
+static uint8_t xbus_poll_byte(const machine *instance) {
+  uint8_t value = instance->xbus_poll_enables & UINT8_C(0x0f);
+  if (instance->xbus_status_cursor < instance->xbus_status_length) {
+    value |= UINT8_C(0x10); /* STAT_VALID: response bytes remain. */
+  }
+  return value;
+}
+
 static machine_status read_word_at(const machine *instance, uint32_t address,
                                    uint32_t *out_value) {
   uint32_t offset;
@@ -749,7 +773,7 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_XBUS_POLL) {
-    *out_value = (uint32_t)instance->sector_result;
+    *out_value = (uint32_t)xbus_poll_byte(instance);
     return MACHINE_STATUS_OK;
   }
   if (set_clear_word(address, &slot, &clear)) {
@@ -1021,6 +1045,10 @@ static machine_status write_word_at(machine *instance, uint32_t address,
   if (address == MACHINE_XBUS_SELECT) {
     instance->xbus_selected = (uint8_t)value;
     instance->xbus_command_length = (size_t)0;
+    /* A reselect drops a queued response. The enables and the bit-2 latch are
+       deliberately left alone (labelled choices). */
+    instance->xbus_status_length = (size_t)0;
+    instance->xbus_status_cursor = (size_t)0;
     instance->xbus_dma_address = UINT32_C(0);
     instance->xbus_dma_length = UINT32_C(0);
     instance->xbus_dma_address_written = 0;
@@ -1039,12 +1067,13 @@ static machine_status write_word_at(machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   /* Assumption (from the public 1994 Portfolio OS header, 2026-12-18): a word
-     store of any value to the poll word is accepted with no effect and counted
-     inert. The existing word and byte reads of the poll window still return
-     the sector result. Byte, block and unaligned stores and the neighbouring
-     words keep their typed refusals. */
+     store to the poll word stores its low nibble as the enables. The status
+     bits are read-only, and MEDIA_ACCESS is write-one-to-clear with nothing to
+     clear, so a bit-7 write is not stored and reads back clear. The store is
+     no longer counted inert. Byte, block and unaligned stores and the
+     neighbouring words keep their typed refusals. */
   if (address == MACHINE_XBUS_POLL) {
-    count_inert(instance);
+    instance->xbus_poll_enables = (uint8_t)(value & UINT32_C(0x0f));
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);
@@ -1194,7 +1223,7 @@ static machine_status read_byte_at(const machine *instance, uint32_t address,
       address - MACHINE_XBUS_POLL < UINT32_C(4)) {
     unsigned shift = (unsigned)(UINT32_C(3) -
                                 (address - MACHINE_XBUS_POLL)) * 8U;
-    *out_value = (uint8_t)((uint32_t)instance->sector_result >> shift);
+    *out_value = (uint8_t)((uint32_t)xbus_poll_byte(instance) >> shift);
     return MACHINE_STATUS_OK;
   }
   return MACHINE_STATUS_DATA_UNMAPPED;
@@ -1205,6 +1234,10 @@ static machine_status write_byte_at(machine *instance, uint32_t address,
   if (address == MACHINE_XBUS_SELECT) {
     instance->xbus_selected = value;
     instance->xbus_command_length = (size_t)0;
+    /* A reselect drops a queued response. The enables and the bit-2 latch are
+       deliberately left alone (labelled choices). */
+    instance->xbus_status_length = (size_t)0;
+    instance->xbus_status_cursor = (size_t)0;
     instance->xbus_dma_address = UINT32_C(0);
     instance->xbus_dma_length = UINT32_C(0);
     instance->xbus_dma_address_written = 0;
