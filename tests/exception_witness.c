@@ -624,6 +624,86 @@ static void test_xbus_post_drain(void) {
   machine_destroy(instance);
 }
 
+/* XBUS-07: a reselect drops a queued identify response on both select paths.
+   After the reselect the poll byte has no STAT_VALID, a command read returns
+   zero, and a fresh identify still starts at index zero. */
+static void check_reselect_drops_response(const guest_op *ops, size_t count,
+                                          const char *label) {
+  uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
+  machine *instance;
+  machine_stop stop;
+  REQUIRE(image != NULL, label);
+  if (image == NULL) {
+    return;
+  }
+  build_ops_image(image, ops, count, OP_SPIN);
+  instance = new_exception_machine(image);
+  free(image);
+  REQUIRE(instance != NULL, label);
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance(instance, 1U + 3U * count, NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET,
+          label);
+  REQUIRE(reg_is(instance, 4U, UINT32_C(0)),
+          "the reselect drops the queued response's STAT_VALID");
+  REQUIRE(reg_is(instance, 5U, UINT32_C(0)),
+          "a command read after the reselect returns zero");
+  REQUIRE(reg_is(instance, 6U, UINT32_C(0x83)),
+          "a fresh identify after the reselect starts at index zero");
+  machine_destroy(instance);
+}
+
+static void test_xbus_reselect_drops_response(void) {
+  static const guest_op word_ops[] = {
+      {OP_STR, XBUS_SELECT, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x00U, 0x00000083U},
+      {OP_STR, XBUS_COMMAND + 0x04U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x08U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x0cU, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x10U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x14U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x18U, 0x00000000U},
+      {OP_STR, XBUS_SELECT, 0x00000000U},
+      {OP_LDR(4), XBUS_POLL, 0U},
+      {OP_LDR(5), XBUS_COMMAND, 0U},
+      {OP_STR, XBUS_COMMAND + 0x00U, 0x00000083U},
+      {OP_STR, XBUS_COMMAND + 0x04U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x08U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x0cU, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x10U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x14U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x18U, 0x00000000U},
+      {OP_LDRB(6), XBUS_COMMAND, 0U},
+  };
+  static const guest_op byte_ops[] = {
+      {OP_STR, XBUS_SELECT, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x00U, 0x00000083U},
+      {OP_STR, XBUS_COMMAND + 0x04U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x08U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x0cU, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x10U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x14U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x18U, 0x00000000U},
+      {OP_STRB, XBUS_SELECT, 0x00000000U},
+      {OP_LDR(4), XBUS_POLL, 0U},
+      {OP_LDR(5), XBUS_COMMAND, 0U},
+      {OP_STR, XBUS_COMMAND + 0x00U, 0x00000083U},
+      {OP_STR, XBUS_COMMAND + 0x04U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x08U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x0cU, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x10U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x14U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x18U, 0x00000000U},
+      {OP_LDRB(6), XBUS_COMMAND, 0U},
+  };
+  check_reselect_drops_response(word_ops, COUNT_OF(word_ops),
+                                "the word reselect guest runs");
+  check_reselect_drops_response(byte_ops, COUNT_OF(byte_ops),
+                                "the byte reselect guest runs");
+}
+
 /* XBUS-07: a block load that crosses the window end fails and restores the
    pre-load cursor. */
 static void test_xbus_block_load_rollback(void) {
@@ -776,6 +856,52 @@ static void test_xbus_eighth_byte(void) {
   machine_destroy(instance);
 }
 
+/* XBUS-06/XBUS-07: identify completes for selected unit zero only. The same
+   seven-byte 0x83 command sent to present non-zero unit 0x0F is rejected: no
+   response is queued, STAT_VALID stays clear and no interrupt is raised. */
+static void test_xbus_identify_nonzero_unit(void) {
+  static const guest_op ops[] = {
+      {OP_STR, XBUS_SELECT, 0x0000000fU},
+      {OP_STR, XBUS_COMMAND + 0x00U, 0x00000083U},
+      {OP_STR, XBUS_COMMAND + 0x04U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x08U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x0cU, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x10U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x14U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x18U, 0x00000000U},
+      {OP_LDR(4), XBUS_COMMAND, 0U},
+  };
+  uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
+  machine *instance;
+  machine_stop stop;
+  uint32_t poll = UINT32_C(0xff);
+  REQUIRE(image != NULL, "nonzero-unit identify fixture allocation");
+  if (image == NULL) {
+    return;
+  }
+  build_ops_image(image, ops, COUNT_OF(ops), OP_SPIN);
+  instance = new_exception_machine(image);
+  free(image);
+  REQUIRE(instance != NULL, "nonzero-unit identify machine create");
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(ops), NULL, NULL,
+                          &stop) == MACHINE_STATUS_BUDGET,
+          "the nonzero-unit identify command does not fault");
+  REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_REJECTED,
+          "identify is rejected for a selected unit other than zero");
+  REQUIRE(machine_inspect_word(instance, XBUS_POLL, &poll) ==
+                  MACHINE_STATUS_OK &&
+              (poll & UINT32_C(0x10)) == UINT32_C(0),
+          "the rejected identify leaves STAT_VALID clear");
+  REQUIRE(machine_raised_interrupts(instance) == UINT32_C(0),
+          "the rejected identify raises no interrupt");
+  REQUIRE(reg_is(instance, 4U, UINT32_C(0)),
+          "the rejected identify queues no status byte");
+  machine_destroy(instance);
+}
+
 /* XBUS-06: the 0x10 READ path still reaches IN_FLIGHT and raises only bit 29. */
 static void test_xbus_read_path_unchanged(void) {
   static const guest_op ops[] = {
@@ -835,6 +961,26 @@ static void build_abort_main(uint8_t *image) {
   put_be32(image, (size_t)0x58, UINT32_C(0xe5925000)); /* LDR r5, [r2]. */
   put_be32(image, (size_t)0x5c, UINT32_C(0xeafffffe)); /* B . */
   put_be32(image, (size_t)0x80, UINT32_C(0x00000013)); /* SVC, I clear, F clear. */
+  put_be32(image, (size_t)0x84, XBUS_SELECT);
+  put_be32(image, (size_t)0x88, UINT32_C(0x00000001)); /* Unit 1 is absent. */
+  put_be32(image, (size_t)0x8c, XBUS_POLL);
+}
+
+/* XBUS-08/CPU-08: the byte-width twin of build_abort_main. The faulting load
+   is LDRB r5, [r2] at 0x58, so the byte read path's presence guard is the one
+   under test. */
+static void build_abort_byte_main(uint8_t *image) {
+  (void)memset(image, 0, EXCEPTION_IMAGE_SIZE);
+  put_be32(image, (size_t)0x00, UINT32_C(0xea00000e)); /* B 0x40. */
+  put_be32(image, (size_t)0x40, UINT32_C(0xe59f6038)); /* LDR r6, [0x80]. */
+  put_be32(image, (size_t)0x44, UINT32_C(0xe121f006)); /* MSR CPSR_c, r6. */
+  put_be32(image, (size_t)0x48, UINT32_C(0xe59f2034)); /* LDR r2, [0x84]. */
+  put_be32(image, (size_t)0x4c, UINT32_C(0xe59f3034)); /* LDR r3, [0x88]. */
+  put_be32(image, (size_t)0x50, UINT32_C(0xe5823000)); /* STR r3, [r2]. */
+  put_be32(image, (size_t)0x54, UINT32_C(0xe59f2030)); /* LDR r2, [0x8c]. */
+  put_be32(image, (size_t)0x58, UINT32_C(0xe5d25000)); /* LDRB r5, [r2]. */
+  put_be32(image, (size_t)0x5c, UINT32_C(0xeafffffe)); /* B . */
+  put_be32(image, (size_t)0x80, UINT32_C(0x00000013)); /* SVC, I and F clear. */
   put_be32(image, (size_t)0x84, XBUS_SELECT);
   put_be32(image, (size_t)0x88, UINT32_C(0x00000001)); /* Unit 1 is absent. */
   put_be32(image, (size_t)0x8c, XBUS_POLL);
@@ -995,6 +1141,68 @@ static void test_abort_retry(void) {
                   MACHINE_STATUS_OK &&
               value == UINT32_C(0),
           "the present unit reads the poll normally");
+  assert_non_exception_fields_zero(&log);
+  machine_destroy(instance);
+}
+
+/* XBUS-08/CPU-08: a byte-width poll read of a selected absent unit enters the
+   data abort, commits no destination byte, and succeeds when the handler
+   selects a present unit and retries the byte load. */
+static void test_abort_byte_poll(void) {
+  uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
+  machine *instance;
+  machine_stop stop;
+  event_log log = {0};
+  const machine_event *event;
+  size_t index;
+  size_t read_seen = 0U;
+  size_t abort_seen = 0U;
+  REQUIRE(image != NULL, "byte-abort fixture allocation");
+  if (image == NULL) {
+    return;
+  }
+  build_abort_byte_main(image);
+  put_be32(image, (size_t)0x10, UINT32_C(0xe59f0008)); /* LDR r0, [0x20]. */
+  put_be32(image, (size_t)0x14, UINT32_C(0xe3a01000)); /* MOV r1, #0. */
+  put_be32(image, (size_t)0x18, UINT32_C(0xe5801000)); /* STR r1, [r0]. */
+  put_be32(image, (size_t)0x1c, UINT32_C(0xe25ef008)); /* SUBS pc, lr, #8. */
+  put_be32(image, (size_t)0x20, XBUS_SELECT);
+  put_be32(image, (size_t)0x24, UINT32_C(0xeafffffe)); /* B . */
+  instance = new_exception_machine(image);
+  free(image);
+  REQUIRE(instance != NULL, "byte-abort machine create");
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance_observed(instance, UINT64_C(13), observe, &log, NULL,
+                                   &stop) == MACHINE_STATUS_BUDGET &&
+              stop.cpu_address == UINT32_C(0x5c),
+          "the handler selects a present unit and the retried byte poll runs");
+  REQUIRE(reg_is(instance, 5U, UINT32_C(0)),
+          "the retried byte poll succeeds");
+  REQUIRE(reg_is(instance, 2U, XBUS_POLL),
+          "the aborted byte read leaves its base unchanged");
+  for (index = 0U; index < log.count; index += 1U) {
+    event = &log.events[index];
+    if (event->kind == MACHINE_EVENT_READ && event->address == XBUS_POLL) {
+      read_seen += 1U;
+      if (event->bus_status == MACHINE_BUS_ABORT) {
+        abort_seen += 1U;
+        REQUIRE(event->access == MACHINE_ACCESS_BYTE &&
+                    event->value == UINT32_C(0) &&
+                    event->instruction_address == UINT32_C(0x58),
+                "the refused poll byte read is a byte-width abort event");
+      }
+    }
+  }
+  REQUIRE(read_seen == 2U,
+          "the byte poll reads once before and once after the abort");
+  REQUIRE(abort_seen == 1U,
+          "only the first byte poll read answers the abort bus");
+  REQUIRE(find_exception(&log, MACHINE_EXCEPTION_DATA_ABORT, 0U) != NULL,
+          "the byte poll abort enters the data abort");
+  REQUIRE(find_exception(&log, MACHINE_EXCEPTION_DATA_ABORT, 1U) == NULL,
+          "the retried byte poll does not re-abort");
   assert_non_exception_fields_zero(&log);
   machine_destroy(instance);
 }
@@ -1419,6 +1627,57 @@ static void build_export_data_abort_jump(uint8_t *image) {
   put_be32(image, (size_t)0x10, OP_UNDEFINED);
 }
 
+/* WR-03: six accepted command bytes then a refused unaligned word store in the
+   command window. The machine appends nothing for the refused store, so no
+   identify completes; a tracer that appends on refused writes would print an
+   xbus-identify line for a command the machine never parsed. */
+static void build_export_xbus_identify_refused(uint8_t *image) {
+  static const guest_op ops[] = {
+      {OP_STR, XBUS_SELECT, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x00U, 0x00000083U},
+      {OP_STR, XBUS_COMMAND + 0x04U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x08U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x0cU, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x10U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x14U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x1aU, 0x00000000U},
+  };
+  build_ops_image(image, ops, COUNT_OF(ops), OP_SPIN);
+}
+
+/* XBUS-08/CPU-08: select absent unit 1, write one command byte and poll. The
+   first poll read after the command write aborts, so the expansion-status line
+   carries bus=abort. The handler selects present unit zero and returns with
+   SUBS pc, lr, #8, so the retried poll succeeds; the guest then stops on an
+   undefined instruction. */
+static void build_export_data_abort_status(uint8_t *image) {
+  (void)memset(image, 0, EXCEPTION_IMAGE_SIZE);
+  put_be32(image, (size_t)0x00, UINT32_C(0xea00000e)); /* B 0x40. */
+  put_be32(image, (size_t)0x40, UINT32_C(0xe59f6048)); /* LDR r6, [0x90]. */
+  put_be32(image, (size_t)0x44, UINT32_C(0xe121f006)); /* MSR CPSR_c, r6. */
+  put_be32(image, (size_t)0x48, UINT32_C(0xe59f2044)); /* LDR r2, [0x94]. */
+  put_be32(image, (size_t)0x4c, UINT32_C(0xe59f3044)); /* LDR r3, [0x98]. */
+  put_be32(image, (size_t)0x50, UINT32_C(0xe5823000)); /* STR r3, [r2]. */
+  put_be32(image, (size_t)0x54, UINT32_C(0xe59f2040)); /* LDR r2, [0x9c]. */
+  put_be32(image, (size_t)0x58, UINT32_C(0xe59f3040)); /* LDR r3, [0xa0]. */
+  put_be32(image, (size_t)0x5c, UINT32_C(0xe5823000)); /* STR r3, [r2]. */
+  put_be32(image, (size_t)0x60, UINT32_C(0xe59f203c)); /* LDR r2, [0xa4]. */
+  put_be32(image, (size_t)0x64, UINT32_C(0xe5925000)); /* LDR r5, [r2]. */
+  put_be32(image, (size_t)0x68, OP_UNDEFINED);
+  put_be32(image, (size_t)0x90, UINT32_C(0x00000013)); /* SVC, I and F clear. */
+  put_be32(image, (size_t)0x94, XBUS_SELECT);
+  put_be32(image, (size_t)0x98, UINT32_C(0x00000001)); /* Unit 1 is absent. */
+  put_be32(image, (size_t)0x9c, XBUS_COMMAND);
+  put_be32(image, (size_t)0xa0, UINT32_C(0x00000010)); /* One command byte. */
+  put_be32(image, (size_t)0xa4, XBUS_POLL);
+  put_be32(image, (size_t)0x10, UINT32_C(0xe59f0008)); /* LDR r0, [0x20]. */
+  put_be32(image, (size_t)0x14, UINT32_C(0xe3a01000)); /* MOV r1, #0. */
+  put_be32(image, (size_t)0x18, UINT32_C(0xe5801000)); /* STR r1, [r0]. */
+  put_be32(image, (size_t)0x1c, UINT32_C(0xe25ef008)); /* SUBS pc, lr, #8. */
+  put_be32(image, (size_t)0x20, XBUS_SELECT);
+  put_be32(image, (size_t)0x24, UINT32_C(0xeafffffe)); /* B . */
+}
+
 static int write_named_fixture(const char *name, const char *path) {
   static const struct {
     const char *name;
@@ -1431,7 +1690,9 @@ static int write_named_fixture(const char *name, const char *path) {
       {"shifted", build_shifted_image},
       {"bankleak", build_bank_image},
       {"xbus-identify", build_export_xbus_identify},
+      {"xbus-identify-refused", build_export_xbus_identify_refused},
       {"data-abort", build_export_data_abort},
+      {"data-abort-status", build_export_data_abort_status},
       {"data-abort-jump", build_export_data_abort_jump},
   };
   uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
@@ -1469,12 +1730,15 @@ int main(int argc, char **argv) {
   test_xbus_identify_read_order();
   test_xbus_word_read_consumes_one();
   test_xbus_post_drain();
+  test_xbus_reselect_drops_response();
   test_xbus_block_load_rollback();
   test_xbus_inspect_side_effect_free();
   test_xbus_eighth_byte();
+  test_xbus_identify_nonzero_unit();
   test_xbus_read_path_unchanged();
   test_abort_entry_state();
   test_abort_retry();
+  test_abort_byte_poll();
   test_abort_reentry();
   test_xbus_presence_overrides();
   test_abort_unaligned_poll();
