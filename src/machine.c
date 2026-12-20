@@ -12,6 +12,9 @@
 #define MACHINE_PSR_CONTROL UINT32_C(0x000000ff)
 #define MACHINE_PSR_MODE UINT32_C(0x0000001f)
 #define MACHINE_PSR_IRQ_DISABLE UINT32_C(0x00000080)
+/* Bit 6 masks FIQ. Unused until Phase 26; status_source_accepted already
+   accepts it because only the reserved bit below is refused. */
+#define MACHINE_PSR_FIQ_DISABLE UINT32_C(0x00000040)
 /* Bit 5 of the control byte is reserved. */
 #define MACHINE_PSR_RESERVED_CONTROL UINT32_C(0x00000020)
 #define MACHINE_PSR_MODE_USR UINT32_C(0x10)
@@ -454,6 +457,11 @@ static void emit_access(machine_observer_fn observer, void *context,
   event.fetch_from_dram = 0;
   event.access = bus_status == MACHINE_BUS_OK ? MACHINE_ACCESS_NONE : width;
   event.mode = UINT32_C(0); /* Set by tag_mode. */
+  event.exception = MACHINE_EXCEPTION_NONE;
+  event.from_mode = UINT32_C(0);
+  event.to_mode = UINT32_C(0);
+  event.vector = UINT32_C(0);
+  event.saved_address = UINT32_C(0);
   observer(context, &event);
 }
 
@@ -489,6 +497,43 @@ static void emit_fetch(const machine *instance, machine_observer_fn observer,
       cpu_ram(instance, instance->mapping, address).region == RAM_DRAM;
   event.access = MACHINE_ACCESS_NONE;
   event.mode = UINT32_C(0); /* Set by tag_mode. */
+  event.exception = MACHINE_EXCEPTION_NONE;
+  event.from_mode = UINT32_C(0);
+  event.to_mode = UINT32_C(0);
+  event.vector = UINT32_C(0);
+  event.saved_address = UINT32_C(0);
+  observer(context, &event);
+}
+
+/* An exception entry or return. The mode is tagged by tag_mode after the
+   switch, so `mode` is the target (entry) or restored (return) mode and
+   from_mode/to_mode are authoritative. */
+static void emit_exception(const machine *instance, machine_observer_fn observer,
+                           void *context, machine_exception_kind kind,
+                           uint64_t tick, uint32_t instruction_address,
+                           uint32_t address, uint32_t from_mode,
+                           uint32_t to_mode, uint32_t vector,
+                           uint32_t saved_address) {
+  machine_event event;
+  if (observer == NULL) {
+    return;
+  }
+  event.kind = MACHINE_EVENT_EXCEPTION;
+  event.tick = tick;
+  event.instruction_address = instruction_address;
+  event.address = address;
+  event.value = UINT32_C(0);
+  event.bus_status = MACHINE_BUS_OK;
+  event.mapping_before = instance->mapping;
+  event.mapping_after = instance->mapping;
+  event.fetch_from_dram = 0;
+  event.access = MACHINE_ACCESS_NONE;
+  event.mode = UINT32_C(0); /* Set by tag_mode. */
+  event.exception = kind;
+  event.from_mode = from_mode;
+  event.to_mode = to_mode;
+  event.vector = vector;
+  event.saved_address = saved_address;
   observer(context, &event);
 }
 
@@ -2203,6 +2248,29 @@ static int saved_status_slot(const machine *instance, unsigned *out_index) {
          mode_index(instance->cpsr_control & MACHINE_PSR_MODE, out_index);
 }
 
+/* One exception entry for the software interrupt, the data abort and the
+   future FIQ. The status is read before the bank switch; the link register
+   and saved status are written after it, into the target bank. */
+static void enter_exception(machine *instance, uint32_t mode, uint32_t vector,
+                            uint32_t link, uint32_t extra_mask,
+                            machine_exception_kind kind, uint32_t address,
+                            uint64_t tick, uint32_t instruction_address,
+                            machine_observer_fn observer,
+                            void *observer_context) {
+  uint32_t saved = instance->cpsr_flags | instance->cpsr_control;
+  uint32_t from_mode = instance->cpsr_control & MACHINE_PSR_MODE;
+  unsigned slot = 0U;
+  switch_mode(instance, (instance->cpsr_control & ~MACHINE_PSR_MODE) | mode |
+                            extra_mask);
+  (void)saved_status_slot(instance, &slot);
+  instance->registers[14] = link;
+  instance->spsr[slot] = saved;
+  instance->spsr_written[slot] = 1;
+  instance->pc = vector;
+  emit_exception(instance, observer, observer_context, kind, tick,
+                 instruction_address, address, from_mode, mode, vector, link);
+}
+
 /* MSR SPSR. A partial write needs an earlier full one. */
 static machine_status write_spsr(machine *instance, uint32_t field,
                                  uint32_t value) {
@@ -2287,18 +2355,13 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     return MACHINE_STATUS_OK;
   }
 
-  /* SWI. The status is read before the bank switch, and the link register and
-     saved status are written after it, into the supervisor bank. */
+  /* SWI. The shared entry reads the old status before the bank switch and
+     writes the link register and saved status after it. */
   if ((word & UINT32_C(0x0f000000)) == UINT32_C(0x0f000000)) {
-    uint32_t saved = instance->cpsr_flags | instance->cpsr_control;
-    unsigned slot = 0U;
-    switch_mode(instance, (instance->cpsr_control & ~MACHINE_PSR_MODE) |
-                              MACHINE_PSR_MODE_SVC | MACHINE_PSR_IRQ_DISABLE);
-    (void)saved_status_slot(instance, &slot);
-    instance->registers[14] = next_pc;
-    instance->spsr[slot] = saved;
-    instance->spsr_written[slot] = 1;
-    instance->pc = UINT32_C(0x00000008);
+    enter_exception(instance, MACHINE_PSR_MODE_SVC, UINT32_C(0x00000008),
+                    next_pc, MACHINE_PSR_IRQ_DISABLE, MACHINE_EXCEPTION_SWI,
+                    UINT32_C(0x00000008), tick, instruction_address, observer,
+                    observer_context);
     return MACHINE_STATUS_OK;
   }
 
@@ -2502,7 +2565,9 @@ machine_status machine_reset(machine *instance) {
 }
 
 /* The emit helpers do not see the instance, so the mode is added here. No
-   instruction changes mode before it emits an event. */
+   instruction changes mode before it emits an event, except an exception: that
+   event is emitted after the switch, so its mode is the target (entry) or
+   restored (return) mode and from_mode/to_mode are authoritative. */
 typedef struct mode_tap {
   const machine *instance;
   machine_observer_fn observer;

@@ -61,8 +61,20 @@ typedef enum machine_event_kind {
   MACHINE_EVENT_FETCH = 0,
   MACHINE_EVENT_MAPPING,
   MACHINE_EVENT_READ,
-  MACHINE_EVENT_WRITE
+  MACHINE_EVENT_WRITE,
+  MACHINE_EVENT_EXCEPTION
 } machine_event_kind;
+
+/* The exception an event reports. NONE on every non-exception event. RETURN
+   marks the SUBS pc, lr, #imm return; MOVS pc, lr and LDM ... ^ keep their
+   fetch-keyed lines and emit no return event. */
+typedef enum machine_exception_kind {
+  MACHINE_EXCEPTION_NONE = 0,
+  MACHINE_EXCEPTION_SWI,
+  MACHINE_EXCEPTION_DATA_ABORT,
+  MACHINE_EXCEPTION_FIQ,
+  MACHINE_EXCEPTION_RETURN
+} machine_exception_kind;
 
 typedef enum machine_bus_status {
   MACHINE_BUS_OK = 0,
@@ -95,6 +107,16 @@ typedef struct machine_event {
   machine_access access;
   /* The processor mode, CPSR bits 4:0, when the event was emitted. */
   uint32_t mode;
+  /* Set only on an exception event. NONE on every other event. */
+  machine_exception_kind exception;
+  /* The mode the exception was taken from and the mode it entered (entry) or
+     restored (return). Zero on every other event. */
+  uint32_t from_mode;
+  uint32_t to_mode;
+  /* The exception vector; zero for a return. */
+  uint32_t vector;
+  /* The link address saved on entry, or the return target on return. */
+  uint32_t saved_address;
 } machine_event;
 
 typedef void (*machine_observer_fn)(void *context,

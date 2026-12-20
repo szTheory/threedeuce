@@ -106,7 +106,10 @@ static int trace_equal(const event_log *left, const event_log *right) {
         a->mapping_before != b->mapping_before ||
         a->mapping_after != b->mapping_after ||
         a->fetch_from_dram != b->fetch_from_dram ||
-        a->access != b->access || a->mode != b->mode) {
+        a->access != b->access || a->mode != b->mode ||
+        a->exception != b->exception || a->from_mode != b->from_mode ||
+        a->to_mode != b->to_mode || a->vector != b->vector ||
+        a->saved_address != b->saved_address) {
       return 0;
     }
   }
@@ -2315,10 +2318,31 @@ typedef struct return_log {
   uint64_t svc_tick[RETURN_LOG];
   uint32_t svc_previous_mode[RETURN_LOG];
   size_t before_svc_count;
+  /* Exception events, in order. The kernel guests emit no return event. */
+  size_t exception_count;
+  machine_exception_kind exception_kind[RETURN_LOG];
+  uint32_t exception_from[RETURN_LOG];
+  uint32_t exception_to[RETURN_LOG];
+  uint32_t exception_vector[RETURN_LOG];
+  uint32_t exception_saved[RETURN_LOG];
+  uint32_t exception_instruction[RETURN_LOG];
 } return_log;
 
 static void observe_returns(void *context, const machine_event *event) {
   return_log *log = (return_log *)context;
+  if (event->kind == MACHINE_EVENT_EXCEPTION) {
+    if (log->exception_count < RETURN_LOG) {
+      size_t index = log->exception_count;
+      log->exception_kind[index] = event->exception;
+      log->exception_from[index] = event->from_mode;
+      log->exception_to[index] = event->to_mode;
+      log->exception_vector[index] = event->vector;
+      log->exception_saved[index] = event->saved_address;
+      log->exception_instruction[index] = event->instruction_address;
+      log->exception_count += 1U;
+    }
+    return;
+  }
   if (event->kind != MACHINE_EVENT_FETCH) {
     return;
   }
@@ -2352,6 +2376,7 @@ static void test_software_interrupt_path(void) {
   uint8_t *image;
   machine_stop stop;
   return_log log = {0};
+  size_t index;
 
   if (!open_fixture(&instance, &image)) {
     return;
@@ -2379,6 +2404,17 @@ static void test_software_interrupt_path(void) {
               log.tick[2] == 8103U && log.tick[3] == 8115U &&
               log.address[3] == UINT32_C(0x00020a30),
           "the interrupt guest returns once more after swi-return");
+  REQUIRE(log.exception_count == 3U,
+          "each software interrupt emits one explicit exception event");
+  for (index = 0U; index < log.exception_count; index += 1U) {
+    REQUIRE(log.exception_kind[index] == MACHINE_EXCEPTION_SWI &&
+                log.exception_from[index] == UINT32_C(0x10) &&
+                log.exception_to[index] == UINT32_C(0x13) &&
+                log.exception_vector[index] == UINT32_C(0x08) &&
+                log.exception_saved[index] ==
+                    log.exception_instruction[index] + UINT32_C(4),
+            "a software interrupt event names its modes, vector and link");
+  }
   free(image);
   machine_destroy(instance);
 }
