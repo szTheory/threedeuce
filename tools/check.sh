@@ -242,6 +242,29 @@ preview_limit_control() {
   echo "preview limit control: pass"
 }
 
+# The exported game fixture and every place that pins its digest must agree, so
+# generator drift is caught on the host before the gate or the container.
+game_fixture_pin() {
+  game_expected=2ec3ec563690fbacf934e10efb44a501571011262077d35111fefd68c4a679d2
+  "$task_dir/game_witness" --write-fixture "$task_dir/game-pin.td3diag"
+  if command -v sha256sum > /dev/null 2>&1; then
+    game_actual=$(sha256sum "$task_dir/game-pin.td3diag" | awk '{print $1}')
+  elif command -v shasum > /dev/null 2>&1; then
+    game_actual=$(shasum -a 256 "$task_dir/game-pin.td3diag" | awk '{print $1}')
+  else
+    echo "game fixture pin: skipped (neither sha256sum nor shasum is available)"
+    return 0
+  fi
+  [ "$game_actual" = "$game_expected" ] ||
+    { echo "game fixture digest drifted from the pinned value" >&2; exit 1; }
+  for site in tools/check-libretro-preview.sh docs/device-witnesses.md \
+    docs/libretro-preview.md; do
+    grep -Fq "$game_expected" "$site" ||
+      { echo "game fixture digest missing from $site" >&2; exit 1; }
+  done
+  echo "game fixture pin: pass"
+}
+
 # commit_planted REPOSITORY [MESSAGE]
 commit_planted() {
   git -C "$1" add -f -A
@@ -1415,7 +1438,8 @@ case "$mode" in
     ;;
   --game-quick)
     compile_game
-    "$task_dir/game_witness"
+    "$task_dir/game_witness" --quick
+    game_fixture_pin
     ;;
   --sector-quick)
     compile_sector
@@ -1482,6 +1506,7 @@ case "$mode" in
     "$task_dir/boot_witness"
     "$task_dir/play_witness"
     "$task_dir/game_witness"
+    game_fixture_pin
     "$task_dir/sector_witness"
 
     # The sanitizer build repeats the same finite, guest-budgeted source-only
