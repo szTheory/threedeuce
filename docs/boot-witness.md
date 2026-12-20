@@ -787,6 +787,36 @@ the bit and command layout facts from the public 1994 Portfolio OS header. The
 claim does not include identify proper, status bytes, a drive, a disc read or a
 region, and it is not a player-visible change.
 
+### FIQ delivery record (Phase 27)
+
+There is no player-visible change. The claim is authored-only FIQ delivery for
+CLIO pending bit 2 (expansion bus) and bit 29 (expansion DMA) when the source is
+pending, unmasked in mask bank 0 and CPSR F is clear. Entry is at vector `0x1c`
+in FIQ mode, with `SPSR_fiq` set to the old CPSR, `LR_fiq` set to the next
+instruction plus four, and F and I set; the handler returns through
+`SUBS pc, lr, #4`. Entry does not acknowledge the source, so delivery is
+level-triggered and an uncleared source re-enters at the next boundary. A
+synchronous data abort is taken during the faulting instruction and wins a
+contested boundary while the FIQ stays pending.
+
+The labels are that identify proper, real status bytes, a drive, a disc read and
+a region stay unclaimed; the mask bank 0 polarity and the two-source set are
+authored assumptions; and the stock path did not exercise the FIQ vector. The
+authored controls are the entry state, bit 29, the mask and F negatives, the
+no-acknowledge pair, abort-over-FIQ priority, the tracer entry and return, and
+the jump negative. Each guard-removal probe failed its named assertion and was
+restored.
+
+The Phase 26 measured stop is unchanged: both cold runs stopped at a guest data
+write to an unmapped address in the data-write stage, not at the guest-work cap.
+The distance stays private.
+
+The next step is Phase 28, the second playable on macOS and the Deck. The stock
+path resumes only if the owner chooses, and the disc-media decision remains
+open.
+
+This phase made no stock run, no allowance and no package member change.
+
 ## Native source contract inspected
 
 The adjacent `../libfuturo` checkout was inspected read-only at revision
