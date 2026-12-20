@@ -97,6 +97,8 @@ typedef struct trace_state {
   int xbus_status_read_seen;
   int data_abort_entry_seen;
   int data_abort_return_seen;
+  int fiq_entry_seen;
+  int fiq_return_seen;
 } trace_state;
 
 static const char *bus_name(machine_bus_status status) {
@@ -472,6 +474,27 @@ static void trace_event(void *context, const machine_event *event) {
       event->from_mode == UINT32_C(0x17) && !state->data_abort_return_seen) {
     state->data_abort_return_seen = 1;
     (void)printf("data-abort-return tick=%" PRIu64
+                 " from_mode=%02" PRIx32 " to_mode=%02" PRIx32 "\n",
+                 event->tick, event->from_mode, event->to_mode);
+  }
+  /* FIQ entry is keyed on the explicit exception event, never on a fetch at
+     0x1c: an authored jump to the vector prints no delivery line. Only ticks,
+     the vector and the modes are printed; the saved link is a code address and
+     stays private. `swi-vector` stays SVC-only, so it does not print for a
+     FIQ. */
+  if (event->kind == MACHINE_EVENT_EXCEPTION &&
+      event->exception == MACHINE_EXCEPTION_FIQ && !state->fiq_entry_seen) {
+    state->fiq_entry_seen = 1;
+    (void)printf("fiq-entry tick=%" PRIu64 " vector=%08" PRIx32
+                 " mode=%02" PRIx32 "\n",
+                 event->tick, event->vector, event->mode);
+  }
+  /* FIQ mode is 0x11; a return from it is the FIQ handler. */
+  if (event->kind == MACHINE_EVENT_EXCEPTION &&
+      event->exception == MACHINE_EXCEPTION_RETURN &&
+      event->from_mode == UINT32_C(0x11) && !state->fiq_return_seen) {
+    state->fiq_return_seen = 1;
+    (void)printf("fiq-return tick=%" PRIu64
                  " from_mode=%02" PRIx32 " to_mode=%02" PRIx32 "\n",
                  event->tick, event->from_mode, event->to_mode);
   }

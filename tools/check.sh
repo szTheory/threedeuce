@@ -507,7 +507,7 @@ trace_smoke() {
   # The exception witness exports: each fixture runs twice and both runs must
   # match the pinned transcript, as above.
   for name in xbus-identify xbus-identify-refused data-abort data-abort-status \
-    data-abort-jump; do
+    data-abort-jump fiq fiq-jump; do
     "$task_dir/exception_witness" "--write-$name" "$task_dir/$name.bin"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" > "$task_dir/$name.out"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" \

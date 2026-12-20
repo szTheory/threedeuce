@@ -1,0 +1,11 @@
+admission ok
+first-fetch tick=0 address=00000000 bus=ok
+permanent-rom-fetch tick=1 address=03000040
+expansion-access tick=9 kind=select access=write bus=ok
+expansion-command tick=12 address=03400580 bus=ok
+xbus-identify tick=30 address=03400598 bus=ok
+fiq-entry tick=31 vector=0000001c mode=11
+fiq-return tick=36 from_mode=11 to_mode=13
+interrupt-raised sources=00000004
+first-stop reason=unsupported stage=decode tick=37 address=030000b8
+guest-work attempted=38

@@ -122,6 +122,16 @@ static machine *new_exception_machine(const uint8_t *image) {
 #define FIQ_MASK1_SET UINT32_C(0x03400068)
 #define FIQ_CODE_BASE UINT32_C(0x03000000)
 
+/* The seven command-window stores of the authored 0x83 identify. */
+#define FIQ_IDENTIFY_OPS                                                       \
+  {OP_STR, XBUS_COMMAND + 0x00U, 0x00000083U},                                \
+      {OP_STR, XBUS_COMMAND + 0x04U, 0x00000000U},                            \
+      {OP_STR, XBUS_COMMAND + 0x08U, 0x00000000U},                            \
+      {OP_STR, XBUS_COMMAND + 0x0cU, 0x00000000U},                            \
+      {OP_STR, XBUS_COMMAND + 0x10U, 0x00000000U},                            \
+      {OP_STR, XBUS_COMMAND + 0x14U, 0x00000000U},                            \
+      {OP_STR, XBUS_COMMAND + 0x18U, 0x00000000U}
+
 /* Access guest: each operation loads r2 with an address and r3 with a value
    from ROM literals and then runs one transfer word. It runs from the
    permanent ROM window and ends in the caller's terminator. */
@@ -1845,6 +1855,36 @@ static void build_export_data_abort_jump(uint8_t *image) {
   put_be32(image, (size_t)0x10, OP_UNDEFINED);
 }
 
+/* FIQ-01/FIQ-02: the authored identify raises pending bit 2 with mask bank 0
+   bit 2 set and F clear, so the next boundary enters FIQ at 0x1c. The handler
+   reads SPSR and CPSR into r0 and r1, clears the pending bit and returns with
+   SUBS pc, lr, #4; the guest then stops on an undefined instruction. */
+static void build_export_fiq(uint8_t *image) {
+  static const guest_op ops[] = {
+      {OP_STR, FIQ_MASK0_SET, 0x00000004U}, /* Unmask bit 2. */
+      {UINT32_C(0xe321f013), 0U, 0U}, /* MSR CPSR_c, #0x13: I and F clear. */
+      {OP_STR, XBUS_SELECT, 0x00000000U},
+      FIQ_IDENTIFY_OPS,
+  };
+  build_ops_image(image, ops, COUNT_OF(ops), OP_UNDEFINED);
+  put_be32(image, (size_t)FIQ_VECTOR, UINT32_C(0xe14f0000)); /* MRS r0, SPSR. */
+  put_be32(image, (size_t)0x20, UINT32_C(0xe10f1000)); /* MRS r1, CPSR. */
+  put_be32(image, (size_t)0x24, UINT32_C(0xe59f2010)); /* LDR r2, [0x3c]. */
+  put_be32(image, (size_t)0x28, UINT32_C(0xe3a03004)); /* MOV r3, #4. */
+  put_be32(image, (size_t)0x2c, UINT32_C(0xe5823000)); /* STR r3, [r2]. */
+  put_be32(image, (size_t)0x30, UINT32_C(0xe25ef004)); /* SUBS pc, lr, #4. */
+  put_be32(image, (size_t)0x3c, FIQ_PENDING_CLEAR);
+}
+
+/* The FIQ negative control: branch to 0x1c with no delivery at all. The target
+   is an undefined instruction, so the guest stops there without a delivery
+   line and the tracer's `swi-vector` stays quiet. */
+static void build_export_fiq_jump(uint8_t *image) {
+  (void)memset(image, 0, EXCEPTION_IMAGE_SIZE);
+  put_be32(image, (size_t)0x00, UINT32_C(0xea000005)); /* B 0x1c. */
+  put_be32(image, (size_t)FIQ_VECTOR, OP_UNDEFINED);
+}
+
 /* WR-03: six accepted command bytes then a refused unaligned word store in the
    command window. The machine appends nothing for the refused store, so no
    identify completes; a tracer that appends on refused writes would print an
@@ -1912,6 +1952,8 @@ static int write_named_fixture(const char *name, const char *path) {
       {"data-abort", build_export_data_abort},
       {"data-abort-status", build_export_data_abort_status},
       {"data-abort-jump", build_export_data_abort_jump},
+      {"fiq", build_export_fiq},
+      {"fiq-jump", build_export_fiq_jump},
   };
   uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
   size_t index;
@@ -2065,16 +2107,6 @@ static void put_fiq_clear_handler(uint8_t *image, uint32_t clear_bits,
 static void put_fiq_return_only(uint8_t *image) {
   put_be32(image, (size_t)FIQ_VECTOR, UINT32_C(0xe25ef004));
 }
-
-/* The seven command-window stores of the authored 0x83 identify. */
-#define FIQ_IDENTIFY_OPS                                                       \
-  {OP_STR, XBUS_COMMAND + 0x00U, 0x00000083U},                                \
-      {OP_STR, XBUS_COMMAND + 0x04U, 0x00000000U},                            \
-      {OP_STR, XBUS_COMMAND + 0x08U, 0x00000000U},                            \
-      {OP_STR, XBUS_COMMAND + 0x0cU, 0x00000000U},                            \
-      {OP_STR, XBUS_COMMAND + 0x10U, 0x00000000U},                            \
-      {OP_STR, XBUS_COMMAND + 0x14U, 0x00000000U},                            \
-      {OP_STR, XBUS_COMMAND + 0x18U, 0x00000000U}
 
 /* FIQ-01: pending bit 29 raised by a completed authored sector read is
    delivered at the next boundary and not acknowledged by entry. */
@@ -2376,6 +2408,35 @@ static void test_fiq_abort_priority(void) {
   machine_destroy(instance);
 }
 
+/* FIQ-01/FIQ-02: a branch to the FIQ vector with no delivery is not reported
+   as an entry, and the guest stops on the undefined instruction at 0x1c. */
+static void test_fiq_jump_no_delivery(void) {
+  uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
+  machine *instance;
+  machine_stop stop;
+  event_log log = {0};
+  REQUIRE(image != NULL, "fiq-jump fixture allocation");
+  if (image == NULL) {
+    return;
+  }
+  build_export_fiq_jump(image);
+  instance = new_exception_machine(image);
+  free(image);
+  REQUIRE(instance != NULL, "fiq-jump machine create");
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance_observed(instance, UINT64_C(8), observe, &log, NULL,
+                                   &stop) == MACHINE_STATUS_UNSUPPORTED &&
+              stop.stage == MACHINE_STAGE_DECODE &&
+              stop.cpu_address == FIQ_VECTOR,
+          "a jump to the FIQ vector stops on the undefined instruction at 0x1c");
+  REQUIRE(find_exception(&log, MACHINE_EXCEPTION_FIQ, 0U) == NULL,
+          "a jump to the FIQ vector is not reported as delivery");
+  assert_non_exception_fields_zero(&log);
+  machine_destroy(instance);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && strncmp(argv[1], "--write-", 8U) == 0) {
     return write_named_fixture(argv[1] + 8, argv[2]) ? EXIT_SUCCESS
@@ -2407,6 +2468,7 @@ int main(int argc, char **argv) {
   test_fiq_no_ack_reentry();
   test_fiq_no_ack_clear();
   test_fiq_abort_priority();
+  test_fiq_jump_no_delivery();
   test_abort_entry_state();
   test_abort_retry();
   test_abort_byte_poll();
