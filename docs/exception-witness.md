@@ -43,9 +43,9 @@ Raised, pending and delivered are distinct. Raised is the sticky latch that `mac
 
 ## Authored controls
 
-The witness covers the `#8`, `#4` and `#0` returns, the no-written-status refusal, the shifted `MOVS pc, lr` refusal and the bank-leak return. It covers the abort entry state, a successful retry, a byte-width poll abort and retry, a post-indexed writeback abort, a re-abort when the handler changes nothing, the presence overrides, an unaligned poll read, a split budget, side-effect-free inspection, block and swap no-commit, and a terminal fetch from the poll window. It also covers the identify, status-valid, status-read, cursor, rollback, post-drain, reselect-drop, eighth-byte, nonzero-unit identify rejection and unchanged `0x10` READ controls.
+The witness covers the `#8`, `#4` and `#0` returns, the no-written-status refusal, the shifted `MOVS pc, lr` refusal and the bank-leak return. It covers the abort entry state, a successful retry, a byte-width poll abort and retry, a post-indexed writeback abort, a re-abort when the handler changes nothing, the presence overrides, an unaligned poll read, a split budget, side-effect-free inspection, block and swap no-commit, and a terminal fetch from the poll window. It also covers the identify, status-valid, status-read, cursor, rollback, post-drain, the different-unit reselect-drop, the same-unit re-select retention on both select widths, eighth-byte, nonzero-unit identify rejection and unchanged `0x10` READ controls.
 
-Every control fails when its guard is removed. The plan summary records the twenty-one guard-removal probes and the owning check for each. The two tracer controls are the `xbus-identify-refused` transcript (a refused command-window write must not append) and the `data-abort-status` transcript (the `expansion-status` line must render `bus=abort`).
+Every control fails when its guard is removed. Each plan summary records its guard-removal probes and the owning check for each. The two tracer controls are the `xbus-identify-refused` transcript (a refused command-window write must not append) and the `data-abort-status` transcript (the `expansion-status` line must render `bus=abort`).
 
 ## Limits and labelled assumptions
 
