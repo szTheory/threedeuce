@@ -16,11 +16,11 @@ tools/check.sh --write-game-fixture /tmp/threedeuce-game.bin
 tools/check.sh --write-sector-fixture /tmp/threedeuce-sector.bin
 ```
 
-The default gate runs strict C11 builds, boot/play/game/sector witnesses, trace smoke, static analysis, AddressSanitizer, UndefinedBehaviorSanitizer, and public-tree checks. The fixtures are raw 524288-byte source-generated images; exports are disposable.
+The default gate runs strict C11 builds, boot/play/game/sector witnesses, trace smoke, static analysis, AddressSanitizer, UndefinedBehaviorSanitizer, and public-tree checks. The boot, play, game and sector fixtures are raw 524288-byte source-generated images; the stock stand-in is a separate 1 MiB extent written only by `--write-stock-fixture` for the deck and try stock controls; exports are disposable.
 
 ## Interactive guest
 
-`fixtures/play_image.h` is an original Threedeuce reset guest. C code zero-fills a sparse big-endian word table; no assembler is needed at build/export time. No firmware or third-party guest code is included. It and `tests/play_witness.c` remain a test-only artifact: the preview no longer admits the play fixture. Two exports were byte-identical:
+`fixtures/play_image.h` is an original Threedeuce reset guest. C code zero-fills a sparse big-endian word table; no assembler is needed at build/export time. No firmware or third-party guest code is included. It and `tests/play_witness.c` remain a test-only artifact: the preview no longer admits the play fixture. Two builds of the same fixture are byte-identical; the exported fixtures are:
 
 | Fixture | Size | SHA-256 |
 | --- | ---: | --- |
@@ -50,7 +50,7 @@ A press after the prompt appears scores once: the score and streak increase, the
 
 Holding A for 30 consecutive field latches while the marker is idle restarts the game to blue with score 0, streak 0 and silence; the restart counter word `0x00001110` increments. A restart requires a completed prior result, so a hold that begins from reset is an early miss rather than a restart. There is no confirmation; the cleared score is the confirmation.
 
-`tools/check.sh --game-quick` replays a fixed input sequence on one machine advanced to each field boundary and on a second advanced in split budgets; the marker and background pixels, the score and streak fields, the state words and the PCM must match exactly at every checkpoint. Six one-word `put_word` mutations each remove one condition and produce their documented wrong outcome: no window check leaves the prompt amber past frame 61, no edge check re-misses a held A instead of idling, no rearm never updates the packet so a held A still sees prompts, no restart threshold keeps the score and leaves the counter 0, no miss cue leaves the miss silent, and no marker colour word stays blue at the prompt. Without the owner's stock opt-in, the preview admits only these exact 524288 bytes; any other image is refused at load.
+`tools/check.sh --game-quick` replays a fixed input sequence on one machine advanced to each field boundary and on a second advanced in split budgets; the marker and background pixels, the score and streak fields, the state words and the PCM must match exactly at every checkpoint. Six one-word `put_word` mutations each remove one condition and produce their documented wrong outcome: no window check leaves the prompt amber past frame 61, no edge check re-misses a held A instead of idling, no rearm never updates the packet so a held A still sees prompts, no restart threshold keeps the score and leaves the counter 0, no miss cue leaves the miss silent, and no marker colour word stays blue at the prompt. Without the owner's stock opt-in, the preview admits only these exact 524288 bytes; any other image is refused at load. The host gate re-exports the fixture and checks the game digest against the qualifier pin and both doc sites: this source-only record and the shipped install note.
 
 ## Sector guest
 

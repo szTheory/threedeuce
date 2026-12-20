@@ -36,7 +36,8 @@ diagnostic and a clean unload.
 
 This covers the authored diagnostic on that setup only. RetroPad A stays the
 logical input; Xbox B is the physical button that worked there. The ES-DE
-install kind and version were not recorded. Stock firmware is not observed
+install kind and version were not recorded. The 2026-12-17 session observed the
+retired play fixture, not the reaction game. Stock firmware is not observed
 here; the owner-local form is described in the marked section below.
 
 ## The three questions
@@ -168,9 +169,14 @@ It runs the installed launcher, so ES-DE needs no find rule for the core.
 ## What to expect
 
 - The RetroArch window opens with Threedeuce loaded and no error message.
-- A small blue mark sits at the top left of an otherwise black picture.
-- Holding physical Xbox B (RetroPad A; keyboard X in a desktop preview) turns
-  the mark red and plays a short tone; releasing returns it to blue.
+- A black picture with a 32×32 marker at the centre, the score at the top left
+  and the streak at the top right.
+- The marker is blue while idle and amber when a press window opens; pressing
+  physical Xbox B (RetroPad A; keyboard X in a desktop preview) while amber is a
+  green hit with a rising cue, and a missed window is a red miss with a falling
+  cue.
+- Holding Xbox B for about half a second while the marker is blue restarts to
+  blue with score 0; a hold needs at least one prior hit or miss.
 - Pacing is about 60 FPS; the overlay on the observed setup read 60.03.
 - View + Menu returns cleanly to ES-DE.
 
@@ -192,8 +198,9 @@ install kind used: flatpak / native / override  (an AppImage setup is recorded a
 install result: ok / refused (message):
 command-line launch: opened / did not open (message, no paths):
 ES-DE entry: shown / not shown / launched / not tried
-picture: blue mark top left upright and recognizable? yes/no/not observed
-pad: red + sound? yes/no/not observed     (which physical button)
+picture: black picture, 32×32 marker at the centre, score top left, streak top right? yes/no/not observed
+pad: press on amber is a green hit with a rising cue; a missed window is a red miss with a falling cue? yes/no/not observed     (which physical button)
+restart: hold A while blue after at least one prior hit or miss returns to blue and score 0? yes/no/not observed
 FPS: <number or not observed>
 exit: clean / hung / not observed
 stock attempt (optional)
