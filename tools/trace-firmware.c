@@ -87,8 +87,8 @@ typedef struct trace_state {
   machine_event_kind data_fault_kind;
   machine_access data_fault_access;
   /* The authored identify and status model. The command accumulator follows
-     the machine: a select-window write clears it and command-window writes
-     append one byte each. */
+     the machine: a write to exactly the select register clears it and accepted
+     (bus OK) command-window writes append one byte each. */
   uint8_t xbus_command_bytes[7];
   unsigned xbus_command_count;
   int xbus_identify_seen;
@@ -388,15 +388,18 @@ static void trace_event(void *context, const machine_event *event) {
     }
     (void)putchar('\n');
   }
-  /* The authored identify: a select-window write clears the command
-     accumulator, and command-window writes append their low byte in event
-     order. A seventh byte whose tag is 0x83 prints once. No command byte is
-     printed. */
+  /* The authored identify follows the machine's append rules: only an accepted
+     (bus OK) command-window write appends its low byte, and only a write to
+     exactly the select register clears the accumulator. A refused write in the
+     command window, and a write to a select-window neighbour, change nothing,
+     so the identify line never describes a command the machine rejected. A
+     seventh byte whose tag is 0x83 prints once. No command byte is printed. */
   if (event->kind == MACHINE_EVENT_WRITE &&
-      event->address >= TRACE_XBUS_SELECT && event->address < TRACE_XBUS_POLL) {
+      event->address == TRACE_XBUS_SELECT) {
     state->xbus_command_count = 0U;
   }
   if (event->kind == MACHINE_EVENT_WRITE &&
+      event->bus_status == MACHINE_BUS_OK &&
       event->address >= TRACE_XBUS_COMMAND && event->address < TRACE_XBUS_END) {
     if (state->xbus_command_count < 7U) {
       state->xbus_command_bytes[state->xbus_command_count] =

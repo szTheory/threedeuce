@@ -451,8 +451,16 @@ trace_smoke() {
   #   first command read. The identify raises bit 2; nothing delivers it.
   # data-abort: a poll read of selected absent unit one enters the data abort at
   #   0x10; the handler selects a present unit and returns with SUBS pc, lr, #8,
-  #   so the retried poll succeeds. The refused read prints as an abort access
-  #   and no terminal data-fault line appears.
+  #   so the retried poll succeeds. The select write is the first expansion
+  #   access, so the refused read is visible through data-abort-entry rather
+  #   than expansion-access; no terminal data-fault line appears.
+  # data-abort-status: a command write precedes the aborting poll, so the first
+  #   poll read after a command prints expansion-status with bus=abort and no
+  #   value. The handler selects a present unit and returns, and the retried
+  #   poll succeeds.
+  # xbus-identify-refused: six accepted command bytes then a refused unaligned
+  #   word store in the command window. The machine appends nothing for the
+  #   refused store, so no identify line prints.
   # data-abort-jump: a branch to the abort vector with no abort. No delivery
   #   line prints, so a vector fetch is not reported as an exception.
   # kernel-create-skip, -create-loop: the creation address counts only after a
@@ -498,7 +506,8 @@ trace_smoke() {
   done
   # The exception witness exports: each fixture runs twice and both runs must
   # match the pinned transcript, as above.
-  for name in xbus-identify data-abort data-abort-jump; do
+  for name in xbus-identify xbus-identify-refused data-abort data-abort-status \
+    data-abort-jump; do
     "$task_dir/exception_witness" "--write-$name" "$task_dir/$name.bin"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" > "$task_dir/$name.out"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" \
