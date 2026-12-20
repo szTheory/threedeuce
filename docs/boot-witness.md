@@ -170,7 +170,8 @@ Other supported forms:
   and user mode has none. Cold reset and a load zero the banks, which is a
   modelling choice.
 - A control write that selects another mode switches banks. The I and F bits
-  are stored and read back. No interrupt is delivered.
+  are stored and read back. FIQ delivery for CLIO pending bits 2 and 29 is
+  modelled; no IRQ is delivered.
 - In user mode an `MSR CPSR` changes the flags only. The control byte is
   ignored, even when it names an unmodelled mode. A write of both fields still
   refuses reserved bits.
@@ -369,8 +370,10 @@ The model has these open limits:
 - Byte swap, `STM` with the S bit (the user-bank store) and the refused S-bit forms
   of `LDM` stop at decode. Software interrupt and a recoverable data abort are
   modelled: a poll read of a selected absent expansion unit enters ABT at vector
-  `0x10` and returns through `SUBS pc, lr, #8`; FIQ delivery is Phase 27. Every
-  other failed access stops the machine and no hardware interrupt is delivered.
+  `0x10` and returns through `SUBS pc, lr, #8`; FIQ delivery for CLIO pending
+  bits 2 and 29 enters FIQ at `0x1c` when unmasked in mask bank 0 and CPSR F is
+  clear. Every
+  other failed access stops the machine and no IRQ is delivered.
   The exception entry and return evidence is recorded in
   [the exception witness](exception-witness.md).
 
@@ -419,8 +422,9 @@ A write to a set address turns on the bits that are one in the value. A write
 to a clear address turns them off. The CLIO pending word at `0x03400040` and
 its clear at `0x03400044` behave as before.
 
-**No interrupt is delivered, timers do not count and nothing is protected.**
-The masks, timer words, fence enable and fence words are only stored. Real hardware would
+**No IRQ is delivered, timers do not count and nothing is protected.** FIQ
+delivery for CLIO pending bits 2 and 29 is modelled. The masks, timer words, fence
+enable and fence words are only stored. Real hardware would
 probably take vertical interrupts during this part of the boot.
 
 The machine counts the word writes it accepts and drops: those to
@@ -660,7 +664,8 @@ since reset, as eight hex digits, and prints only when one is nonzero. Raised
 is not delivered: the line reports the sticky raised latch, not that the guest
 took an interrupt. A raised bit is separate from pending (the `0x03400040`
 level, cleared by a `0x03400044` write) and from delivered (an actual interrupt
-entry). Identify raises bit 2; nothing delivers it in this phase. The data
+entry). Identify raises bit 2; Phase 27 delivers bits 2 and 29 as FIQ when
+unmasked in mask bank 0 and F is clear. The data
 abort is an exception entry, not an interrupt delivery. Only the gate can
 reach a nonzero value with an authored guest, because the authored sector
 provider exists under `TRACE_AUTHORED_MEDIA`, which only `tools/check.sh`
@@ -727,7 +732,7 @@ show that the operator task works.
 A `swi-vector` line reports the first successful supervisor-mode DRAM fetch of
 `0x00000008` after `operator-code`. It relies on software interrupt being the
 only exception that enters at this vector: a data abort enters ABT at `0x10`
-and FIQ, in Phase 27, enters FIQ at `0x1c`, so neither prints this line. After
+and a FIQ enters FIQ at `0x1c`, so neither prints this line. After
 a user-mode fetch, nothing else leads to supervisor mode at `0x08`. A
 `swi-return` line reports the first successful user-mode DRAM
 fetch of `0x00020a30` after `swi-vector`. That address comes from static

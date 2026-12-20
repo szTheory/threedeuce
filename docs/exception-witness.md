@@ -1,6 +1,6 @@
 # Phase 24 exception witnesses
 
-The source-only exception witnesses run authored reset guests through the shared machine core. They establish exception entry and return state, the absent-unit data abort, the expansion-bus presence model and the poll/status model. They do not establish a frontend launch, physical playback, hardware timing, or OEM compatibility.
+The source-only exception witnesses run authored reset guests through the shared machine core. They establish exception entry and return state, the absent-unit data abort, FIQ delivery for pending expansion sources, the expansion-bus presence model and the poll/status model. They do not establish a frontend launch, physical playback, hardware timing, or OEM compatibility.
 
 ## Replay and export
 
@@ -11,7 +11,7 @@ tools/check.sh --platform
 tools/check.sh
 ```
 
-`tools/check.sh --exception-quick` builds and runs `tests/exception_witness.c`. The canonical gate also runs the witness under AddressSanitizer and UndefinedBehaviorSanitizer, passes it through the static analyzer, and compares the three pinned transcripts (`xbus-identify`, `data-abort`, `data-abort-jump`) twice each. The witness binary also exports its guests by name with `--write-<name> PATH`; the exports are disposable.
+`tools/check.sh --exception-quick` builds and runs `tests/exception_witness.c`. The canonical gate also runs the witness under AddressSanitizer and UndefinedBehaviorSanitizer, passes it through the static analyzer, and compares the four pinned transcripts (`xbus-identify`, `data-abort`, `data-abort-jump`, `fiq`) twice each. The witness binary also exports its guests by name with `--write-<name> PATH`; the exports are disposable.
 
 ## Authored guest
 
@@ -21,13 +21,15 @@ The abort guest clears `I` and `F`, selects an absent expansion unit and reads t
 
 ## The model
 
-One shared entry helper reads the old status before the bank switch and writes the link register and saved status after it. Software interrupt enters SVC at vector `0x08`; an absent-unit poll abort enters ABT at vector `0x10`; FIQ delivery is Phase 27 and will enter FIQ at vector `0x1c`.
+One shared entry helper reads the old status before the bank switch and writes the link register and saved status after it. Software interrupt enters SVC at vector `0x08`; an absent-unit poll abort enters ABT at vector `0x10`; FIQ entry at vector 0x1c runs in FIQ mode. FIQ entry sets `SPSR_fiq` to the old CPSR, `LR_fiq` to the next instruction plus four, and F and I; R8–R12 are banked by the same mode switch, so no register leaks to or from another bank. The return is the existing `SUBS pc, lr, #4` matcher, and every other S-bit write to the program counter stays refused.
+
+FIQ delivery is gated on three conditions: the source is pending, the same bit is set in mask bank 0 (a set bit unmasks), and CPSR F is clear. Only CLIO pending bit 2 (expansion bus) and bit 29 (expansion DMA) are sources; every other pending bit stays undelivered. Mask bank 1 is stored-only for these two bits. A masked or F-set source stays pending and undelivered. Entry does not acknowledge: the pending word is unchanged, so delivery is level-triggered and a handler that returns without clearing the bit re-enters. A synchronous data abort is taken during the faulting instruction while the FIQ check runs at the next boundary, so the abort wins a contested boundary and the FIQ stays pending.
 
 | Exception | Return instruction | Notes |
 | --- | --- | --- |
 | Software interrupt | `MOVS pc, lr` | Existing fetch-keyed `swi-vector` and `swi-return` lines stay. |
 | Data abort | `SUBS pc, lr, #8` | The retry target is the faulting instruction. |
-| FIQ (Phase 27) | `SUBS pc, lr, #4` | The decoder is shared; delivery is not in this phase. |
+| FIQ | `SUBS pc, lr, #4` | Enters at `0x1c` in FIQ mode when a source is pending and unmasked in mask bank 0 with CPSR F clear. |
 
 The return decoder accepts only the immediate `SUB` form with `Rn = 14`, `Rd = 15` and `S = 1`, and only with a written saved status for the current mode. A shifted `MOVS pc, lr`, an `S = 0` form, `SBCS` and register-operand forms stay refused.
 
@@ -37,15 +39,17 @@ Presence is a labelled model. Unit zero and the `0x0F`/`0x8F` special buffer are
 
 `AbortBits` at `0x03300020` latches bit 2 when the abort is entered. A zero write clears the latch and a nonzero write keeps the existing unmapped refusal.
 
-The tracer reports the first identify, the first status-valid poll read, the first status response read, the first data-abort entry and the first data-abort return, once each. The abort entry and return are keyed on the explicit exception event, never on a fetch at the vector, so an authored jump to `0x10` prints no delivery line. The identify and status lines are keyed on the authored model and carry no firmware-derived command or status bytes. The command accumulator follows the machine: only an accepted command-window write appends and only a write to exactly the select register clears. When a command write precedes the aborting poll, the first poll read after the command is the refused one, so the `expansion-status` line carries `bus=abort` and no value.
+The tracer reports the first identify, the first status-valid poll read, the first status response read, the first data-abort entry, the first data-abort return, and a `fiq-entry` line on the first FIQ entry and a `fiq-return` line on the first FIQ return, once each. The abort and FIQ entries and returns are keyed on the explicit exception event, never on a fetch at the vector, so an authored jump to `0x10` or `0x1c` prints no delivery line; `swi-vector` stays SVC-only and does not print for a FIQ. The identify and status lines are keyed on the authored model and carry no firmware-derived command or status bytes. The command accumulator follows the machine: only an accepted command-window write appends and only a write to exactly the select register clears. When a command write precedes the aborting poll, the first poll read after the command is the refused one, so the `expansion-status` line carries `bus=abort` and no value.
 
-Raised, pending and delivered are distinct. Raised is the sticky latch that `machine_raised_interrupts` reports; pending is the `0x03400040` level, cleared by a `0x03400044` write; delivered is an actual interrupt entry, which this phase does not perform. Identify raises bit 2 and nothing delivers it here. The data abort is an exception entry, not an interrupt delivery.
+Raised, pending and delivered are distinct. Raised is the sticky latch that `machine_raised_interrupts` reports; pending is the `0x03400040` level, cleared by a `0x03400044` write; delivered is an actual interrupt entry; Phase 27 delivers CLIO pending bits 2 and 29 as FIQ when unmasked in mask bank 0 and CPSR F is clear, and identify's bit 2 is delivered once its mask bit is set and F is clear. The data abort is an exception entry, not an interrupt delivery.
 
 ## Authored controls
 
 The witness covers the `#8`, `#4` and `#0` returns, the no-written-status refusal, the shifted `MOVS pc, lr` refusal and the bank-leak return. It covers the abort entry state, a successful retry, a byte-width poll abort and retry, a post-indexed writeback abort, a re-abort when the handler changes nothing, the presence overrides, an unaligned poll read, a split budget, side-effect-free inspection, block and swap no-commit, and a terminal fetch from the poll window. It also covers the identify, status-valid, status-read, cursor, rollback, post-drain, the different-unit reselect-drop, the same-unit re-select retention on both select widths, eighth-byte, nonzero-unit identify rejection and unchanged `0x10` READ controls.
 
-Every control fails when its guard is removed. Each plan summary records its guard-removal probes and the owning check for each. The two tracer controls are the `xbus-identify-refused` transcript (a refused command-window write must not append) and the `data-abort-status` transcript (the `expansion-status` line must render `bus=abort`).
+For FIQ it covers the entry state (`SPSR_fiq` is the old CPSR exactly, `LR_fiq` is the next instruction plus four, F and I are set, the FIQ bank starts zeroed and the SVC bank is restored intact, and the handler returns with `SUBS pc, lr, #4`), bit 29 delivered by a completed authored sector read, the mask-bank-0-clear and F-set negatives, the no-acknowledge pair (an uncleared source re-enters; a cleared one does not), abort-over-FIQ priority, and the tracer entry, return and jump negative.
+
+Every control fails when its guard is removed. Each plan summary records its guard-removal probes and the owning check for each. The three tracer controls are the `xbus-identify-refused` transcript (a refused command-window write must not append), the `data-abort-status` transcript (the `expansion-status` line must render `bus=abort`), and the `fiq-jump` transcript (a branch to `0x1c` with no delivery must print no delivery line).
 
 ## Limits and labelled assumptions
 
@@ -56,7 +60,9 @@ Every control fails when its guard is removed. Each plan summary records its gua
 - Identify completes for selected unit zero only. Identify proper and real status bytes stay unclaimed; the twelve response bytes are authored from the public 1994 layout and their values are assumptions.
 - The poll byte composer is an authored model. The bit positions are public-header facts; the exact composer value, the STAT_VALID meaning and the idle `0xFF` choice are assumptions.
 - The zero-write clear of `AbortBits` and the bit-2 cause are assumptions. A nonzero clear convention would need its own named assumption.
-- No board was measured and no stock firmware was run for this record.
+- The FIQ source set, the mask bank 0 polarity and the priority reading are labelled assumptions. Only pending bits 2 and 29 are sources, a set bit in mask bank 0 unmasks while mask bank 1 is stored-only for these two, and a synchronous data abort wins a contested boundary because the FIQ check runs at the next instruction boundary. No board was measured for any of the three.
+- The stock path did not exercise the FIQ vector and no stock run was made for this record; the stock build's timer words stay non-counting.
+- No board was measured and no stock firmware was run for this record. There is no player-visible change in this phase.
 
 ## References
 
