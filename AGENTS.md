@@ -10,6 +10,18 @@
 - Use the [maintainer workflow](docs/maintainer-workflow.md). If an authorized
   planning checkout is available, keep OpenGSD source commits disabled for
   planning and use its separate save command at workflow checkpoints.
+- End every milestone with a release. Merge to `main` with the required checks
+  green, cut an annotated `vX.Y.Z` tag on the merge commit, and let the
+  tag-triggered `Release` workflow create the GitHub Release from
+  `docs/releases/`. `main` CI green and a clean tree are prerequisites for the
+  next milestone. The Deck package is owner-only and is not a release asset.
+- At each milestone step, refresh the rolling roadmap across immediate,
+  near-, mid-, and long-term horizons. Compare candidates against current
+  evidence, select the next one, and use focused, inexpensive read-only
+  subagents to scope and challenge it until another pass is unlikely to
+  change a decision. Give OpenGSD the recommended outcome, acceptance
+  evidence, prerequisites, and open decisions. Leave formal phase discussion,
+  planning, execution, and verification to their downstream workflows.
 - Run bounded tests in the background by default. Give refusals and the first
   guest stop path-free diagnostics. Distinguish guest progress, frame/PCM
   callbacks, actual frontend launch and observed play. Retain an authored
