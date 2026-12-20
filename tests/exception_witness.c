@@ -772,7 +772,9 @@ static void test_xbus_same_unit_retains_response(void) {
       {OP_LDR(7), XBUS_POLL, 0U},
       {OP_LDRB(4), XBUS_COMMAND, 0U},
       {OP_LDRB(5), XBUS_COMMAND, 0U},
-      {OP_STR, XBUS_SELECT, 0x00000000U},
+      /* The nonzero upper byte pins the truncated comparison: the stored unit
+         is still zero, so a full-word comparison would wrongly drop. */
+      {OP_STR, XBUS_SELECT, 0x00000100U},
       {OP_LDR(6), XBUS_POLL, 0U},
       {OP_LDRB(8), XBUS_COMMAND, 0U},
       {OP_STR, XBUS_SELECT, 0x0000000fU},
