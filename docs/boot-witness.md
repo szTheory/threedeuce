@@ -369,7 +369,7 @@ The model has these open limits:
 - Byte swap, `STM` with the S bit (the user-bank store) and the refused S-bit forms
   of `LDM` stop at decode. Software interrupt and a recoverable data abort are
   modelled: a poll read of a selected absent expansion unit enters ABT at vector
-  `0x10` and returns through `SUBS pc, lr, #8`; FIQ delivery is Phase 26. Every
+  `0x10` and returns through `SUBS pc, lr, #8`; FIQ delivery is Phase 27. Every
   other failed access stops the machine and no hardware interrupt is delivered.
   The exception entry and return evidence is recorded in
   [the exception witness](exception-witness.md).
@@ -727,7 +727,7 @@ show that the operator task works.
 A `swi-vector` line reports the first successful supervisor-mode DRAM fetch of
 `0x00000008` after `operator-code`. It relies on software interrupt being the
 only exception that enters at this vector: a data abort enters ABT at `0x10`
-and FIQ, in Phase 26, enters FIQ at `0x1c`, so neither prints this line. After
+and FIQ, in Phase 27, enters FIQ at `0x1c`, so neither prints this line. After
 a user-mode fetch, nothing else leads to supervisor mode at `0x08`. A
 `swi-return` line reports the first successful user-mode DRAM
 fetch of `0x00020a30` after `swi-vector`. That address comes from static

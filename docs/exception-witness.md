@@ -21,13 +21,13 @@ The abort guest clears `I` and `F`, selects an absent expansion unit and reads t
 
 ## The model
 
-One shared entry helper reads the old status before the bank switch and writes the link register and saved status after it. Software interrupt enters SVC at vector `0x08`; an absent-unit poll abort enters ABT at vector `0x10`; FIQ delivery is Phase 26 and will enter FIQ at vector `0x1c`.
+One shared entry helper reads the old status before the bank switch and writes the link register and saved status after it. Software interrupt enters SVC at vector `0x08`; an absent-unit poll abort enters ABT at vector `0x10`; FIQ delivery is Phase 27 and will enter FIQ at vector `0x1c`.
 
 | Exception | Return instruction | Notes |
 | --- | --- | --- |
 | Software interrupt | `MOVS pc, lr` | Existing fetch-keyed `swi-vector` and `swi-return` lines stay. |
 | Data abort | `SUBS pc, lr, #8` | The retry target is the faulting instruction. |
-| FIQ (Phase 26) | `SUBS pc, lr, #4` | The decoder is shared; delivery is not in this phase. |
+| FIQ (Phase 27) | `SUBS pc, lr, #4` | The decoder is shared; delivery is not in this phase. |
 
 The return decoder accepts only the immediate `SUB` form with `Rn = 14`, `Rd = 15` and `S = 1`, and only with a written saved status for the current mode. A shifted `MOVS pc, lr`, an `S = 0` form, `SBCS` and register-operand forms stay refused.
 
