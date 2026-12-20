@@ -1466,11 +1466,13 @@ case "$mode" in
     compile_play
     compile_game
     compile_sector
+    compile_exception
     "$cc" $strict_flags -fsyntax-only src/libretro_preview.c
     "$task_dir/boot_witness"
     "$task_dir/play_witness"
     "$task_dir/game_witness"
     "$task_dir/sector_witness"
+    "$task_dir/exception_witness"
     trace_smoke
     if [ "$(uname -s)" = Darwin ]; then
       try_preview_control
@@ -1567,6 +1569,7 @@ case "$mode" in
     compile_play
     compile_game
     compile_sector
+    compile_exception
     compile_libretro_sources
     "$cc" $strict_flags -fsyntax-only tools/measure-rtf.c
     "$task_dir/boot_witness"
@@ -1575,6 +1578,7 @@ case "$mode" in
     game_fixture_pin
     game_fixture_pin_control
     "$task_dir/sector_witness"
+    "$task_dir/exception_witness"
 
     # The sanitizer build repeats the same finite, guest-budgeted source-only
     # cases with fail-fast AddressSanitizer and UndefinedBehaviorSanitizer.
@@ -1611,6 +1615,15 @@ case "$mode" in
     ASAN_OPTIONS=halt_on_error=1 \
       UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
       "$task_dir/sector_witness-sanitized"
+    # The exception witness repeats the entry, return, presence and abort
+    # controls under both sanitizers.
+    # shellcheck disable=SC2086
+    "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
+      -fsanitize=address,undefined src/machine.c tests/exception_witness.c \
+      -o "$task_dir/exception_witness-sanitized"
+    ASAN_OPTIONS=halt_on_error=1 \
+      UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+      "$task_dir/exception_witness-sanitized"
     # The preview core and its ABI test, for the held frame, silence and
     # admission paths that only the adapter has.
     # shellcheck disable=SC2086
@@ -1630,7 +1643,8 @@ case "$mode" in
     # Static analysis runs on the core and all host-side consumers. Analyzer
     # reports are confined to the task-owned temporary directory.
     for source in src/machine.c tests/boot_witness.c tests/play_witness.c \
-      tests/game_witness.c tests/sector_witness.c tools/trace-firmware.c \
+      tests/game_witness.c tests/sector_witness.c tests/exception_witness.c \
+      tools/trace-firmware.c \
       src/libretro_preview.c tests/libretro_preview_abi.c tools/measure-rtf.c; do
       analyze_source "$source"
     done
