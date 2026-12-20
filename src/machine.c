@@ -1105,12 +1105,17 @@ static machine_status write_word_at(machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_XBUS_SELECT) {
-    instance->xbus_selected = (uint8_t)value;
+    uint8_t selected = (uint8_t)value;
+    /* XBUS-10: a re-select of the unit already selected retains only the
+       queued identify response and its read cursor. Every other reset below
+       still applies. A different unit drops the queued response. The enables
+       and the bit-2 latch are deliberately left alone (labelled choices). */
+    if (selected != instance->xbus_selected) {
+      instance->xbus_status_length = (size_t)0;
+      instance->xbus_status_cursor = (size_t)0;
+    }
+    instance->xbus_selected = selected;
     instance->xbus_command_length = (size_t)0;
-    /* A reselect drops a queued response. The enables and the bit-2 latch are
-       deliberately left alone (labelled choices). */
-    instance->xbus_status_length = (size_t)0;
-    instance->xbus_status_cursor = (size_t)0;
     instance->xbus_dma_address = UINT32_C(0);
     instance->xbus_dma_length = UINT32_C(0);
     instance->xbus_dma_address_written = 0;

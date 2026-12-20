@@ -624,9 +624,10 @@ static void test_xbus_post_drain(void) {
   machine_destroy(instance);
 }
 
-/* XBUS-07: a reselect drops a queued identify response on both select paths.
-   After the reselect the poll byte has no STAT_VALID, a command read returns
-   zero, and a fresh identify still starts at index zero. */
+/* XBUS-10: a different-unit reselect drops a queued identify response on both
+   select paths. After the reselect the poll byte has no STAT_VALID, a command
+   read returns zero, and a fresh identify after re-selecting unit zero starts
+   at index zero. */
 static void check_reselect_drops_response(const guest_op *ops, size_t count,
                                           const char *label) {
   uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
@@ -643,6 +644,9 @@ static void check_reselect_drops_response(const guest_op *ops, size_t count,
   if (instance == NULL) {
     return;
   }
+  /* The drop case selects a different unit, so make unit one present. This is
+     a control-only fact and does not change the model. */
+  REQUIRE(machine_set_xbus_unit(instance, 1U, 1) == MACHINE_STATUS_OK, label);
   REQUIRE(machine_advance(instance, 1U + 3U * count, NULL, NULL, &stop) ==
               MACHINE_STATUS_BUDGET,
           label);
@@ -665,9 +669,10 @@ static void test_xbus_reselect_drops_response(void) {
       {OP_STR, XBUS_COMMAND + 0x10U, 0x00000000U},
       {OP_STR, XBUS_COMMAND + 0x14U, 0x00000000U},
       {OP_STR, XBUS_COMMAND + 0x18U, 0x00000000U},
-      {OP_STR, XBUS_SELECT, 0x00000000U},
+      {OP_STR, XBUS_SELECT, 0x00000001U},
       {OP_LDR(4), XBUS_POLL, 0U},
       {OP_LDR(5), XBUS_COMMAND, 0U},
+      {OP_STR, XBUS_SELECT, 0x00000000U},
       {OP_STR, XBUS_COMMAND + 0x00U, 0x00000083U},
       {OP_STR, XBUS_COMMAND + 0x04U, 0x00000000U},
       {OP_STR, XBUS_COMMAND + 0x08U, 0x00000000U},
@@ -686,9 +691,10 @@ static void test_xbus_reselect_drops_response(void) {
       {OP_STR, XBUS_COMMAND + 0x10U, 0x00000000U},
       {OP_STR, XBUS_COMMAND + 0x14U, 0x00000000U},
       {OP_STR, XBUS_COMMAND + 0x18U, 0x00000000U},
-      {OP_STRB, XBUS_SELECT, 0x00000000U},
+      {OP_STRB, XBUS_SELECT, 0x00000001U},
       {OP_LDR(4), XBUS_POLL, 0U},
       {OP_LDR(5), XBUS_COMMAND, 0U},
+      {OP_STRB, XBUS_SELECT, 0x00000000U},
       {OP_STR, XBUS_COMMAND + 0x00U, 0x00000083U},
       {OP_STR, XBUS_COMMAND + 0x04U, 0x00000000U},
       {OP_STR, XBUS_COMMAND + 0x08U, 0x00000000U},
@@ -702,6 +708,95 @@ static void test_xbus_reselect_drops_response(void) {
                                 "the word reselect guest runs");
   check_reselect_drops_response(byte_ops, COUNT_OF(byte_ops),
                                 "the byte reselect guest runs");
+}
+
+/* XBUS-10: a same-unit re-select retains the queued identify response and its
+   read cursor on both select paths. The helper asserts the four lifecycle
+   points from values the op array captured: STAT_VALID and the first two
+   authored bytes after the identify; STAT_VALID and the third authored byte
+   after the same-unit re-select; a dropped response after a different-unit
+   select; and a cleared status after the drain. A cursor reset would fail the
+   third-byte assertion, and a dropped response would fail the retention
+   assertion. */
+static void check_same_unit_retains_response(const guest_op *ops, size_t count,
+                                             const char *label) {
+  uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
+  machine *instance;
+  machine_stop stop;
+  REQUIRE(image != NULL, label);
+  if (image == NULL) {
+    return;
+  }
+  build_ops_image(image, ops, count, OP_SPIN);
+  instance = new_exception_machine(image);
+  free(image);
+  REQUIRE(instance != NULL, label);
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance(instance, 1U + 3U * count, NULL, NULL, &stop) ==
+              MACHINE_STATUS_BUDGET,
+          label);
+  REQUIRE(reg_is(instance, 7U, UINT32_C(0x10)),
+          "the identify sets STAT_VALID before the re-select");
+  REQUIRE(reg_is(instance, 4U, UINT32_C(0x83)) &&
+              reg_is(instance, 5U, UINT32_C(0x00)),
+          "the first two authored bytes read before the re-select");
+  REQUIRE(reg_is(instance, 6U, UINT32_C(0x10)),
+          "a same-unit re-select retains STAT_VALID");
+  REQUIRE(reg_is(instance, 8U, UINT32_C(0x10)),
+          "the same-unit re-select keeps the cursor at the third byte");
+  REQUIRE(reg_is(instance, 9U, UINT32_C(0)) &&
+              reg_is(instance, 10U, UINT32_C(0)),
+          "a different-unit select drops the response and clears STAT_VALID");
+  REQUIRE(reg_is(instance, 11U, UINT32_C(0)),
+          "draining the response clears STAT_VALID");
+  machine_destroy(instance);
+}
+
+static void test_xbus_same_unit_retains_response(void) {
+  static const guest_op word_ops[] = {
+      {OP_STR, XBUS_SELECT, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x00U, 0x00000083U},
+      {OP_STR, XBUS_COMMAND + 0x04U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x08U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x0cU, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x10U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x14U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x18U, 0x00000000U},
+      {OP_LDR(7), XBUS_POLL, 0U},
+      {OP_LDRB(4), XBUS_COMMAND, 0U},
+      {OP_LDRB(5), XBUS_COMMAND, 0U},
+      {OP_STR, XBUS_SELECT, 0x00000000U},
+      {OP_LDR(6), XBUS_POLL, 0U},
+      {OP_LDRB(8), XBUS_COMMAND, 0U},
+      {OP_STR, XBUS_SELECT, 0x0000000fU},
+      {OP_LDR(9), XBUS_POLL, 0U},
+      {OP_LDRB(10), XBUS_COMMAND, 0U},
+      {OP_STR, XBUS_SELECT, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x00U, 0x00000083U},
+      {OP_STR, XBUS_COMMAND + 0x04U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x08U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x0cU, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x10U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x14U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x18U, 0x00000000U},
+      {OP_LDRB(0), XBUS_COMMAND, 0U},
+      {OP_LDRB(0), XBUS_COMMAND, 0U},
+      {OP_LDRB(0), XBUS_COMMAND, 0U},
+      {OP_LDRB(0), XBUS_COMMAND, 0U},
+      {OP_LDRB(0), XBUS_COMMAND, 0U},
+      {OP_LDRB(0), XBUS_COMMAND, 0U},
+      {OP_LDRB(0), XBUS_COMMAND, 0U},
+      {OP_LDRB(0), XBUS_COMMAND, 0U},
+      {OP_LDRB(0), XBUS_COMMAND, 0U},
+      {OP_LDRB(0), XBUS_COMMAND, 0U},
+      {OP_LDRB(0), XBUS_COMMAND, 0U},
+      {OP_LDRB(0), XBUS_COMMAND, 0U},
+      {OP_LDR(11), XBUS_POLL, 0U},
+  };
+  check_same_unit_retains_response(word_ops, COUNT_OF(word_ops),
+                                   "the word same-unit reselect guest runs");
 }
 
 /* XBUS-07: a block load that crosses the window end fails and restores the
@@ -1794,6 +1889,7 @@ int main(int argc, char **argv) {
   test_xbus_word_read_consumes_one();
   test_xbus_post_drain();
   test_xbus_reselect_drops_response();
+  test_xbus_same_unit_retains_response();
   test_xbus_block_load_rollback();
   test_xbus_inspect_side_effect_free();
   test_xbus_eighth_byte();
