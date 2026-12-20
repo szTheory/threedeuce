@@ -118,7 +118,7 @@ launch() {
   fi
   [ -n "$core" ] && [ -f "$core" ] || { echo "core refused: not installed (run install)" >&2; exit 2; }
   if [ "$kind" = flatpak ] && have_flatpak_app $flatpak_id; then
-    echo "launching authored preview via Flatpak RetroArch; press RetroPad A (physical Xbox B on the Deck setup the owner reported; keyboard X in a desktop preview) when the marker turns amber for a hit, and hold A while it is blue to restart"
+    echo "launching authored preview via Flatpak RetroArch; press RetroPad A (physical Xbox B on the Deck setup the owner reported; keyboard X in a desktop preview) when the marker turns amber for a hit, and hold A while it is blue, after at least one hit or miss, to restart"
     exec flatpak run $flatpak_id "$@" -L "$core" "$content"
   fi
   ra=${THREEDEUCE_RETROARCH:-}
@@ -130,7 +130,7 @@ launch() {
     else ra=$(find_appimage_ra) || ra=; fi
   fi
   [ -n "$ra" ] && [ -x "$ra" ] || { echo "RetroArch not found" >&2; exit 2; }
-  echo "launching authored preview; press RetroPad A (physical Xbox B on the Deck setup the owner reported; keyboard X in a desktop preview) when the marker turns amber for a hit, and hold A while it is blue to restart"
+  echo "launching authored preview; press RetroPad A (physical Xbox B on the Deck setup the owner reported; keyboard X in a desktop preview) when the marker turns amber for a hit, and hold A while it is blue, after at least one hit or miss, to restart"
   exec "$ra" "$@" -L "$core" "$content"
 }
 

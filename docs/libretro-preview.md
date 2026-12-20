@@ -39,9 +39,9 @@ Core** to select Threedeuce and **Load Content** to select
 the top left and streak 0 at the top right. Press RetroPad A when the marker
 turns amber: a green marker is a hit, with a rising cue and a higher score and
 streak; a red marker is a miss, with a falling cue and a streak reset. Hold A
-for about half a second while the marker is blue to restart. The package
-contains the authored reaction game, not OEM firmware, retail games, saves, or
-external assets.
+for about half a second while the marker is blue, after at least one hit or miss,
+to restart. The package contains the authored reaction game, not OEM firmware,
+retail games, saves, or external assets.
 
 The core can take exactly a 1 MiB image only when the owner sets a separate
 local stock option that this package neither contains nor enables; the package
@@ -81,8 +81,9 @@ overwrite an EmuDeck-managed file.
 
 On the Deck setup the owner reported, a press of physical Xbox B (RetroPad A
 logical; keyboard X in a desktop preview) when the marker turns amber is a green hit with a rising cue;
-holding A while the marker is blue restarts, and the hold's starting press shows
-the early miss first. View + Menu returns to ES-DE.
+holding A while the marker is blue, after at least one hit or miss, restarts,
+and the hold's starting press shows the early miss first. View + Menu returns to
+ES-DE.
 
 The package is authored-only: it carries no firmware, and the helper unsets
 `THREEDEUCE_PREVIEW_STOCK` on every run. The helper checks only the `.td3diag`

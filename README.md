@@ -18,8 +18,8 @@ your score and the number at the top right is your streak. Press RetroPad A
 (keyboard X by default) when the marker turns amber. A green marker is a hit:
 the score and streak increase and a rising cue plays. A red marker is a miss:
 the streak returns to 0 and a falling cue plays. To restart, hold A for about
-half a second while the marker is blue; the score and streak return to 0 with no
-confirmation. To use a RetroArch installed elsewhere, set `THREEDEUCE_RETROARCH`
+half a second while the marker is blue after at least one hit or miss; the score
+and streak return to 0 with no confirmation. To use a RetroArch installed elsewhere, set `THREEDEUCE_RETROARCH`
 to its program. Extra arguments go to RetroArch. Relative paths, in the variable
 or the arguments, start from the directory you run the command in.
 
