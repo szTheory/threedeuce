@@ -1348,12 +1348,17 @@ static machine_status read_byte_at(const machine *instance, uint32_t address,
 static machine_status write_byte_at(machine *instance, uint32_t address,
                                     uint8_t value) {
   if (address == MACHINE_XBUS_SELECT) {
+    /* XBUS-10: mirror the word path. A re-select of the unit already selected
+       retains only the queued identify response and its read cursor; a
+       different unit drops it. Every other reset below still applies. The
+       enables and the bit-2 latch are deliberately left alone (labelled
+       choices). */
+    if (value != instance->xbus_selected) {
+      instance->xbus_status_length = (size_t)0;
+      instance->xbus_status_cursor = (size_t)0;
+    }
     instance->xbus_selected = value;
     instance->xbus_command_length = (size_t)0;
-    /* A reselect drops a queued response. The enables and the bit-2 latch are
-       deliberately left alone (labelled choices). */
-    instance->xbus_status_length = (size_t)0;
-    instance->xbus_status_cursor = (size_t)0;
     instance->xbus_dma_address = UINT32_C(0);
     instance->xbus_dma_length = UINT32_C(0);
     instance->xbus_dma_address_written = 0;
