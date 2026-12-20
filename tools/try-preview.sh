@@ -195,7 +195,7 @@ if [ -z "$stock" ]; then
   tools/check.sh --write-game-fixture "$content" >> "$log" 2>&1 ||
     build_failed 'The authored diagnostic was not written.'
 
-  echo "Starting the authored preview. Press A when the marker turns amber; the top-left number is the score and the top-right number is the streak. Green is a hit with a rising cue, red is a miss with a falling cue, and holding A for about half a second while the marker is blue restarts."
+  echo "Starting the authored preview. Press A when the marker turns amber; the top-left number is the score and the top-right number is the streak. Green is a hit with a rising cue, red is a miss with a falling cue, and holding A for about half a second while the marker is blue restarts after at least one hit or miss."
   # Relative paths among the extra arguments mean what they meant to the caller.
   cd "$caller"
   exec "$program" "$@" -L "$core" "$content"
