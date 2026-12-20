@@ -9,10 +9,12 @@ tools/check.sh --boot-quick
 tools/check.sh --boot-trace-check
 tools/check.sh --play-quick
 tools/check.sh --game-quick
+tools/check.sh --second-quick
 tools/check.sh --sector-quick
 tools/check.sh
 tools/check.sh --write-play-fixture /tmp/threedeuce-play.bin
 tools/check.sh --write-game-fixture /tmp/threedeuce-game.bin
+tools/check.sh --write-second-fixture /tmp/threedeuce-second.bin
 tools/check.sh --write-sector-fixture /tmp/threedeuce-sector.bin
 ```
 
@@ -25,6 +27,7 @@ The default gate runs strict C11 builds, boot/play/game/sector witnesses, trace 
 | Fixture | Size | SHA-256 |
 | --- | ---: | --- |
 | Game guest | 524288 bytes | `2ec3ec563690fbacf934e10efb44a501571011262077d35111fefd68c4a679d2` |
+| Second guest | 524288 bytes | `52e4bd16bbac65a72769075cad8161f2c3f400724f4f0860e3ea095f96ae6461` |
 | Interactive guest | 524288 bytes | `8ced648b2c86cabd4af36274044173815cf0843514684ad4cbeaf08a0ac35ca9` |
 | Sector guest | 524288 bytes | `ef87bce0aa2700cc26d1099ab2305aea59d1fd5df853d751cb393a6228137843` |
 
@@ -51,6 +54,18 @@ A press after the prompt appears scores once: the score and streak increase, the
 Holding A for 30 consecutive field latches while the marker is idle restarts the game to blue with score 0, streak 0 and silence; the restart counter word `0x00001110` increments. A restart requires a completed prior result, so a hold that begins from reset is an early miss rather than a restart. There is no confirmation; the cleared score is the confirmation.
 
 `tools/check.sh --game-quick` replays a fixed input sequence on one machine advanced to each field boundary and on a second advanced in split budgets; the marker and background pixels, the score and streak fields, the state words and the PCM must match exactly at every checkpoint. Six one-word `put_word` mutations each remove one condition and produce their documented wrong outcome: no window check leaves the prompt amber past frame 61, no edge check re-misses a held A instead of idling, no rearm never updates the packet so a held A still sees prompts, no restart threshold keeps the score and leaves the counter 0, no miss cue leaves the miss silent, and no marker colour word stays blue at the prompt. Without the owner's stock opt-in, the preview admits only these exact 524288 bytes; any other image is refused at load. The host gate re-exports the fixture and checks the game digest against the qualifier pin and both doc sites: this source-only record and the shipped install note.
+
+## Second guest
+
+`fixtures/second_image.h` is an original hold-and-release game. It draws a 320×240 black screen with a dim meter track at rows 119–121, a blue charge marker six pixels wide at `x = 64 + 6 * charge` and an amber target window eighteen pixels wide at `x = 64 + 6 * window`. The marker is drawn last, so it stays visible where it overlaps the window. Frame 1 at tick `208542` is READY with charge 0, window 16, score 0 at the top left and lives 3 at the top right, and it is silent.
+
+The guest has five states: READY, CHARGING, HIT, MISS and RUN_OVER. Holding A charges the meter by one per field latch up to 31; the window moves one position per field latch and bounces at 0 and 29. A release inside the band, both edges included, is a hit: the score increments, lives are unchanged and a 4000-pair rising cue plays. A release outside the band is a miss: lives decrement and a 4000-pair falling cue plays. The third miss ends the run. Holding A for 30 consecutive field latches in RUN_OVER restarts with score 0, lives 3, charge 0 and window 16; a hold begun in any other state does not count.
+
+The state words are `0x00001100` state, `0x00001104` score, `0x00001108` lives, `0x0000110c` charge, `0x00001110` window, `0x00001114` direction, `0x00001118` previous pressed, `0x0000111c` result counter, `0x00001120` restart counter, `0x00001124` restart count, `0x00001128` cue count, `0x0000112c` cue phase and `0x00001130` cue kind. The marker is sampled at `(64 + 6 * charge + 2, 120)` and the window at `(64 + 6 * window + 2, 116)`.
+
+`tools/check.sh --second-quick` replays a fixed input sequence on one machine advanced to each field boundary and on a second advanced in split budgets; the marker and window pixels, the score and lives fields, the inspected words and the PCM must match exactly at every checkpoint. The quick lane runs the first-frame, charge, no-press, window, hit, edge, miss, run-over, restart, determinism and mutation controls. The full run adds the seeded score and lives digit states. Eight one-word `put_word` mutations each remove one condition and produce their documented wrong outcome: no charge increment, no window motion, no hit comparison, no miss branch, no lives decrement, no restart threshold, no miss cue and no marker colour.
+
+The second fixture is a test-only artifact in this plan: the preview admission switch is plan 28-02, and the game fixture and its witness remain test-only. The host gate re-exports the fixture and checks the second digest against this record.
 
 ## Sector guest
 

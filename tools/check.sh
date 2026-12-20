@@ -4,11 +4,11 @@ cd "$(git rev-parse --show-toplevel)"
 
 mode=${1:-full}
 if [ "$#" -gt 2 ]; then
-  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--game-quick|--sector-quick|--exception-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-game-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--game-quick|--second-quick|--sector-quick|--exception-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-game-fixture OUTPUT|--write-second-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
   exit 2
 fi
 case "$mode" in
-  --write-play-fixture|--write-game-fixture|--write-stock-fixture|--write-sector-fixture)
+  --write-play-fixture|--write-game-fixture|--write-second-fixture|--write-stock-fixture|--write-sector-fixture)
     if [ "$#" -ne 2 ]; then
       echo "fixture export requires one output path" >&2
       exit 2
@@ -53,6 +53,13 @@ compile_game() {
   # shellcheck disable=SC2086
   "$cc" $strict_flags -O2 src/machine.c tests/game_witness.c \
     -o "$task_dir/game_witness"
+}
+
+compile_second() {
+  # Intentional word splitting supplies the compiler flag list.
+  # shellcheck disable=SC2086
+  "$cc" $strict_flags -O2 src/machine.c tests/second_witness.c \
+    -o "$task_dir/second_witness"
 }
 
 compile_sector() {
@@ -298,6 +305,53 @@ game_fixture_pin_control() {
   grep -Fq 'game fixture digest drifted from the pinned value' "$pin_log" ||
     { echo "game fixture pin control: a wrong digest did not name the drift" >&2; exit 1; }
   echo "game fixture pin control: pass"
+}
+
+# The exported second fixture is pinned in this record until plan 28-02 admits
+# it as preview content. The optional expected digest compares only, so the
+# negative control can plant a wrong value without touching the record.
+second_fixture_pin() {
+  second_expected=52e4bd16bbac65a72769075cad8161f2c3f400724f4f0860e3ea095f96ae6461
+  second_compare_only=0
+  if [ "$#" -gt 0 ]; then
+    second_expected=$1
+    second_compare_only=1
+  fi
+  "$task_dir/second_witness" --write-fixture "$task_dir/second-pin.td3diag"
+  if command -v sha256sum > /dev/null 2>&1; then
+    second_actual=$(sha256sum "$task_dir/second-pin.td3diag" | awk '{print $1}')
+  elif command -v shasum > /dev/null 2>&1; then
+    second_actual=$(shasum -a 256 "$task_dir/second-pin.td3diag" | awk '{print $1}')
+  else
+    echo "second fixture pin: skipped (neither sha256sum nor shasum is available)"
+    return 0
+  fi
+  [ "$second_actual" = "$second_expected" ] ||
+    { echo "second fixture digest drifted from the pinned value" >&2; exit 1; }
+  if [ "$second_compare_only" -eq 0 ]; then
+    grep -Fq "$second_expected" docs/device-witnesses.md ||
+      { echo "second fixture digest missing from docs/device-witnesses.md" >&2; exit 1; }
+  fi
+  echo "second fixture pin: pass"
+}
+
+# A planted wrong digest must still be refused with the named drift sentence, so
+# a weakened comparison cannot leave the canonical gate green. Needs the witness
+# built first. A host with no SHA-256 tool skips both the pin and this control.
+second_fixture_pin_control() {
+  pin_log=$task_dir/second-pin-control.log
+  if (second_fixture_pin 0000000000000000000000000000000000000000000000000000000000000000) \
+    > "$pin_log" 2>&1; then
+    if grep -Fq 'second fixture pin: skipped' "$pin_log"; then
+      echo "second fixture pin control: skipped (neither sha256sum nor shasum is available)"
+      return 0
+    fi
+    echo "second fixture pin control: a wrong digest was accepted" >&2
+    exit 1
+  fi
+  grep -Fq 'second fixture digest drifted from the pinned value' "$pin_log" ||
+    { echo "second fixture pin control: a wrong digest did not name the drift" >&2; exit 1; }
+  echo "second fixture pin control: pass"
 }
 
 # commit_planted REPOSITORY [MESSAGE]
@@ -1474,12 +1528,14 @@ case "$mode" in
     compile_trace
     compile_play
     compile_game
+    compile_second
     compile_sector
     compile_exception
     "$cc" $strict_flags -fsyntax-only src/libretro_preview.c
     "$task_dir/boot_witness"
     "$task_dir/play_witness"
     "$task_dir/game_witness"
+    "$task_dir/second_witness"
     "$task_dir/sector_witness"
     "$task_dir/exception_witness"
     trace_smoke
@@ -1513,6 +1569,12 @@ case "$mode" in
     "$task_dir/game_witness" --quick
     game_fixture_pin
     game_fixture_pin_control
+    ;;
+  --second-quick)
+    compile_second
+    "$task_dir/second_witness" --quick
+    second_fixture_pin
+    second_fixture_pin_control
     ;;
   --sector-quick)
     compile_sector
@@ -1548,6 +1610,14 @@ case "$mode" in
     compile_game
     "$task_dir/game_witness" --write-fixture "$2"
     ;;
+  --write-second-fixture)
+    if [ "$#" -ne 2 ]; then
+      echo "usage: tools/check.sh --write-second-fixture OUTPUT" >&2
+      exit 2
+    fi
+    compile_second
+    "$task_dir/second_witness" --write-fixture "$2"
+    ;;
   --write-stock-fixture)
     if [ "$#" -ne 2 ]; then
       echo "usage: tools/check.sh --write-stock-fixture OUTPUT" >&2
@@ -1577,6 +1647,7 @@ case "$mode" in
     compile_trace
     compile_play
     compile_game
+    compile_second
     compile_sector
     compile_exception
     compile_libretro_sources
@@ -1586,6 +1657,9 @@ case "$mode" in
     "$task_dir/game_witness"
     game_fixture_pin
     game_fixture_pin_control
+    "$task_dir/second_witness"
+    second_fixture_pin
+    second_fixture_pin_control
     "$task_dir/sector_witness"
     "$task_dir/exception_witness"
 
@@ -1617,6 +1691,13 @@ case "$mode" in
     ASAN_OPTIONS=halt_on_error=1 \
       UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
       "$task_dir/game_witness-sanitized"
+    # shellcheck disable=SC2086
+    "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
+      -fsanitize=address,undefined src/machine.c tests/second_witness.c \
+      -o "$task_dir/second_witness-sanitized"
+    ASAN_OPTIONS=halt_on_error=1 \
+      UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+      "$task_dir/second_witness-sanitized"
     # shellcheck disable=SC2086
     "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
       -fsanitize=address,undefined src/machine.c tests/sector_witness.c \
@@ -1652,7 +1733,8 @@ case "$mode" in
     # Static analysis runs on the core and all host-side consumers. Analyzer
     # reports are confined to the task-owned temporary directory.
     for source in src/machine.c tests/boot_witness.c tests/play_witness.c \
-      tests/game_witness.c tests/sector_witness.c tests/exception_witness.c \
+      tests/game_witness.c tests/second_witness.c tests/sector_witness.c \
+      tests/exception_witness.c \
       tools/trace-firmware.c \
       src/libretro_preview.c tests/libretro_preview_abi.c tools/measure-rtf.c; do
       analyze_source "$source"
@@ -1683,7 +1765,7 @@ case "$mode" in
     echo "gate-time-seconds=$((end_time - start_time))"
     ;;
   *)
-    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--game-quick|--sector-quick|--exception-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-game-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--game-quick|--second-quick|--sector-quick|--exception-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-game-fixture OUTPUT|--write-second-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
     exit 2
     ;;
 esac
