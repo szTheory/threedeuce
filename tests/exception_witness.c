@@ -2046,6 +2046,336 @@ static void test_fiq_entry_state(void) {
   machine_destroy(instance);
 }
 
+/* The FIQ vector jumps to a handler that clears the given pending bits through
+   the pending-clear address and returns with SUBS pc, lr, #4. r0 carries the
+   marker so a test can see the handler ran. */
+static void put_fiq_clear_handler(uint8_t *image, uint32_t clear_bits,
+                                  uint32_t marker) {
+  put_be32(image, (size_t)FIQ_VECTOR, UINT32_C(0xea000077)); /* B 0x200. */
+  put_be32(image, (size_t)0x200, UINT32_C(0xe3a00000) | marker); /* MOV r0. */
+  put_be32(image, (size_t)0x204, UINT32_C(0xe59f800c)); /* LDR r8, [0x218]. */
+  put_be32(image, (size_t)0x208, UINT32_C(0xe59f900c)); /* LDR r9, [0x21c]. */
+  put_be32(image, (size_t)0x20c, UINT32_C(0xe5889000)); /* STR r9, [r8]. */
+  put_be32(image, (size_t)0x210, UINT32_C(0xe25ef004)); /* SUBS pc, lr, #4. */
+  put_be32(image, (size_t)0x218, FIQ_PENDING_CLEAR);
+  put_be32(image, (size_t)0x21c, clear_bits);
+}
+
+/* The FIQ vector returns with SUBS pc, lr, #4 and never clears pending. */
+static void put_fiq_return_only(uint8_t *image) {
+  put_be32(image, (size_t)FIQ_VECTOR, UINT32_C(0xe25ef004));
+}
+
+/* The seven command-window stores of the authored 0x83 identify. */
+#define FIQ_IDENTIFY_OPS                                                       \
+  {OP_STR, XBUS_COMMAND + 0x00U, 0x00000083U},                                \
+      {OP_STR, XBUS_COMMAND + 0x04U, 0x00000000U},                            \
+      {OP_STR, XBUS_COMMAND + 0x08U, 0x00000000U},                            \
+      {OP_STR, XBUS_COMMAND + 0x0cU, 0x00000000U},                            \
+      {OP_STR, XBUS_COMMAND + 0x10U, 0x00000000U},                            \
+      {OP_STR, XBUS_COMMAND + 0x14U, 0x00000000U},                            \
+      {OP_STR, XBUS_COMMAND + 0x18U, 0x00000000U}
+
+/* FIQ-01: pending bit 29 raised by a completed authored sector read is
+   delivered at the next boundary and not acknowledged by entry. */
+static void test_fiq_bit29(void) {
+  static const guest_op ops[] = {
+      {OP_STR, FIQ_MASK0_SET, 0x20000000U}, /* Unmask bit 29. */
+      {UINT32_C(0xe321f013), 0U, 0U}, /* MSR CPSR_c, #0x13: I and F clear. */
+      {OP_STR, XBUS_SELECT, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x00U, 0x00000010U},
+      {OP_STR, XBUS_COMMAND + 0x04U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x08U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x0cU, 0x00000001U},
+      {OP_STR, XBUS_COMMAND + 0x10U, 0x00000001U},
+      {OP_STR, XBUS_COMMAND + 0x14U, 0x00000000U},
+      {OP_STR, XBUS_COMMAND + 0x18U, 0x00000001U},
+      {OP_STR, XBUS_DMA_ADDRESS, 0x00002000U},
+      {OP_STR, XBUS_DMA_LENGTH, 0x00000800U},
+  };
+  const uint32_t spin = FIQ_CODE_BASE + UINT32_C(0x40) +
+                        (uint32_t)COUNT_OF(ops) * UINT32_C(12);
+  uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
+  machine *instance;
+  machine_stop stop;
+  event_log log = {0};
+  const machine_event *entry;
+  uint32_t value = UINT32_C(0);
+  REQUIRE(image != NULL, "fiq-bit29 fixture allocation");
+  if (image == NULL) {
+    return;
+  }
+  build_ops_image(image, ops, COUNT_OF(ops), OP_SPIN);
+  put_fiq_clear_handler(image, 0x20000000U, 0x77U);
+  instance = new_exception_machine_media(image);
+  free(image);
+  REQUIRE(instance != NULL, "fiq-bit29 machine create");
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance_observed(instance, UINT64_C(80), observe, &log, NULL,
+                                   &stop) == MACHINE_STATUS_BUDGET &&
+              stop.cpu_address == spin,
+          "the bit-29 FIQ handler returns to the spin");
+  REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_COMPLETE,
+          "the authored sector read still completes");
+  entry = find_exception(&log, MACHINE_EXCEPTION_FIQ, 0U);
+  REQUIRE(entry != NULL, "a completed sector read delivers one FIQ");
+  if (entry != NULL) {
+    REQUIRE(entry->vector == FIQ_VECTOR,
+            "the bit-29 FIQ enters at vector 0x1c");
+  }
+  REQUIRE(find_exception(&log, MACHINE_EXCEPTION_FIQ, 1U) == NULL,
+          "the cleared bit-29 source is not re-delivered");
+  REQUIRE(machine_raised_interrupts(instance) == UINT32_C(0x20000000),
+          "the sector read raised exactly bit 29");
+  REQUIRE(reg_is(instance, 0U, UINT32_C(0x77)),
+          "the bit-29 FIQ handler marker ran");
+  REQUIRE(machine_inspect_word(instance, FIQ_PENDING, &value) ==
+                  MACHINE_STATUS_OK &&
+              (value & UINT32_C(0x20000000)) == UINT32_C(0),
+          "the handler clear leaves pending bit 29 clear");
+  assert_non_exception_fields_zero(&log);
+  machine_destroy(instance);
+}
+
+/* Run a fixture that must not deliver, asserting no FIQ event and bit 2 still
+   pending. The vector spins, so a delivery is deterministic when a guard is
+   removed. */
+static void run_fiq_gate_negative(const guest_op *ops, size_t count,
+                                  const char *label) {
+  uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
+  machine *instance;
+  machine_stop stop;
+  event_log log = {0};
+  uint32_t pending = UINT32_C(0);
+  REQUIRE(image != NULL, "fiq-gate fixture allocation");
+  if (image == NULL) {
+    return;
+  }
+  build_ops_image(image, ops, count, OP_SPIN);
+  put_be32(image, (size_t)FIQ_VECTOR, OP_SPIN);
+  instance = new_exception_machine(image);
+  free(image);
+  REQUIRE(instance != NULL, "fiq-gate machine create");
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance_observed(instance, UINT64_C(120), observe, &log, NULL,
+                                   &stop) == MACHINE_STATUS_BUDGET,
+          label);
+  REQUIRE(find_exception(&log, MACHINE_EXCEPTION_FIQ, 0U) == NULL, label);
+  REQUIRE(machine_inspect_word(instance, FIQ_PENDING, &pending) ==
+                  MACHINE_STATUS_OK &&
+              (pending & UINT32_C(0x04)) != UINT32_C(0),
+          label);
+  machine_destroy(instance);
+}
+
+/* FIQ-01: the F-set, mask-bank-0-clear and mask-bank-1-only negatives stay
+   pending and undelivered. */
+static void test_fiq_gates(void) {
+  static const guest_op fset[] = {
+      {OP_STR, FIQ_MASK0_SET, 0x00000004U}, /* Unmask bit 2. */
+      {UINT32_C(0xe321f053), 0U, 0U}, /* MSR CPSR_c, #0x53: F set. */
+      {OP_STR, XBUS_SELECT, 0x00000000U},
+      FIQ_IDENTIFY_OPS,
+  };
+  static const guest_op masked[] = {
+      {UINT32_C(0xe321f013), 0U, 0U}, /* MSR CPSR_c, #0x13: F clear. */
+      {OP_STR, XBUS_SELECT, 0x00000000U},
+      FIQ_IDENTIFY_OPS,
+  };
+  static const guest_op mask1only[] = {
+      {OP_STR, FIQ_MASK1_SET, 0x00000004U}, /* Unmask bit 2 in bank 1 only. */
+      {UINT32_C(0xe321f013), 0U, 0U},
+      {OP_STR, XBUS_SELECT, 0x00000000U},
+      FIQ_IDENTIFY_OPS,
+  };
+  run_fiq_gate_negative(fset, COUNT_OF(fset),
+                        "an F-set source stays pending and undelivered");
+  run_fiq_gate_negative(masked, COUNT_OF(masked),
+                        "a mask-bank-0-clear source stays pending and "
+                        "undelivered");
+  run_fiq_gate_negative(mask1only, COUNT_OF(mask1only),
+                        "a mask-bank-1-only source stays pending and "
+                        "undelivered");
+}
+
+/* FIQ-02: entry does not acknowledge, so a handler that never clears re-enters
+   at the next boundary. */
+static void test_fiq_no_ack_reentry(void) {
+  static const guest_op ops[] = {
+      {OP_STR, FIQ_MASK0_SET, 0x00000004U},
+      {UINT32_C(0xe321f013), 0U, 0U},
+      {OP_STR, XBUS_SELECT, 0x00000000U},
+      FIQ_IDENTIFY_OPS,
+  };
+  uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
+  machine *instance;
+  machine_stop stop;
+  event_log log = {0};
+  uint32_t pending = UINT32_C(0);
+  REQUIRE(image != NULL, "fiq-reentry fixture allocation");
+  if (image == NULL) {
+    return;
+  }
+  build_ops_image(image, ops, COUNT_OF(ops), OP_SPIN);
+  put_fiq_return_only(image);
+  instance = new_exception_machine(image);
+  free(image);
+  REQUIRE(instance != NULL, "fiq-reentry machine create");
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance_observed(instance, UINT64_C(60), observe, &log, NULL,
+                                   &stop) == MACHINE_STATUS_BUDGET,
+          "the uncleared FIQ guest spins to the budget");
+  REQUIRE(find_exception(&log, MACHINE_EXCEPTION_FIQ, 0U) != NULL &&
+              find_exception(&log, MACHINE_EXCEPTION_FIQ, 1U) != NULL,
+          "an uncleared pending bit re-enters the FIQ at the next boundary");
+  REQUIRE(machine_inspect_word(instance, FIQ_PENDING, &pending) ==
+                  MACHINE_STATUS_OK &&
+              (pending & UINT32_C(0x04)) != UINT32_C(0),
+          "entry leaves the re-entered pending bit set");
+  machine_destroy(instance);
+}
+
+/* FIQ-02: a handler that clears the pending bit does not re-enter. */
+static void test_fiq_no_ack_clear(void) {
+  static const guest_op ops[] = {
+      {OP_STR, FIQ_MASK0_SET, 0x00000004U},
+      {UINT32_C(0xe321f013), 0U, 0U},
+      {OP_STR, XBUS_SELECT, 0x00000000U},
+      FIQ_IDENTIFY_OPS,
+  };
+  uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
+  machine *instance;
+  machine_stop stop;
+  event_log log = {0};
+  uint32_t pending = UINT32_C(0);
+  REQUIRE(image != NULL, "fiq-clear fixture allocation");
+  if (image == NULL) {
+    return;
+  }
+  build_ops_image(image, ops, COUNT_OF(ops), OP_SPIN);
+  put_fiq_clear_handler(image, 0x00000004U, 0x77U);
+  instance = new_exception_machine(image);
+  free(image);
+  REQUIRE(instance != NULL, "fiq-clear machine create");
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance_observed(instance, UINT64_C(60), observe, &log, NULL,
+                                   &stop) == MACHINE_STATUS_BUDGET,
+          "the cleared FIQ guest spins to the budget");
+  REQUIRE(find_exception(&log, MACHINE_EXCEPTION_FIQ, 0U) != NULL &&
+              find_exception(&log, MACHINE_EXCEPTION_FIQ, 1U) == NULL,
+          "a cleared pending bit does not re-enter the FIQ");
+  REQUIRE(machine_inspect_word(instance, FIQ_PENDING, &pending) ==
+                  MACHINE_STATUS_OK &&
+              (pending & UINT32_C(0x04)) == UINT32_C(0),
+          "the clearing handler leaves the pending bit clear");
+  machine_destroy(instance);
+}
+
+/* FIQ-02: a synchronous data abort is taken during the faulting instruction;
+   the FIQ check runs only at the next boundary, so the abort wins the contested
+   boundary and the FIQ stays pending until the abort handler clears F. */
+static void test_fiq_abort_priority(void) {
+  static const guest_op ops[] = {
+      {OP_STR, FIQ_MASK0_SET, 0x00000004U}, /* Unmask bit 2. */
+      {UINT32_C(0xe321f053), 0U, 0U}, /* MSR CPSR_c, #0x53: F set. */
+      {OP_STR, XBUS_SELECT, 0x00000000U},
+      FIQ_IDENTIFY_OPS,
+      {OP_STR, XBUS_SELECT, 0x00000001U}, /* Select absent unit 1. */
+      {OP_LDR(5), XBUS_POLL, 0U},         /* Faulting poll read. */
+  };
+  const uint32_t fault = FIQ_CODE_BASE + UINT32_C(0x40) +
+                         (uint32_t)(COUNT_OF(ops) - 1U) * UINT32_C(12) +
+                         UINT32_C(8);
+  uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
+  machine *instance;
+  machine_stop stop;
+  event_log log = {0};
+  const machine_event *abort_entry;
+  const machine_event *fiq_entry;
+  const machine_event *fiq_return;
+  size_t index;
+  size_t abort_index = 0U;
+  size_t fiq_index = 0U;
+  int abort_seen = 0;
+  int fiq_seen = 0;
+  uint32_t pending = UINT32_C(0);
+  REQUIRE(image != NULL, "fiq-priority fixture allocation");
+  if (image == NULL) {
+    return;
+  }
+  build_ops_image(image, ops, COUNT_OF(ops), OP_SPIN);
+  /* The abort handler clears F without leaving ABT mode, then spins. */
+  put_be32(image, (size_t)0x10, UINT32_C(0xe321f017)); /* MSR CPSR_c, #0x17. */
+  put_be32(image, (size_t)0x14, UINT32_C(0xeafffffe)); /* B . */
+  put_fiq_clear_handler(image, 0x00000004U, 0x77U);
+  instance = new_exception_machine(image);
+  free(image);
+  REQUIRE(instance != NULL, "fiq-priority machine create");
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance_observed(instance, UINT64_C(80), observe, &log, NULL,
+                                   &stop) == MACHINE_STATUS_BUDGET &&
+              stop.cpu_address == UINT32_C(0x14),
+          "the FIQ returns to the abort handler spin");
+  abort_entry = find_exception(&log, MACHINE_EXCEPTION_DATA_ABORT, 0U);
+  fiq_entry = find_exception(&log, MACHINE_EXCEPTION_FIQ, 0U);
+  REQUIRE(abort_entry != NULL && fiq_entry != NULL,
+          "the contested boundary takes the abort and then the FIQ");
+  if (abort_entry != NULL) {
+    REQUIRE(abort_entry->from_mode == UINT32_C(0x13) &&
+                abort_entry->to_mode == UINT32_C(0x17) &&
+                abort_entry->vector == UINT32_C(0x10) &&
+                abort_entry->saved_address == fault + UINT32_C(8) &&
+                abort_entry->instruction_address == fault,
+            "the abort entry is the Phase 24 state");
+  }
+  if (fiq_entry != NULL) {
+    REQUIRE(fiq_entry->from_mode == UINT32_C(0x17) &&
+                fiq_entry->to_mode == UINT32_C(0x11) &&
+                fiq_entry->vector == FIQ_VECTOR &&
+                fiq_entry->saved_address == UINT32_C(0x18),
+            "the FIQ enters from ABT at the abort handler's next boundary");
+  }
+  fiq_return = find_exception(&log, MACHINE_EXCEPTION_RETURN, 0U);
+  REQUIRE(fiq_return != NULL, "the FIQ handler returns to the abort handler");
+  if (fiq_return != NULL) {
+    REQUIRE(fiq_return->from_mode == UINT32_C(0x11) &&
+                fiq_return->to_mode == UINT32_C(0x17) &&
+                fiq_return->saved_address == UINT32_C(0x14),
+            "the FIQ return targets the abort handler");
+  }
+  for (index = 0U; index < log.count; index += 1U) {
+    const machine_event *event = &log.events[index];
+    if (event->kind == MACHINE_EVENT_EXCEPTION &&
+        event->exception == MACHINE_EXCEPTION_DATA_ABORT) {
+      abort_seen = 1;
+      abort_index = index;
+    }
+    if (event->kind == MACHINE_EVENT_EXCEPTION &&
+        event->exception == MACHINE_EXCEPTION_FIQ) {
+      fiq_seen = 1;
+      fiq_index = index;
+    }
+  }
+  REQUIRE(abort_seen != 0 && fiq_seen != 0 && abort_index < fiq_index,
+          "the data abort entry precedes the FIQ entry");
+  REQUIRE(machine_inspect_word(instance, FIQ_PENDING, &pending) ==
+                  MACHINE_STATUS_OK &&
+              (pending & UINT32_C(0x04)) == UINT32_C(0),
+          "the FIQ handler clears the pending bit after the abort");
+  assert_non_exception_fields_zero(&log);
+  machine_destroy(instance);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && strncmp(argv[1], "--write-", 8U) == 0) {
     return write_named_fixture(argv[1] + 8, argv[2]) ? EXIT_SUCCESS
@@ -2072,6 +2402,11 @@ int main(int argc, char **argv) {
   test_xbus_identify_nonzero_unit();
   test_xbus_read_path_unchanged();
   test_fiq_entry_state();
+  test_fiq_bit29();
+  test_fiq_gates();
+  test_fiq_no_ack_reentry();
+  test_fiq_no_ack_clear();
+  test_fiq_abort_priority();
   test_abort_entry_state();
   test_abort_retry();
   test_abort_byte_poll();

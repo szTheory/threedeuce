@@ -6993,7 +6993,7 @@ static void test_set_clear_lifetime(machine *instance, uint8_t *image) {
   machine_destroy(other);
 }
 
-/* Nothing is delivered and no timer counts, with IRQ and FIQ enabled. */
+/* No source is pending and no timer counts, with IRQ and FIQ enabled. */
 static void test_set_clear_inert(machine *instance, uint8_t *image) {
   static const guest_op ops[] = {
       {OP_STR, 0x03400048U, 0xffffffffU},
@@ -7012,7 +7012,7 @@ static void test_set_clear_inert(machine *instance, uint8_t *image) {
   REQUIRE(machine_advance(instance, 500000U, NULL, NULL, &stop) ==
                   MACHINE_STATUS_BUDGET &&
               stop.cpu_address == 0x03000000U + (uint32_t)end + 4U,
-          "a masked and enabled guest is never interrupted");
+          "an enabled guest with no pending source is never interrupted");
   REQUIRE(reg(instance, 4U) == 0U &&
               word_at(instance, 0x03400040U) == 0U &&
               word_at(instance, 0x03400100U) == 0x1234U &&
@@ -7021,39 +7021,66 @@ static void test_set_clear_inert(machine *instance, uint8_t *image) {
           "no interrupt pends, no timer counts and the masks hold");
 }
 
-/* A completed sector read leaves a source pending. With its mask bit stored
-   and IRQ and FIQ enabled, the guest stays in its closing loop. */
-static void test_pending_is_not_delivered(uint8_t *image) {
-  static const guest_op ops[] = {
-      SET_MSYSBITS(0x52U),
-      REMAP,
-      {OP_STR, 0x03400048U, 0x20000000U}, /* Unmask the XBUS source. */
-      {UINT32_C(0xe321f013), 0U, 0U},     /* MSR CPSR_c, #0x13. */
-      {UINT32_C(0xe10f4000), 0U, 0U},     /* MRS r4, CPSR. */
-      {OP_STRB, 0x03400500U, 0U},
-      {OP_STRB, 0x03400580U, 0x10U}, /* One-sector READ of LBA 0. */
-      {OP_STRB, 0x03400580U, 0U},
-      {OP_STRB, 0x03400580U, 0U},
-      {OP_STRB, 0x03400580U, 0U},
-      {OP_STRB, 0x03400580U, 1U},
-      {OP_STRB, 0x03400580U, 0U},
-      {OP_STRB, 0x03400580U, 1U},
-      {OP_STR, 0x03300540U, 0x400000U},
-      {OP_STR, 0x03300544U, 2048U},
-  };
-  const uint32_t loop = 0x03000040U + (uint32_t)COUNT_OF(ops) * 12U;
-  block_provider provider = {0U};
+/* Builds the completed-sector bit-29 fixture. cpsr is the MSR CPSR_c value and
+   mask_bits is written to mask bank 0 (zero leaves both sources masked). The
+   caller owns the provider so the machine's sector context stays valid. */
+static machine *sector_fiq_machine(uint8_t *image, uint32_t cpsr,
+                                   uint32_t mask_bits,
+                                   block_provider *provider) {
+  guest_op ops[16];
+  size_t count = 0U;
   machine *instance = NULL;
+  ops[count++] = (guest_op)SET_MSYSBITS(0x52U);
+  ops[count++] = (guest_op)REMAP;
+  /* The remap switches the low overlay to DRAM, so write the FIQ vector there. */
+  ops[count++] = (guest_op){OP_STR, 0x1cU, UINT32_C(0xeafffffe)};
+  if (mask_bits != 0U) {
+    ops[count++] = (guest_op){OP_STR, 0x03400048U, mask_bits};
+  }
+  ops[count++] = (guest_op){cpsr, 0U, 0U};
+  ops[count++] = (guest_op){UINT32_C(0xe10f4000), 0U, 0U}; /* MRS r4, CPSR. */
+  ops[count++] = (guest_op){OP_STRB, 0x03400500U, 0U};
+  ops[count++] = (guest_op){OP_STRB, 0x03400580U, 0x10U};
+  ops[count++] = (guest_op){OP_STRB, 0x03400580U, 0U};
+  ops[count++] = (guest_op){OP_STRB, 0x03400580U, 0U};
+  ops[count++] = (guest_op){OP_STRB, 0x03400580U, 0U};
+  ops[count++] = (guest_op){OP_STRB, 0x03400580U, 1U};
+  ops[count++] = (guest_op){OP_STRB, 0x03400580U, 0U};
+  ops[count++] = (guest_op){OP_STRB, 0x03400580U, 1U};
+  ops[count++] = (guest_op){OP_STR, 0x03300540U, 0x400000U};
+  ops[count++] = (guest_op){OP_STR, 0x03300544U, 2048U};
+  build_access_image(image, ops, count);
+  put_be32(image, 0x1cU, UINT32_C(0xeafffffe)); /* B . at the FIQ vector. */
+  if (machine_create(&instance) != MACHINE_STATUS_OK || instance == NULL) {
+    return NULL;
+  }
+  if (machine_attach_media(instance, 2048U, provide_block, provider) !=
+      MACHINE_STATUS_OK) {
+    machine_destroy(instance);
+    return NULL;
+  }
+  load_fixture(instance, image);
+  return instance;
+}
+
+/* The guest loop address for the sector fixture with or without the mask op. */
+static uint32_t sector_fiq_loop(uint32_t mask_bits) {
+  size_t count = mask_bits != 0U ? 16U : 15U;
+  return 0x03000040U + (uint32_t)count * 12U;
+}
+
+/* FIQ-01: a completed sector read raises bit 29; with mask bank 0 bit 29 set
+   and F clear, the next boundary enters FIQ at 0x1c and the pending bit stays
+   set because entry does not acknowledge. */
+static void test_pending_is_delivered(uint8_t *image) {
+  block_provider provider = {0U};
+  machine *instance =
+      sector_fiq_machine(image, UINT32_C(0xe321f013), 0x20000000U, &provider);
   machine_stop stop;
-  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK &&
-              machine_attach_media(instance, 2048U, provide_block,
-                                   &provider) == MACHINE_STATUS_OK,
-          "pending source machine and media");
+  REQUIRE(instance != NULL, "pending-delivery machine and media");
   if (instance == NULL) {
     return;
   }
-  build_access_image(image, ops, COUNT_OF(ops));
-  load_fixture(instance, image);
   REQUIRE(machine_advance(instance, 500000U, NULL, NULL, &stop) ==
                   MACHINE_STATUS_BUDGET &&
               machine_sector_status(instance) == MACHINE_SECTOR_COMPLETE &&
@@ -7061,9 +7088,43 @@ static void test_pending_is_not_delivered(uint8_t *image) {
               word_at(instance, 0x03400040U) == 0x20000000U &&
               word_at(instance, 0x03400048U) == 0x20000000U,
           "a source pends with its mask bit and the CPU enabled");
-  REQUIRE(stop.cpu_address == loop,
-          "a pending unmasked source is not delivered");
+  REQUIRE(stop.cpu_address == 0x1cU,
+          "a pending unmasked source is delivered at the FIQ vector");
   machine_destroy(instance);
+}
+
+/* FIQ-01: the F-set and mask-bank-0-clear negatives stay in the guest loop and
+   keep the pending bit. */
+static void test_fiq_delivery_gates(uint8_t *image) {
+  block_provider provider = {0U};
+  machine *instance;
+  machine_stop stop;
+  instance =
+      sector_fiq_machine(image, UINT32_C(0xe321f053), 0x20000000U, &provider);
+  REQUIRE(instance != NULL, "F-set gate machine and media");
+  if (instance != NULL) {
+    REQUIRE(machine_advance(instance, 500000U, NULL, NULL, &stop) ==
+                    MACHINE_STATUS_BUDGET &&
+                machine_sector_status(instance) == MACHINE_SECTOR_COMPLETE &&
+                word_at(instance, 0x03400040U) == 0x20000000U,
+            "an F-set source pends and is not delivered");
+    REQUIRE(stop.cpu_address == sector_fiq_loop(0x20000000U),
+            "an F-set source stays in the guest loop");
+    machine_destroy(instance);
+  }
+  provider = (block_provider){0U};
+  instance = sector_fiq_machine(image, UINT32_C(0xe321f013), 0U, &provider);
+  REQUIRE(instance != NULL, "mask-clear gate machine and media");
+  if (instance != NULL) {
+    REQUIRE(machine_advance(instance, 500000U, NULL, NULL, &stop) ==
+                    MACHINE_STATUS_BUDGET &&
+                machine_sector_status(instance) == MACHINE_SECTOR_COMPLETE &&
+                word_at(instance, 0x03400040U) == 0x20000000U,
+            "a mask-bank-0-clear source pends and is not delivered");
+    REQUIRE(stop.cpu_address == sector_fiq_loop(0U),
+            "a mask-bank-0-clear source stays in the guest loop");
+    machine_destroy(instance);
+  }
 }
 
 static void test_set_clear_refusals(machine *instance, uint8_t *image) {
@@ -7091,7 +7152,8 @@ static void test_clio_set_clear(void) {
   test_set_clear_results(instance, image);
   test_set_clear_lifetime(instance, image);
   test_set_clear_inert(instance, image);
-  test_pending_is_not_delivered(image);
+  test_pending_is_delivered(image);
+  test_fiq_delivery_gates(image);
   test_set_clear_refusals(instance, image);
   free(image);
   machine_destroy(instance);
