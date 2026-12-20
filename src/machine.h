@@ -201,8 +201,12 @@ machine_status machine_reset(machine *instance);
 
 /* One tick is one attempted instruction, including failed fetch/decode/data
    attempts. Observer callbacks are synchronous, bounded by guest work, and
-   must not re-enter this instance. Budget exhaustion is resumable; guest
-   faults are sticky until reset or a successful firmware load. */
+   must not re-enter this instance. Budget exhaustion is resumable. Every guest
+   fault is sticky until reset or a successful firmware load, except the poll
+   read of a selected absent expansion unit: that raises a data abort and the
+   run continues in the abort handler. Exception entry consumes no extra tick;
+   the vector fetch is the next tick. A fetch from that poll window is still a
+   terminal fetch stop, not an exception. */
 machine_status machine_advance(machine *instance, uint64_t budget,
                                machine_observer_fn observer,
                                void *observer_context,

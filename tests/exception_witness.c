@@ -1165,6 +1165,193 @@ static void test_abort_split_budget(void) {
   machine_destroy(instance);
 }
 
+/* XBUS-08/XBUS-09: inspection may report the abort but never latches, emits or
+   consumes a tick. */
+static void test_abort_inspect_side_effect_free(void) {
+  static const guest_op ops[] = {
+      {OP_STR, XBUS_SELECT, 0x00000001U},
+  };
+  uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
+  machine *instance;
+  machine_stop stop;
+  event_log log = {0};
+  uint64_t ticks;
+  uint32_t value = UINT32_C(0);
+  REQUIRE(image != NULL, "abort-inspect fixture allocation");
+  if (image == NULL) {
+    return;
+  }
+  build_ops_image(image, ops, COUNT_OF(ops), OP_SPIN);
+  instance = new_exception_machine(image);
+  free(image);
+  REQUIRE(instance != NULL, "abort-inspect machine create");
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance_observed(instance, UINT64_C(4), observe, &log, NULL,
+                                   &stop) == MACHINE_STATUS_BUDGET &&
+              stop.cpu_address == CODE_BASE + UINT32_C(0x4c),
+          "the guest selects absent unit one");
+  ticks = machine_ticks(instance);
+  REQUIRE(machine_inspect_word(instance, XBUS_POLL, &value) ==
+                  MACHINE_STATUS_DATA_ABORT,
+          "inspection reports the absent poll as a data abort");
+  REQUIRE(machine_ticks(instance) == ticks,
+          "inspection consumes no tick");
+  REQUIRE(machine_inspect_word(instance, ABORT_BITS, &value) ==
+                  MACHINE_STATUS_OK &&
+              value == UINT32_C(0),
+          "inspection latches nothing");
+  REQUIRE(find_exception(&log, MACHINE_EXCEPTION_DATA_ABORT, 0U) == NULL,
+          "inspection emits no exception");
+  REQUIRE(machine_set_xbus_unit(instance, 1U, 1) == MACHINE_STATUS_OK,
+          "unit one can be made present");
+  REQUIRE(machine_inspect_word(instance, XBUS_POLL, &value) ==
+                  MACHINE_STATUS_OK &&
+              value == UINT32_C(0),
+          "a present unit inspects normally");
+  machine_destroy(instance);
+}
+
+/* CPU-08: a faulting block load commits no register or writeback. */
+static void test_abort_block_load_no_commit(void) {
+  static const guest_op ops[] = {
+      {OP_STR, XBUS_SELECT, 0x00000001U},
+      {OP_LDM2_W, XBUS_POLL, 0U},
+  };
+  uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
+  machine *instance;
+  machine_stop stop;
+  event_log log = {0};
+  const machine_event *event;
+  uint32_t value = UINT32_C(0);
+  REQUIRE(image != NULL, "block-abort fixture allocation");
+  if (image == NULL) {
+    return;
+  }
+  build_ops_abort_image(image, ops, COUNT_OF(ops), OP_SPIN);
+  instance = new_exception_machine(image);
+  free(image);
+  REQUIRE(instance != NULL, "block-abort machine create");
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance_observed(instance, UINT64_C(7), observe, &log, NULL,
+                                   &stop) == MACHINE_STATUS_BUDGET &&
+              stop.cpu_address == UINT32_C(0x10),
+          "the faulting block load enters the abort");
+  REQUIRE(reg_is(instance, 2U, XBUS_POLL),
+          "the block load writeback is not committed");
+  REQUIRE(reg_is(instance, 3U, UINT32_C(0)) &&
+              reg_is(instance, 4U, UINT32_C(0)),
+          "no block-load destination register is committed");
+  REQUIRE(machine_inspect_word(instance, ABORT_BITS, &value) ==
+                  MACHINE_STATUS_OK &&
+              (value & ABORT_BITS_CLIOT) != UINT32_C(0),
+          "the block abort latches the cause");
+  event = find_exception(&log, MACHINE_EXCEPTION_DATA_ABORT, 0U);
+  REQUIRE(event != NULL, "the block load emits a data-abort event");
+  if (event != NULL) {
+    REQUIRE(event->instruction_address == CODE_BASE + UINT32_C(0x54) &&
+                event->saved_address == CODE_BASE + UINT32_C(0x5c),
+            "the block abort links the block instruction plus eight");
+  }
+  machine_destroy(instance);
+}
+
+/* CPU-08: a faulting swap commits no store, destination or base. */
+static void test_abort_swap_no_commit(void) {
+  static const guest_op ops[] = {
+      {OP_STR, XBUS_SELECT, 0x00000001U},
+      {UINT32_C(0xe1a04003), 0U, 0x0000005aU}, /* MOV r4, r3. */
+      {UINT32_C(0xe1023094), XBUS_POLL, 0U},   /* SWP r3, r4, [r2]. */
+  };
+  uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
+  machine *instance;
+  machine_stop stop;
+  event_log log = {0};
+  const machine_event *event;
+  uint32_t value = UINT32_C(0);
+  size_t index;
+  size_t writes = 0U;
+  REQUIRE(image != NULL, "swap-abort fixture allocation");
+  if (image == NULL) {
+    return;
+  }
+  build_ops_abort_image(image, ops, COUNT_OF(ops), OP_SPIN);
+  instance = new_exception_machine(image);
+  free(image);
+  REQUIRE(instance != NULL, "swap-abort machine create");
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance_observed(instance, UINT64_C(10), observe, &log, NULL,
+                                   &stop) == MACHINE_STATUS_BUDGET &&
+              stop.cpu_address == UINT32_C(0x10),
+          "the faulting swap enters the abort");
+  REQUIRE(reg_is(instance, 3U, UINT32_C(0)),
+          "the swap destination register is not committed");
+  REQUIRE(reg_is(instance, 4U, UINT32_C(0x5a)),
+          "the swap source register is unchanged");
+  REQUIRE(reg_is(instance, 2U, XBUS_POLL),
+          "the swap base is unchanged");
+  for (index = 0U; index < log.count; index += 1U) {
+    if (log.events[index].kind == MACHINE_EVENT_WRITE &&
+        log.events[index].address == XBUS_POLL) {
+      writes += 1U;
+    }
+  }
+  REQUIRE(writes == 0U, "the aborted swap performs no store");
+  REQUIRE(machine_inspect_word(instance, ABORT_BITS, &value) ==
+                  MACHINE_STATUS_OK &&
+              (value & ABORT_BITS_CLIOT) != UINT32_C(0),
+          "the swap abort latches the cause");
+  event = find_exception(&log, MACHINE_EXCEPTION_DATA_ABORT, 0U);
+  REQUIRE(event != NULL, "the swap emits a data-abort event");
+  if (event != NULL) {
+    REQUIRE(event->instruction_address == CODE_BASE + UINT32_C(0x60) &&
+                event->saved_address == CODE_BASE + UINT32_C(0x68),
+            "the swap abort links the swap instruction plus eight");
+  }
+  machine_destroy(instance);
+}
+
+/* XBUS-08: a fetch from the absent poll window stays a terminal fetch stop. */
+static void test_abort_fetch_stays_terminal(void) {
+  static const guest_op ops[] = {
+      {OP_STR, XBUS_SELECT, 0x00000001U},
+      {UINT32_C(0xe1a0f002), XBUS_POLL, 0U}, /* MOV pc, r2. */
+  };
+  uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
+  machine *instance;
+  machine_stop stop;
+  event_log log = {0};
+  uint32_t value = UINT32_C(0);
+  REQUIRE(image != NULL, "fetch-abort fixture allocation");
+  if (image == NULL) {
+    return;
+  }
+  build_ops_image(image, ops, COUNT_OF(ops), OP_SPIN);
+  instance = new_exception_machine(image);
+  free(image);
+  REQUIRE(instance != NULL, "fetch-abort machine create");
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance_observed(instance, UINT64_C(20), observe, &log, NULL,
+                                   &stop) == MACHINE_STATUS_FETCH_UNMAPPED &&
+              stop.stage == MACHINE_STAGE_FETCH &&
+              stop.cpu_address == XBUS_POLL,
+          "a fetch from the absent poll window is a terminal fetch stop");
+  REQUIRE(find_exception(&log, MACHINE_EXCEPTION_DATA_ABORT, 0U) == NULL,
+          "the fetch does not enter the abort");
+  REQUIRE(machine_inspect_word(instance, ABORT_BITS, &value) ==
+                  MACHINE_STATUS_OK &&
+              value == UINT32_C(0),
+          "the fetch latches nothing");
+  machine_destroy(instance);
+}
+
 static void build_export_return8(uint8_t *image) {
   build_return_image(image, RETURN_FORM_8, 1);
 }
@@ -1283,6 +1470,10 @@ int main(int argc, char **argv) {
   test_xbus_presence_overrides();
   test_abort_unaligned_poll();
   test_abort_split_budget();
+  test_abort_inspect_side_effect_free();
+  test_abort_block_load_no_commit();
+  test_abort_swap_no_commit();
+  test_abort_fetch_stays_terminal();
   if (failures != 0U) {
     (void)fprintf(stderr, "exception witness: %u assertion(s) failed\n",
                   failures);

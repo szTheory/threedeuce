@@ -2295,8 +2295,17 @@ static machine_status execute_block_transfer(
                  instance->mapping, instance->mapping, MACHINE_ACCESS_BLOCK);
       if (status != MACHINE_STATUS_OK) {
         /* A failed block load consumes nothing: restore the pre-load cursor
-           before the terminal stop. */
+           before the terminal stop or the abort. */
         instance->xbus_status_cursor = cursor0;
+        if (status == MACHINE_STATUS_DATA_ABORT) {
+          instance->madam_abort_bits |= MACHINE_MADAM_ABORT_CLIOT;
+          enter_exception(instance, MACHINE_PSR_MODE_ABT, UINT32_C(0x10),
+                          instruction_address + UINT32_C(8),
+                          MACHINE_PSR_IRQ_DISABLE,
+                          MACHINE_EXCEPTION_DATA_ABORT, address, tick,
+                          instruction_address, observer, observer_context);
+          return MACHINE_STATUS_OK;
+        }
         return status;
       }
       if (in_xbus_command_window(address) &&
@@ -2509,6 +2518,18 @@ static machine_status execute_swap(machine *instance, uint32_t word,
                                           : failed_bus_status(status),
               instance->mapping, instance->mapping, MACHINE_ACCESS_WORD);
   if (status != MACHINE_STATUS_OK) {
+    if (status == MACHINE_STATUS_DATA_ABORT) {
+      /* The read aborted: restore the cursor and enter the exception before
+         the store and the destination write. */
+      instance->xbus_status_cursor = cursor0;
+      instance->madam_abort_bits |= MACHINE_MADAM_ABORT_CLIOT;
+      enter_exception(instance, MACHINE_PSR_MODE_ABT, UINT32_C(0x10),
+                      instruction_address + UINT32_C(8),
+                      MACHINE_PSR_IRQ_DISABLE, MACHINE_EXCEPTION_DATA_ABORT,
+                      address, tick, instruction_address, observer,
+                      observer_context);
+      return MACHINE_STATUS_OK;
+    }
     return status;
   }
   /* A successful command-window read consumes one status byte; a failed write
