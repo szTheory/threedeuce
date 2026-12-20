@@ -367,9 +367,12 @@ The model has these open limits:
   operator task or the RAM driver works or that any device matches a board.
 - The store that triggers the remap is discarded.
 - Byte swap, `STM` with the S bit (the user-bank store) and the refused S-bit forms
-  of `LDM` stop at decode. Software interrupt is the only exception modelled:
-  data abort and FIQ are not entered, a failed access stops the machine, and no
-  hardware interrupt is delivered.
+  of `LDM` stop at decode. Software interrupt and a recoverable data abort are
+  modelled: a poll read of a selected absent expansion unit enters ABT at vector
+  `0x10` and returns through `SUBS pc, lr, #8`; FIQ delivery is Phase 26. Every
+  other failed access stops the machine and no hardware interrupt is delivered.
+  The exception entry and return evidence is recorded in
+  [the exception witness](exception-witness.md).
 
 Other instruction encodings, unaligned
 data accesses, unsupported or unbacked addresses, and unsupported device
@@ -393,7 +396,7 @@ load does, so a branch to `0x0340c000` runs two zero words and stops at
 | Address | Register | Accepted write | Read | Reset |
 | --- | --- | --- | --- | --- |
 | `0x03300008` | MADAM control | bits 13, 14 and 16 | stored | 0 |
-| `0x03300020` | MADAM abort bits | 0 | 0 | 0 |
+| `0x03300020` | MADAM abort bits | 0 clears the latch; any nonzero is refused | the latched bits | 0 |
 | `0x03300218` / `0x0330021c` | MADAM fence 0, left / right | any | stored | 0 |
 | `0x03300238` / `0x0330023c` | MADAM fence 1, left / right | any | stored | 0 |
 | `0x03400000` | CLIO revision | none | `0x02020000` | fixed |
@@ -407,7 +410,7 @@ load does, so a branch to `0x0340c000` runs two zero words and stops at
 | `0x03400220` | Timer slack | bits 9:0 | stored | 0 |
 | `0x03400408` | CLIO expansion bus type (timing fields) | any word | no effect | none |
 | `0x03400400` | XBus control | none | `0x00000080` on a word read; byte reads refused | fixed |
-| `0x03400540` | XBus poll | any word, no effect, counted inert | the sector result | 0 |
+| `0x03400540` | XBus poll | a word stores its low-nibble enables and is no longer counted inert | the public-header bit model: the stored enables plus STAT_VALID while the response has bytes, a word read zero-extends the byte | 0 |
 | `0x03400580` to `0x034005bf` | XBus command aperture | word and byte stores append one command byte; seven parse and an eighth is rejected with bus ok | none | none |
 | `0x0340c000` | FMV card ID word | none | 0 | fixed |
 | `0x0340c004` | FMV card Uncle word | 0 | 0 | 0 |
@@ -421,8 +424,8 @@ The masks, timer words, fence enable and fence words are only stored. Real hardw
 probably take vertical interrupts during this part of the boot.
 
 The machine counts the word writes it accepts and drops: those to
-`0x03400408`, the poll word at `0x03400540` and the four encoder offsets above.
-The count does not
+`0x03400408` and the four encoder offsets above. A poll-word store now stores
+its low-nibble enables and is no longer counted. The count does not
 identify the register: one encoder store followed by a refused neighbour of
 `0x03400408` counts one, as one timing word store does. It counts reads and
 refused writes never. The horizontal delay and the MADAM revision strobe stay
@@ -450,7 +453,10 @@ These are assumptions that no board measurement supports:
 - `0x0340c000` reads zero: no expansion card fitted; no board measured; whether
   real hardware aborts or returns another value is not known.
 - `0x0340c004` reads zero. Whether real hardware aborts there is not known.
-- `0x03300020` needs zero writes only. Its write behavior is not known.
+- `0x03300020` latches bit 2 when a poll read of a selected absent unit enters
+  the data abort. A zero write clears the latch and a nonzero write is refused.
+  The bit value and the zero-write clear convention are assumptions; whether
+  real hardware aborts or clears another way is not known.
 - The field widths of CSysBits, the vertical interrupt line, the timer words
   and the slack word. An over-wide value is refused where an emulator
   truncates it.
@@ -633,18 +639,24 @@ was, that it was well formed, or that the device acted on it.
 
 An `expansion-status` line reports the first poll-window read after the command
 write, with its tick, address and `bus` status, and a `value` field only when
-the bus answered. The value is the modeled sector result, so the line records
-what the model returned, not what a drive would have returned. The authored
-sector guest polls the CLIO pending word at `0x03400040`, not the XBus poll word,
-so its media and no-media transcripts carry `expansion-command` but not
-`expansion-status`; the authored word-path guest is the positive for both.
+the bus answered. The value is the modeled poll byte: the stored low-nibble
+enables plus STAT_VALID while the identify response has bytes. It is not the
+sector result, which stays internal to `machine_sector_status()`. The line
+records what the model returned, not what a drive would have returned. The
+authored sector guest polls the CLIO pending word at `0x03400040`, not the XBus
+poll word, so its media and no-media transcripts carry `expansion-command` but
+not `expansion-status`; the authored word-path guest is the positive for both.
 
 An `inert-accesses` line is printed only when the count described above is
 above zero.
 
 An `interrupt-raised` line shows every pending bit the machine has raised
 since reset, as eight hex digits, and prints only when one is nonzero. Raised
-is not delivered: no interrupt entry exists in the machine. Only the gate can
+is not delivered: the line reports the sticky raised latch, not that the guest
+took an interrupt. A raised bit is separate from pending (the `0x03400040`
+level, cleared by a `0x03400044` write) and from delivered (an actual interrupt
+entry). Identify raises bit 2; nothing delivers it in this phase. The data
+abort is an exception entry, not an interrupt delivery. Only the gate can
 reach a nonzero value with an authored guest, because the authored sector
 provider exists under `TRACE_AUTHORED_MEDIA`, which only `tools/check.sh`
 defines. `tools/trace-stock.sh` never defines it, and the gate runs the stock
@@ -709,8 +721,10 @@ show that the operator task works.
 
 A `swi-vector` line reports the first successful supervisor-mode DRAM fetch of
 `0x00000008` after `operator-code`. It relies on software interrupt being the
-only exception the model enters: after a user-mode fetch, nothing else leads to
-supervisor mode. A `swi-return` line reports the first successful user-mode DRAM
+only exception that enters at this vector: a data abort enters ABT at `0x10`
+and FIQ, in Phase 26, enters FIQ at `0x1c`, so neither prints this line. After
+a user-mode fetch, nothing else leads to supervisor mode at `0x08`. A
+`swi-return` line reports the first successful user-mode DRAM
 fetch of `0x00020a30` after `swi-vector`. That address comes from static
 reading. Each line prints at most once, and a fetch that misses a condition
 does not use up the line. They report fetches only: they do not show that the
