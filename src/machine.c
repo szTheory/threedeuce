@@ -133,6 +133,9 @@
 #define MACHINE_DSP_EI_BASE UINT32_C(0x03301c00)
 #define MACHINE_DSP_SAMPLE_COUNT UINT32_C(0x03301c04)
 #define MACHINE_CLIO_XBUS_IRQ UINT32_C(0x20000000)
+/* Expansion-bus interrupt 2: raised when an identify response is queued.
+   Delivery is not modelled; the pending/raised latches hold it. */
+#define MACHINE_CLIO_XBUS_BUS_IRQ UINT32_C(0x00000004)
 #define MACHINE_WORK_HZ UINT64_C(12500000)
 #define MACHINE_FIELD_DENOM UINT64_C(60000)
 #define MACHINE_FIELD_NUMERATOR (MACHINE_WORK_HZ * UINT64_C(1001))
@@ -653,6 +656,19 @@ static uint8_t xbus_poll_byte(const machine *instance) {
   return value;
 }
 
+/* Side-effect-free: the bus read, the execution-layer commit and inspection
+   all peek here; only the execution layer moves the cursor. */
+static uint8_t xbus_status_peek(const machine *instance) {
+  return instance->xbus_status_cursor < instance->xbus_status_length
+             ? instance->xbus_status[instance->xbus_status_cursor]
+             : UINT8_C(0);
+}
+
+/* Any address in the command window reads the queued status byte. */
+static int in_xbus_command_window(uint32_t address) {
+  return address >= MACHINE_XBUS_COMMAND && address < MACHINE_XBUS_END;
+}
+
 static machine_status read_word_at(const machine *instance, uint32_t address,
                                    uint32_t *out_value) {
   uint32_t offset;
@@ -774,6 +790,13 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
   }
   if (address == MACHINE_XBUS_POLL) {
     *out_value = (uint32_t)xbus_poll_byte(instance);
+    return MACHINE_STATUS_OK;
+  }
+  /* The command aperture is dual-ported: a read peeks the queued status byte.
+     The execution layer commits the cursor, so a word read and a byte read
+     both consume one byte and inspection consumes none. */
+  if (in_xbus_command_window(address)) {
+    *out_value = (uint32_t)xbus_status_peek(instance);
     return MACHINE_STATUS_OK;
   }
   if (set_clear_word(address, &slot, &clear)) {
@@ -1172,10 +1195,43 @@ static void try_start_sector(machine *instance) {
   instance->sector_deadline = instance->ticks + UINT64_C(17);
 }
 
+/* The authored identify response, from the 1994 xbusdevice.c layout: tag,
+   manufacturer, device, revision, flags, driver-table size and final status.
+   The byte positions are facts from that public layout; the values are a
+   labelled assumption, not measured hardware. Identify proper is unclaimed. */
+static const uint8_t xbus_identify_response[12] = {
+    UINT8_C(0x83), UINT8_C(0x00), UINT8_C(0x10), UINT8_C(0x00),
+    UINT8_C(0x01), UINT8_C(0x00), UINT8_C(0x00), UINT8_C(0x00),
+    UINT8_C(0x00), UINT8_C(0x00), UINT8_C(0x00), UINT8_C(0xe1)};
+
+/* A complete seven-byte 0x83 identify. It completes for selected unit zero
+   only (an authored choice: the response describes a CD-ROM and 0x0F/0x8F are
+   the special buffer); any other selected unit is rejected. The response is
+   queued immediately and expansion-bus interrupt 2 is raised. */
+static void complete_identify(machine *instance) {
+  if (instance->xbus_selected != UINT8_C(0)) {
+    instance->sector_result = MACHINE_SECTOR_REJECTED;
+    return;
+  }
+  (void)memcpy(instance->xbus_status, xbus_identify_response,
+               sizeof(xbus_identify_response));
+  instance->xbus_status_length = (size_t)12;
+  instance->xbus_status_cursor = (size_t)0;
+  instance->sector_result = MACHINE_SECTOR_IDLE;
+  raise_interrupt(instance, MACHINE_CLIO_XBUS_BUS_IRQ);
+}
+
 static void parse_sector_command(machine *instance) {
   const uint8_t *command = instance->xbus_command;
   uint32_t lba;
   uint32_t count;
+  /* The 0x83 identify is dispatched separately; the 0x10 READ path below stays
+     byte-for-byte unchanged. */
+  if (command[0] == UINT8_C(0x83) &&
+      instance->xbus_command_length == MACHINE_SECTOR_COMMAND_SIZE) {
+    complete_identify(instance);
+    return;
+  }
   if (instance->xbus_selected != UINT8_C(0) ||
       instance->xbus_command_length != MACHINE_SECTOR_COMMAND_SIZE ||
       command[0] != UINT8_C(0x10) || command[4] != UINT8_C(1)) {
@@ -1224,6 +1280,10 @@ static machine_status read_byte_at(const machine *instance, uint32_t address,
     unsigned shift = (unsigned)(UINT32_C(3) -
                                 (address - MACHINE_XBUS_POLL)) * 8U;
     *out_value = (uint8_t)((uint32_t)xbus_poll_byte(instance) >> shift);
+    return MACHINE_STATUS_OK;
+  }
+  if (in_xbus_command_window(address)) {
+    *out_value = xbus_status_peek(instance);
     return MACHINE_STATUS_OK;
   }
   return MACHINE_STATUS_DATA_UNMAPPED;
@@ -1953,6 +2013,12 @@ static machine_status execute_single_transfer(
     if (access_status != MACHINE_STATUS_OK) {
       return access_status;
     }
+    /* The command window is dual-ported: a successful load consumes one
+       status byte, whatever the access width. */
+    if (in_xbus_command_window(address) &&
+        instance->xbus_status_cursor < instance->xbus_status_length) {
+      instance->xbus_status_cursor += (size_t)1;
+    }
     if (destination == 15U) {
       next_pc = value;
     } else {
@@ -2096,6 +2162,7 @@ static machine_status execute_block_transfer(
   int returns =
       psr != 0U && load != 0U && (list & UINT32_C(0x8000)) != 0U;
   uint32_t saved = UINT32_C(0);
+  size_t cursor0 = instance->xbus_status_cursor;
 
   /* The S bit is accepted only on a privileged load, in two forms. Without
      R15 it loads the user bank and takes no writeback. With R15 it is an
@@ -2164,7 +2231,14 @@ static machine_status execute_block_transfer(
                                              : failed_bus_status(status),
                  instance->mapping, instance->mapping, MACHINE_ACCESS_BLOCK);
       if (status != MACHINE_STATUS_OK) {
+        /* A failed block load consumes nothing: restore the pre-load cursor
+           before the terminal stop. */
+        instance->xbus_status_cursor = cursor0;
         return status;
+      }
+      if (in_xbus_command_window(address) &&
+          instance->xbus_status_cursor < instance->xbus_status_length) {
+        instance->xbus_status_cursor += (size_t)1;
       }
       values[index] = value;
     }
@@ -2357,6 +2431,7 @@ static machine_status execute_swap(machine *instance, uint32_t word,
   uint32_t stored;
   uint32_t loaded = UINT32_C(0);
   machine_status status;
+  size_t cursor0 = instance->xbus_status_cursor;
   if (register_n == 15U || destination == 15U || register_m == 15U) {
     return MACHINE_STATUS_UNSUPPORTED;
   }
@@ -2373,10 +2448,17 @@ static machine_status execute_swap(machine *instance, uint32_t word,
   if (status != MACHINE_STATUS_OK) {
     return status;
   }
+  /* A successful command-window read consumes one status byte; a failed write
+     restores the pre-swap cursor so the swap consumes nothing. */
+  if (in_xbus_command_window(address) &&
+      instance->xbus_status_cursor < instance->xbus_status_length) {
+    instance->xbus_status_cursor += (size_t)1;
+  }
   *out_stage = MACHINE_STAGE_DATA_WRITE;
   status = write_word_at(instance, address, stored, observer, observer_context,
                          tick, instruction_address);
   if (status != MACHINE_STATUS_OK) {
+    instance->xbus_status_cursor = cursor0;
     return status;
   }
   instance->registers[destination] = loaded;
