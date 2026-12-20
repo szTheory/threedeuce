@@ -423,8 +423,9 @@ to a clear address turns them off. The CLIO pending word at `0x03400040` and
 its clear at `0x03400044` behave as before.
 
 **No IRQ is delivered, timers do not count and nothing is protected.** FIQ
-delivery for CLIO pending bits 2 and 29 is modelled. The masks, timer words, fence
-enable and fence words are only stored. Real hardware would
+delivery for CLIO pending bits 2 and 29 is modelled: a set bit in mask bank 0
+unmasks its source and a clear CPSR F lets it deliver. Mask bank 1, the timer
+words, the fence enable and the fence words are only stored. Real hardware would
 probably take vertical interrupts during this part of the boot.
 
 The machine counts the word writes it accepts and drops: those to

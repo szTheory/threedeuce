@@ -11,7 +11,7 @@ tools/check.sh --platform
 tools/check.sh
 ```
 
-`tools/check.sh --exception-quick` builds and runs `tests/exception_witness.c`. The canonical gate also runs the witness under AddressSanitizer and UndefinedBehaviorSanitizer, passes it through the static analyzer, and compares the four pinned transcripts (`xbus-identify`, `data-abort`, `data-abort-jump`, `fiq`) twice each. The witness binary also exports its guests by name with `--write-<name> PATH`; the exports are disposable.
+`tools/check.sh --exception-quick` builds and runs `tests/exception_witness.c`. The canonical gate also runs the witness under AddressSanitizer and UndefinedBehaviorSanitizer, passes it through the static analyzer, and compares the seven pinned transcripts (`xbus-identify`, `xbus-identify-refused`, `data-abort`, `data-abort-status`, `data-abort-jump`, `fiq`, `fiq-jump`) twice each. The witness binary also exports its guests by name with `--write-<name> PATH`; the exports are disposable.
 
 ## Authored guest
 
