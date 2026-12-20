@@ -30,8 +30,6 @@
    static reading. */
 #define TRACE_SWI_VECTOR UINT32_C(0x00000008)
 #define TRACE_SWI_RETURN UINT32_C(0x00020a30)
-/* The software interrupt opcode bits of an ARM word. */
-#define TRACE_SWI_OPCODE_MASK UINT32_C(0x0f000000)
 #define TRACE_SUPERVISOR_MODE UINT32_C(0x13)
 /* Where the RAM device's software interrupt returns. The address is from static
    reading and is unobserved. */
@@ -72,14 +70,17 @@ typedef struct trace_state {
   unsigned private_returns;
   uint32_t last_fetch_value;
   uint32_t last_fetch_mode;
-  /* The last successful user-mode fetch: its address and word. */
+  /* The last successful user-mode fetch: its address. */
   uint32_t last_user_address;
-  uint32_t last_user_word;
   int last_user_seen;
   /* The last fetch from the C entry on, or 0 if it was not from DRAM. */
   uint32_t previous_fetch;
   unsigned char branch_seen[TRACE_BRANCH_SOURCES];
   int expansion_access_seen;
+  int expansion_control_read_seen;
+  int select_access_seen;
+  int command_write_seen;
+  int poll_read_after_command_seen;
   int data_fault_seen;
   uint32_t data_fault_address;
   uint32_t data_fault_value;
@@ -211,22 +212,17 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
                  event->tick, event->address, event->mode);
   }
   /* last_fetch_mode and the last user fetch still hold the previous fetches
-     here. The line means a user-mode fetch of the address straight after
-     supervisor mode, preceded by a user-mode software interrupt at the word
-     before it. It does not show which call that was or that its handler did
-     its work. The software-interrupt-word clause has no reachable negative
-     today, because a software interrupt is the only way from user to
-     supervisor mode. It stays as defence for the next exception type and is
-     not a controlled condition: four conditions are controlled. The address
-     clause is what the MSR and other software interrupt guests control. */
+     here. The line has four controlled conditions: the fetch is after
+     swi-return, in user mode, its previous fetch was in supervisor mode, and
+     the previous user-mode fetch was at the word before it. It does not show
+     which call that was or that its handler did its work. The address clause
+     is what the MSR and other software interrupt guests control. */
   if (swi_return_before && !state->ram_return_seen &&
       event->mode == TRACE_USER_MODE &&
       state->last_fetch_mode == TRACE_SUPERVISOR_MODE &&
       event->address == TRACE_RAM_DEVICE_RETURN &&
       state->last_user_seen &&
-      state->last_user_address == TRACE_RAM_DEVICE_RETURN - UINT32_C(4) &&
-      (state->last_user_word & TRACE_SWI_OPCODE_MASK) ==
-          TRACE_SWI_OPCODE_MASK) {
+      state->last_user_address == TRACE_RAM_DEVICE_RETURN - UINT32_C(4)) {
     state->ram_return_seen = 1;
     (void)printf("ram-device-return tick=%" PRIu64 " address=%08" PRIx32
                  " mode=%02" PRIx32 "\n",
@@ -316,7 +312,6 @@ static void trace_event(void *context, const machine_event *event) {
     if (event->mode == TRACE_USER_MODE &&
         event->bus_status == MACHINE_BUS_OK) {
       state->last_user_address = event->address;
-      state->last_user_word = event->value;
       state->last_user_seen = 1;
     }
   }
@@ -339,6 +334,57 @@ static void trace_event(void *context, const machine_event *event) {
                  bus_name(event->bus_status));
     if (event->access != MACHINE_ACCESS_NONE) {
       (void)printf(" width=%s", width_name(event->access));
+    }
+    (void)putchar('\n');
+  }
+  /* The select access arms the command line. Any read or write in the select
+     window counts, so the line depends on the window rather than one
+     instruction. */
+  if ((event->kind == MACHINE_EVENT_READ ||
+       event->kind == MACHINE_EVENT_WRITE) &&
+      event->address >= TRACE_XBUS_SELECT && event->address < TRACE_XBUS_POLL) {
+    state->select_access_seen = 1;
+  }
+  /* The first command-window write after the select access, whatever the bus
+     answered. The line records the sequence, not the command: it carries no
+     value and no width. The literal sequence condition is the locked decision;
+     it is not gated on the control read. */
+  if (event->kind == MACHINE_EVENT_WRITE && state->select_access_seen &&
+      event->address >= TRACE_XBUS_COMMAND && event->address < TRACE_XBUS_END &&
+      !state->command_write_seen) {
+    state->command_write_seen = 1;
+    (void)printf("expansion-command tick=%" PRIu64 " address=%08" PRIx32
+                 " bus=%s\n",
+                 event->tick, event->address, bus_name(event->bus_status));
+  }
+  /* The first poll-window read after the command write, whatever the bus
+     answered. The value prints only when the bus answered: a refused read
+     carries no value. */
+  if (event->kind == MACHINE_EVENT_READ && state->command_write_seen &&
+      event->address >= TRACE_XBUS_POLL &&
+      event->address < TRACE_XBUS_COMMAND &&
+      !state->poll_read_after_command_seen) {
+    state->poll_read_after_command_seen = 1;
+    (void)printf("expansion-status tick=%" PRIu64 " address=%08" PRIx32
+                 " bus=%s",
+                 event->tick, event->address, bus_name(event->bus_status));
+    if (event->bus_status == MACHINE_BUS_OK) {
+      (void)printf(" value=%08" PRIx32, event->value);
+    }
+    (void)putchar('\n');
+  }
+  /* The first read of the expansion bus control register, whatever the bus
+     answered, so a refused byte read still prints it once. The value prints
+     only when the bus answered: a refused read carries no value. */
+  if (event->kind == MACHINE_EVENT_READ &&
+      event->address == MACHINE_XBUS_CONTROL &&
+      !state->expansion_control_read_seen) {
+    state->expansion_control_read_seen = 1;
+    (void)printf("expansion-control tick=%" PRIu64 " address=%08" PRIx32
+                 " bus=%s",
+                 event->tick, event->address, bus_name(event->bus_status));
+    if (event->bus_status == MACHINE_BUS_OK) {
+      (void)printf(" value=%08" PRIx32, event->value);
     }
     (void)putchar('\n');
   }

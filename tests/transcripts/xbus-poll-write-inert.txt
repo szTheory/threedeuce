@@ -1,0 +1,7 @@
+admission ok
+first-fetch tick=0 address=00000000 bus=ok
+permanent-rom-fetch tick=1 address=03000040
+expansion-access tick=3 kind=poll access=write bus=ok
+inert-accesses count=1
+first-stop reason=budget stage=budget tick=10000000 address=0300004c
+guest-work attempted=10000000

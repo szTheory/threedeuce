@@ -7586,9 +7586,18 @@ static int export_xbus_command_fixture(const char *path) {
   return export_ops_fixture(path, ops, COUNT_OF(ops));
 }
 
-/* A refused first access still counts: a word store to the poll word, which
-   has no write handler. */
+/* A refused first access still counts: a byte store to the poll word, which
+   has no write handler. The accepted word store is its own positive guest. */
 static int export_xbus_poll_write_fixture(const char *path) {
+  const guest_op ops[] = {
+      {OP_STRB, UINT32_C(0x03400540), UINT32_C(1)},
+  };
+  return export_ops_fixture(path, ops, COUNT_OF(ops));
+}
+
+/* XBUS-01 positive: a word store to the poll word is accepted with no effect
+   and counted inert. */
+static int export_xbus_poll_write_inert_fixture(const char *path) {
   const guest_op ops[] = {
       {OP_STR, UINT32_C(0x03400540), UINT32_C(1)},
   };
@@ -7607,6 +7616,44 @@ static int export_xbus_below_fixture(const char *path) {
 static int export_xbus_above_fixture(const char *path) {
   const guest_op ops[] = {
       {OP_LDR(4), UINT32_C(0x034005c0), UINT32_C(0)},
+  };
+  return export_ops_fixture(path, ops, COUNT_OF(ops));
+}
+
+/* A word read of the expansion bus control register: the one access it
+   answers, below the select window, so no expansion-access line. */
+static int export_xbus_control_read_fixture(const char *path) {
+  const guest_op ops[] = {
+      {OP_LDR(4), UINT32_C(0x03400400), UINT32_C(0)},
+  };
+  return export_ops_fixture(path, ops, COUNT_OF(ops));
+}
+
+/* A byte read of the control register: refused, but the control line still
+   prints once without a value. */
+static int export_xbus_control_byte_fixture(const char *path) {
+  const guest_op ops[] = {
+      {OP_LDRB(4), UINT32_C(0x03400400), UINT32_C(0)},
+  };
+  return export_ops_fixture(path, ops, COUNT_OF(ops));
+}
+
+/* The word-width identify sequence: select device zero, read the control
+   register, send the seven-byte READ command as word stores whose upper 24
+   bits are non-zero, then read the poll word. The first command store prints
+   the command line and the poll read prints the status line. */
+static int export_xbus_command_word_fixture(const char *path) {
+  const guest_op ops[] = {
+      {OP_STR, UINT32_C(0x03400500), UINT32_C(0)},
+      {OP_LDR(4), UINT32_C(0x03400400), UINT32_C(0)},
+      {OP_STR, UINT32_C(0x03400580), UINT32_C(0xaa000010)},
+      {OP_STR, UINT32_C(0x03400584), UINT32_C(0xaa000000)},
+      {OP_STR, UINT32_C(0x03400588), UINT32_C(0xaa000000)},
+      {OP_STR, UINT32_C(0x0340058c), UINT32_C(0xaa000001)},
+      {OP_STR, UINT32_C(0x03400590), UINT32_C(0xaa000001)},
+      {OP_STR, UINT32_C(0x03400594), UINT32_C(0xaa000000)},
+      {OP_STR, UINT32_C(0x03400598), UINT32_C(0xaa000001)},
+      {OP_LDR(4), UINT32_C(0x03400540), UINT32_C(0)},
   };
   return export_ops_fixture(path, ops, COUNT_OF(ops));
 }
@@ -7715,10 +7762,383 @@ static void test_expansion_timing_write(void) {
   machine_destroy(instance);
 }
 
+/* XBUS-02: a word read of the expansion bus control register answers the
+   CPU-has-XBus bit, through inspection and through a guest read. Byte reads,
+   every write, block and unaligned stores, and the neighbouring words keep
+   their typed refusals and are not counted. */
+static void test_expansion_control_read(void) {
+  static const struct {
+    guest_op op;
+    machine_status status;
+    machine_stage stage;
+  } refusals[] = {
+      {{OP_LDRB(4), 0x03400400U, 0U}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_READ},
+      {{OP_STR, 0x03400400U, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_STRB, 0x03400400U, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_STM, 0x03400400U, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_LDR(4), 0x03400402U, 0U}, MACHINE_STATUS_DATA_UNALIGNED,
+       MACHINE_STAGE_DATA_READ},
+      {{OP_LDR(4), 0x034003fcU, 0U}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_READ},
+      {{OP_LDR(4), 0x03400404U, 0U}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_READ},
+      {{OP_LDR(4), 0x0340040cU, 0U}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_READ},
+  };
+  static const guest_op accepted[] = {
+      {OP_LDR(4), 0x03400400U, 0U},
+  };
+  machine *instance;
+  uint8_t *image;
+  event_log log;
+  machine_stop stop;
+  uint32_t word = 0U;
+  size_t row;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  (void)memset(&log, 0, sizeof(log));
+  build_access_image(image, accepted, COUNT_OF(accepted));
+  load_fixture(instance, image);
+  REQUIRE(machine_inspect_word(instance, 0x03400400U, &word) ==
+              MACHINE_STATUS_OK &&
+              word == UINT32_C(0x00000080),
+          "inspection reads the bit-7 value from the control register");
+  REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(accepted), observe,
+                          &log, &stop) == MACHINE_STATUS_BUDGET,
+          "a word read of the control register succeeds");
+  {
+    const machine_event *read = NULL;
+    size_t index;
+    /* The guest's two literal loads are reads too, so find the control read
+       by address rather than by ordinal. */
+    for (index = 0U; index < log.count; index += 1U) {
+      if (log.events[index].kind == MACHINE_EVENT_READ &&
+          log.events[index].address == UINT32_C(0x03400400)) {
+        read = &log.events[index];
+        break;
+      }
+    }
+    REQUIRE(read != NULL && read->value == UINT32_C(0x00000080) &&
+                read->bus_status == MACHINE_BUS_OK,
+            "the guest word read is a successful bus read of the bit-7 value");
+  }
+  REQUIRE(machine_inert_accesses(instance) == UINT64_C(0),
+          "the control read is not counted inert");
+
+  for (row = 0U; row < COUNT_OF(refusals); row += 1U) {
+    machine_status status;
+    build_access_image(image, &refusals[row].op, 1U);
+    load_fixture(instance, image);
+    status = machine_advance(instance, 4U, NULL, NULL, &stop);
+    if (status != refusals[row].status ||
+        stop.stage != refusals[row].stage ||
+        machine_inert_accesses(instance) != UINT64_C(0)) {
+      (void)fprintf(stderr, "control refusal row %zu\n", row);
+      REQUIRE(0, "each other access keeps its typed refusal and is not counted");
+    }
+  }
+  free(image);
+  machine_destroy(instance);
+}
+
+/* XBUS-01: a word store to exactly the poll word is accepted with no effect
+   and counted inert. The existing word and byte reads still return the sector
+   result. Byte, block and unaligned stores at the poll word, and word stores to
+   the neighbouring words, keep their typed refusals and are not counted. */
+static void test_xbus_poll_write(void) {
+  static const struct {
+    guest_op op;
+    machine_status status;
+    machine_stage stage;
+  } refusals[] = {
+      {{OP_STRB, 0x03400540U, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_STR, 0x03400542U, 0x5aU}, MACHINE_STATUS_DATA_UNALIGNED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_STM, 0x03400540U, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_STR, 0x0340053cU, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+      {{OP_STR, 0x03400544U, 0x5aU}, MACHINE_STATUS_DATA_UNMAPPED,
+       MACHINE_STAGE_DATA_WRITE},
+  };
+  static const guest_op accepted[] = {
+      {OP_STR, 0x03400500U, 0x00000001U}, /* Select device one: rejected. */
+      {OP_STR, 0x03400540U, 0x00000000U},
+      {OP_STR, 0x03400540U, 0xa5a5a5a5U},
+  };
+  machine *instance;
+  uint8_t *image;
+  event_log log;
+  machine_stop stop;
+  uint32_t word = 0U;
+  size_t row;
+  size_t index;
+  size_t poll_writes = 0U;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  (void)memset(&log, 0, sizeof(log));
+  build_access_image(image, accepted, COUNT_OF(accepted));
+  load_fixture(instance, image);
+  REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(accepted), observe, &log,
+                          &stop) == MACHINE_STATUS_BUDGET,
+          "two word stores of different values to the poll word both succeed");
+  REQUIRE(machine_inert_accesses(instance) == UINT64_C(2),
+          "both poll word stores are counted inert");
+  for (index = 0U; index < log.count; index += 1U) {
+    if (log.events[index].kind == MACHINE_EVENT_WRITE &&
+        log.events[index].address == UINT32_C(0x03400540)) {
+      poll_writes += 1U;
+      REQUIRE(log.events[index].bus_status == MACHINE_BUS_OK,
+              "each poll word store is a successful bus write");
+    }
+  }
+  REQUIRE(poll_writes == 2U, "both poll word stores are observed");
+  REQUIRE(machine_inspect_word(instance, 0x03400540U, &word) ==
+                  MACHINE_STATUS_OK &&
+              word == (uint32_t)MACHINE_SECTOR_REJECTED,
+          "the poll word read still returns the sector result");
+
+  {
+    /* A byte read of the poll word's low byte still answers with the sector
+       result. Select device one again so the result is not the idle zero. */
+    static const guest_op byte_read[] = {
+        {OP_STR, 0x03400500U, 0x00000001U},
+        {OP_LDRB(4), 0x03400543U, 0U},
+    };
+    const machine_event *read = NULL;
+    (void)memset(&log, 0, sizeof(log));
+    build_access_image(image, byte_read, COUNT_OF(byte_read));
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(byte_read), observe,
+                            &log, &stop) == MACHINE_STATUS_BUDGET,
+            "a byte read of the poll word succeeds");
+    for (index = 0U; index < log.count; index += 1U) {
+      if (log.events[index].kind == MACHINE_EVENT_READ &&
+          log.events[index].address == UINT32_C(0x03400543)) {
+        read = &log.events[index];
+        break;
+      }
+    }
+    REQUIRE(read != NULL && read->bus_status == MACHINE_BUS_OK &&
+                read->value == (uint32_t)MACHINE_SECTOR_REJECTED,
+            "the byte poll read still returns the sector result");
+  }
+
+  for (row = 0U; row < COUNT_OF(refusals); row += 1U) {
+    machine_status status;
+    build_access_image(image, &refusals[row].op, 1U);
+    load_fixture(instance, image);
+    status = machine_advance(instance, 4U, NULL, NULL, &stop);
+    if (status != refusals[row].status ||
+        stop.stage != refusals[row].stage ||
+        machine_inert_accesses(instance) != UINT64_C(0)) {
+      (void)fprintf(stderr, "poll write refusal row %zu\n", row);
+      REQUIRE(0, "each other access keeps its typed refusal and is not counted");
+    }
+  }
+  free(image);
+  machine_destroy(instance);
+}
+
+/* XBUS-03: a word store in the command window appends its low 8 bits as the
+   next command byte in store order, mirroring the byte path. Seven stores parse
+   the one-sector READ command, an eighth sets the rejected result and appends
+   nothing while the bus answers OK, and the byte command path is unchanged. */
+static void test_xbus_command_word_path(void) {
+  machine *instance;
+  uint8_t *image;
+  event_log log;
+  machine_stop stop;
+  size_t index;
+
+  if (!open_fixture(&instance, &image)) {
+    return;
+  }
+  {
+    /* Seven word stores, each with distinct non-zero upper 24 bits. */
+    static const guest_op command[] = {
+        {OP_STR, 0x03400500U, 0x00000000U},
+        {OP_STR, 0x03400580U, 0xab000010U},
+        {OP_STR, 0x03400584U, 0xcd000000U},
+        {OP_STR, 0x03400588U, 0xef000000U},
+        {OP_STR, 0x0340058cU, 0x12000001U},
+        {OP_STR, 0x03400590U, 0x34000001U},
+        {OP_STR, 0x03400594U, 0x56000000U},
+        {OP_STR, 0x03400598U, 0x78000001U},
+    };
+    build_access_image(image, command, COUNT_OF(command));
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(command), NULL, NULL,
+                            &stop) == MACHINE_STATUS_BUDGET,
+            "seven word command stores all succeed");
+    REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_IN_FLIGHT,
+            "seven word command stores parse the one-sector read command");
+  }
+  {
+    /* The same seven bytes in store order, at a scrambled order of distinct
+       addresses: store order, not address order, drives the buffer. */
+    static const guest_op scrambled[] = {
+        {OP_STR, 0x03400500U, 0x00000000U},
+        {OP_STR, 0x034005a0U, 0x11000010U},
+        {OP_STR, 0x03400588U, 0x22000000U},
+        {OP_STR, 0x034005b4U, 0x33000000U},
+        {OP_STR, 0x03400580U, 0x44000001U},
+        {OP_STR, 0x0340059cU, 0x55000001U},
+        {OP_STR, 0x034005bcU, 0x66000000U},
+        {OP_STR, 0x03400590U, 0x77000001U},
+    };
+    build_access_image(image, scrambled, COUNT_OF(scrambled));
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(scrambled), NULL, NULL,
+                            &stop) == MACHINE_STATUS_BUDGET,
+            "a scrambled address order of word command stores all succeed");
+    REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_IN_FLIGHT,
+            "store order, not address order, parses the command");
+  }
+  {
+    /* Two stores to the same address append two bytes; seven total parse. */
+    static const guest_op repeated[] = {
+        {OP_STR, 0x03400500U, 0x00000000U},
+        {OP_STR, 0x03400580U, 0xaa000010U},
+        {OP_STR, 0x03400580U, 0xbb000000U},
+        {OP_STR, 0x03400584U, 0xcc000000U},
+        {OP_STR, 0x03400588U, 0xdd000001U},
+        {OP_STR, 0x0340058cU, 0xee000001U},
+        {OP_STR, 0x03400590U, 0xff000000U},
+        {OP_STR, 0x03400594U, 0x11000001U},
+    };
+    build_access_image(image, repeated, COUNT_OF(repeated));
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(repeated), NULL, NULL,
+                            &stop) == MACHINE_STATUS_BUDGET,
+            "two stores to one command word both succeed");
+    REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_IN_FLIGHT,
+            "a second store to the same address appends a second byte");
+  }
+  {
+    /* The eighth store is rejected without an append and answers bus OK. */
+    static const guest_op overlong[] = {
+        {OP_STR, 0x03400500U, 0x00000000U},
+        {OP_STR, 0x03400580U, 0xaa000010U},
+        {OP_STR, 0x03400584U, 0xbb000000U},
+        {OP_STR, 0x03400588U, 0xcc000000U},
+        {OP_STR, 0x0340058cU, 0xdd000001U},
+        {OP_STR, 0x03400590U, 0xee000001U},
+        {OP_STR, 0x03400594U, 0xff000000U},
+        {OP_STR, 0x03400598U, 0x11000001U},
+        {OP_STR, 0x034005bcU, 0x220000ffU},
+    };
+    const machine_event *eighth = NULL;
+    (void)memset(&log, 0, sizeof(log));
+    build_access_image(image, overlong, COUNT_OF(overlong));
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(overlong), observe,
+                            &log, &stop) == MACHINE_STATUS_BUDGET,
+            "the eighth command word store does not fault");
+    REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_REJECTED,
+            "the eighth word store sets the rejected result");
+    for (index = 0U; index < log.count; index += 1U) {
+      if (log.events[index].kind == MACHINE_EVENT_WRITE &&
+          log.events[index].address == UINT32_C(0x034005bc)) {
+        eighth = &log.events[index];
+        break;
+      }
+    }
+    REQUIRE(eighth != NULL && eighth->bus_status == MACHINE_BUS_OK,
+            "the eighth word store answers bus OK");
+  }
+  {
+    /* The last word of the command window is accepted and advances the length. */
+    static const guest_op last_word[] = {
+        {OP_STR, 0x03400500U, 0x00000000U},
+        {OP_STR, 0x034005bcU, 0x00000010U},
+    };
+    const machine_event *last = NULL;
+    (void)memset(&log, 0, sizeof(log));
+    build_access_image(image, last_word, COUNT_OF(last_word));
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(last_word), observe,
+                            &log, &stop) == MACHINE_STATUS_BUDGET,
+            "the last command word store succeeds");
+    REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_INCOMPLETE,
+            "the last command word store advances the command length");
+    for (index = 0U; index < log.count; index += 1U) {
+      if (log.events[index].kind == MACHINE_EVENT_WRITE &&
+          log.events[index].address == UINT32_C(0x034005bc)) {
+        last = &log.events[index];
+        break;
+      }
+    }
+    REQUIRE(last != NULL && last->bus_status == MACHINE_BUS_OK,
+            "the last command word store answers bus OK");
+  }
+  {
+    /* The last poll word and the first word after the window are refused and
+       leave the sector result unchanged. */
+    static const struct {
+      guest_op op;
+      machine_status status;
+      machine_stage stage;
+    } neighbours[] = {
+        {{OP_STR, 0x0340057cU, 0x10U}, MACHINE_STATUS_DATA_UNMAPPED,
+         MACHINE_STAGE_DATA_WRITE},
+        {{OP_STR, 0x034005c0U, 0x10U}, MACHINE_STATUS_DATA_UNMAPPED,
+         MACHINE_STAGE_DATA_WRITE},
+    };
+    size_t row;
+    for (row = 0U; row < COUNT_OF(neighbours); row += 1U) {
+      machine_status status;
+      const guest_op ops[] = {
+          {OP_STR, 0x03400500U, 0x00000000U},
+          neighbours[row].op,
+      };
+      build_access_image(image, ops, COUNT_OF(ops));
+      load_fixture(instance, image);
+      status = machine_advance(instance, 1U + 3U * COUNT_OF(ops), NULL, NULL,
+                               &stop);
+      if (status != neighbours[row].status ||
+          stop.stage != neighbours[row].stage ||
+          machine_sector_status(instance) != MACHINE_SECTOR_IDLE) {
+        (void)fprintf(stderr, "command window neighbour row %zu\n", row);
+        REQUIRE(0, "a word beside the command window keeps its refusal");
+      }
+    }
+  }
+  {
+    /* A fresh select leaves the sector idle with no command bytes, so the seven
+       valid bytes still parse: no phantom byte was appended. */
+    static const guest_op select_only[] = {
+        {OP_STR, 0x03400500U, 0x00000000U},
+    };
+    build_access_image(image, select_only, COUNT_OF(select_only));
+    load_fixture(instance, image);
+    REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(select_only), NULL,
+                            NULL, &stop) == MACHINE_STATUS_BUDGET,
+            "a select of device zero succeeds");
+    REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_IDLE,
+            "a fresh select leaves the sector idle with no command bytes");
+  }
+  free(image);
+  machine_destroy(instance);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--write-xbus-poll-write") == 0) {
     return export_xbus_poll_write_fixture(argv[2]) ? EXIT_SUCCESS
                                                    : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-xbus-poll-write-inert") == 0) {
+    return export_xbus_poll_write_inert_fixture(argv[2]) ? EXIT_SUCCESS
+                                                        : EXIT_FAILURE;
   }
   if (argc == 3 && strcmp(argv[1], "--write-xbus-below") == 0) {
     return export_xbus_below_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -7734,6 +8154,18 @@ int main(int argc, char **argv) {
   }
   if (argc == 3 && strcmp(argv[1], "--write-xbus-command") == 0) {
     return export_xbus_command_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-xbus-control-read") == 0) {
+    return export_xbus_control_read_fixture(argv[2]) ? EXIT_SUCCESS
+                                                     : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-xbus-control-byte") == 0) {
+    return export_xbus_control_byte_fixture(argv[2]) ? EXIT_SUCCESS
+                                                     : EXIT_FAILURE;
+  }
+  if (argc == 3 && strcmp(argv[1], "--write-xbus-command-word") == 0) {
+    return export_xbus_command_word_fixture(argv[2]) ? EXIT_SUCCESS
+                                                     : EXIT_FAILURE;
   }
   if (argc == 3 && strcmp(argv[1], "--write-inert-write") == 0) {
     return export_inert_write_fixture(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -7952,6 +8384,10 @@ int main(int argc, char **argv) {
                   "--write-inert-write PATH|"
                   "--write-xbus-select PATH|--write-xbus-poll PATH|"
                   "--write-xbus-command PATH|--write-xbus-poll-write PATH|"
+                  "--write-xbus-poll-write-inert PATH|"
+                  "--write-xbus-control-read PATH|"
+                  "--write-xbus-control-byte PATH|"
+                  "--write-xbus-command-word PATH|"
                   "--write-xbus-below PATH|--write-xbus-above PATH]\n");
     return EXIT_FAILURE;
   }
@@ -8028,6 +8464,9 @@ int main(int argc, char **argv) {
   test_clio_set_clear();
   test_refused_access_widths();
   test_expansion_timing_write();
+  test_expansion_control_read();
+  test_xbus_poll_write();
+  test_xbus_command_word_path();
   test_decoder_sweep();
   test_return_property();
   if (failures != 0U) {

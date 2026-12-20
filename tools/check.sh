@@ -4,11 +4,11 @@ cd "$(git rev-parse --show-toplevel)"
 
 mode=${1:-full}
 if [ "$#" -gt 2 ]; then
-  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--try-check|--write-play-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--game-quick|--sector-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-game-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
   exit 2
 fi
 case "$mode" in
-  --write-play-fixture|--write-stock-fixture|--write-sector-fixture)
+  --write-play-fixture|--write-game-fixture|--write-stock-fixture|--write-sector-fixture)
     if [ "$#" -ne 2 ]; then
       echo "fixture export requires one output path" >&2
       exit 2
@@ -46,6 +46,13 @@ compile_play() {
   # shellcheck disable=SC2086
   "$cc" $strict_flags -O2 src/machine.c tests/play_witness.c \
     -o "$task_dir/play_witness"
+}
+
+compile_game() {
+  # Intentional word splitting supplies the compiler flag list.
+  # shellcheck disable=SC2086
+  "$cc" $strict_flags -O2 src/machine.c tests/game_witness.c \
+    -o "$task_dir/game_witness"
 }
 
 compile_sector() {
@@ -227,7 +234,63 @@ preview_limit_control() {
       exit 1
     fi
   done
+  # The host-only controls for the pinned glibc ceiling, the libc-only NEEDED
+  # contract, the own-duration headroom shape and the receipt comparisons. They
+  # are pure shell, so they run here rather than only in container qualification.
+  "$preview" --controls ||
+    { echo "preview controls: failed" >&2; exit 1; }
   echo "preview limit control: pass"
+}
+
+# The exported game fixture and every place that pins its digest must agree, so
+# generator drift is caught on the host before the gate or the container. An
+# optional expected digest compares only, so the negative control can plant a
+# wrong value without touching the three pinned sites.
+game_fixture_pin() {
+  game_expected=2ec3ec563690fbacf934e10efb44a501571011262077d35111fefd68c4a679d2
+  compare_only=0
+  if [ "$#" -gt 0 ]; then
+    game_expected=$1
+    compare_only=1
+  fi
+  "$task_dir/game_witness" --write-fixture "$task_dir/game-pin.td3diag"
+  if command -v sha256sum > /dev/null 2>&1; then
+    game_actual=$(sha256sum "$task_dir/game-pin.td3diag" | awk '{print $1}')
+  elif command -v shasum > /dev/null 2>&1; then
+    game_actual=$(shasum -a 256 "$task_dir/game-pin.td3diag" | awk '{print $1}')
+  else
+    echo "game fixture pin: skipped (neither sha256sum nor shasum is available)"
+    return 0
+  fi
+  [ "$game_actual" = "$game_expected" ] ||
+    { echo "game fixture digest drifted from the pinned value" >&2; exit 1; }
+  if [ "$compare_only" -eq 0 ]; then
+    for site in tools/check-libretro-preview.sh docs/device-witnesses.md \
+      docs/libretro-preview.md; do
+      grep -Fq "$game_expected" "$site" ||
+        { echo "game fixture digest missing from $site" >&2; exit 1; }
+    done
+  fi
+  echo "game fixture pin: pass"
+}
+
+# A planted wrong digest must still be refused with the named drift sentence, so
+# a weakened comparison cannot leave the canonical gate green. Needs the witness
+# built first. A host with no SHA-256 tool skips both the pin and this control.
+game_fixture_pin_control() {
+  pin_log=$task_dir/game-pin-control.log
+  if (game_fixture_pin 0000000000000000000000000000000000000000000000000000000000000000) \
+    > "$pin_log" 2>&1; then
+    if grep -Fq 'game fixture pin: skipped' "$pin_log"; then
+      echo "game fixture pin control: skipped (neither sha256sum nor shasum is available)"
+      return 0
+    fi
+    echo "game fixture pin control: a wrong digest was accepted" >&2
+    exit 1
+  fi
+  grep -Fq 'game fixture digest drifted from the pinned value' "$pin_log" ||
+    { echo "game fixture pin control: a wrong digest did not name the drift" >&2; exit 1; }
+  echo "game fixture pin control: pass"
 }
 
 # commit_planted REPOSITORY [MESSAGE]
@@ -358,8 +421,19 @@ trace_smoke() {
   #   expansion windows prints one line with its kind, although each guest
   #   makes a second access in another window. The answers come from the
   #   authored model, so the line records that the window was touched.
-  # xbus-poll-write: a refused first access counts, and its line carries the
-  #   width the machine reports, ahead of the data fault.
+  # xbus-poll-write: a refused byte store to the poll word counts, and its line
+  #   carries the width the machine reports, ahead of the data fault.
+  # xbus-poll-write-inert: a word store to the poll word is accepted with no
+  #   effect and counted inert, so the line carries no width and the count
+  #   reaches one.
+  # xbus-control-read: a word read of the control register below the select
+  #   window prints one control line with its value, and no access line.
+  # xbus-control-byte: a refused byte read of the control register still prints
+  #   one control line, without a value, ahead of the data fault.
+  # xbus-command-word: the word-width identify sequence. A select store, a
+  #   control read, seven command word stores and a poll read print the access,
+  #   control, command and status lines in that order; the command line carries
+  #   no value or width and the status line carries the modeled sector result.
   # xbus-below, -above: the word before the select window and the first word
   #   after the command window print no access line.
   # xbus-irq, xbus-irq-none: see trace_media_control, which runs them.
@@ -390,7 +464,8 @@ trace_smoke() {
     kernel-operator-twice kernel-ram-device \
     kernel-ram-device-none kernel-ram-device-msr kernel-ram-device-swi \
     inert-write xbus-select xbus-poll xbus-command xbus-poll-write \
-    xbus-below xbus-above; do
+    xbus-poll-write-inert \
+    xbus-control-read xbus-control-byte xbus-command-word xbus-below xbus-above; do
     "$task_dir/boot_witness" "--write-$name" "$task_dir/$name.bin"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" > "$task_dir/$name.out"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" \
@@ -535,6 +610,37 @@ trace_stock_control() {
   fi
   printf '%s\n' "$image_setting" > "$stock_repo/.env"
 
+  # DEBT-01: a missing perl refuses before the allowance or any slot. Curate a
+  # PATH with only the tools the runner needs, leaving perl out, and prove the
+  # run stops at the fixed refusal with the slot count unchanged. A tool missing
+  # from the curated directory fails here rather than passing for another reason.
+  stock_tools=$task_dir/stock-tools
+  mkdir -p "$stock_tools"
+  for stock_tool in dirname git mktemp mkdir mv; do
+    stock_tool_path=$(command -v "$stock_tool") ||
+      stock_fail "the $stock_tool tool is missing from the host"
+    ln -s "$stock_tool_path" "$stock_tools/$stock_tool"
+  done
+  if command -v sha256sum > /dev/null 2>&1; then
+    ln -s "$(command -v sha256sum)" "$stock_tools/sha256sum"
+  else
+    ln -s "$(command -v shasum)" "$stock_tools/shasum"
+  fi
+  stock_cc=$(command -v "${CC:-clang}") ||
+    stock_fail 'the compiler is missing from the host'
+  before=$(stock_slots)
+  if (cd "$task_dir" && env -u THREEDEUCE_FZ1_IMAGE \
+      PATH="$stock_tools" CC="$stock_cc" \
+      "$stock_repo/tools/trace-stock.sh") > "$task_dir/stock.log" 2>&1 ||
+    ! grep -q '^Stock run refused: perl is required to bound a stock run\.$' \
+      "$task_dir/stock.log" ||
+    ! stock_quiet || [ "$(stock_slots)" != "$before" ]; then
+    stock_fail 'missing perl'
+  fi
+  if grep -qF "$stock_tools" "$task_dir/stock.log"; then
+    stock_fail 'missing-perl log names a path'
+  fi
+
   stock_run || stock_fail 'second run'
   stock_stops '^Stock run refused: all 2 runs for phase 12 are used\.$' \
     'run past the allowance'
@@ -618,8 +724,8 @@ try_preview_control() {
   mkdir -p "$try_repo/tools" "$try_repo/src" "$try_repo/fixtures" \
     "$try_repo/tests" "$try_repo/third_party/libretro"
   for file in tools/check.sh src/machine.c src/machine.h \
-    src/libretro_preview.c fixtures/play_image.h fixtures/stock_image.h \
-    tests/play_witness.c \
+    src/libretro_preview.c fixtures/play_image.h fixtures/game_image.h \
+    fixtures/stock_image.h tests/play_witness.c tests/game_witness.c \
     third_party/libretro/libretro.h; do
     cp "$file" "$try_repo/$file"
   done
@@ -723,7 +829,7 @@ try_preview_control() {
     /*/.local/try/"${content##*/}") ;;
     *) try_fail 'content argument' ;;
   esac
-  "$task_dir/play_witness" --write-fixture "$task_dir/try-expected.bin"
+  "$task_dir/game_witness" --write-fixture "$task_dir/try-expected.bin"
   cmp "$task_dir/try-expected.bin" "$content" || try_fail 'exported diagnostic'
   # Intentional word splitting supplies the compiler flag list.
   # shellcheck disable=SC2086
@@ -743,7 +849,7 @@ try_preview_control() {
     chmod +x "$task_dir/$1"
   }
   try_compiler try-no-core -shared
-  try_compiler try-no-fixture tests/play_witness.c
+  try_compiler try-no-fixture tests/game_witness.c
   # Run by a relative path with a decoy in CDPATH, then through relative and
   # absolute symlinks.
   mkdir -p "$task_dir/try-decoy/tools" "$task_dir/try links"
@@ -1057,6 +1163,265 @@ stock_preview_control() {
   echo "stock preview control: pass"
 }
 
+# The shipped Deck helper, run through sh against a task-local package built from
+# the working tree: install, detect, a stubbed launch and the five refusals.
+deck_helper_control() {
+  # Use whichever SHA-256 tool this host has; the shipped helper accepts both.
+  if command -v shasum > /dev/null 2>&1; then
+    deck_sha256() { shasum -a 256 "$@"; }
+  elif command -v sha256sum > /dev/null 2>&1; then
+    deck_sha256() { sha256sum "$@"; }
+  else
+    echo "deck helper control: skipped (neither shasum nor sha256sum is available)" >&2
+    return 0
+  fi
+  deck_dir=$task_dir/deck
+  deck_pkg=$deck_dir/package
+  deck_home=$deck_dir/home
+  deck_stub=$deck_dir/retroarch-stub
+  deck_log=$deck_dir/deck.log
+  core_name=threedeuce_libretro.so
+  info_name=threedeuce_libretro.info
+  fixture_name=threedeuce-diagnostic.td3diag
+  mkdir -p "$deck_pkg" "$deck_home"
+  cp packaging/threedeuce_libretro.info "$deck_pkg/$info_name"
+  # A placeholder core: this control never loads it in a frontend.
+  printf 'placeholder core; no frontend loads it here\n' > "$deck_pkg/$core_name"
+  "$task_dir/game_witness" --write-fixture "$deck_pkg/$fixture_name"
+  cp docs/libretro-preview.md "$deck_pkg/INSTALL.md"
+  cp tools/deck-preview.sh "$deck_pkg/threedeuce-deck.sh"
+  cp packaging/es_systems.threedeuce.xml "$deck_pkg/es_systems.threedeuce.xml"
+  chmod 755 "$deck_pkg/threedeuce-deck.sh"
+  (cd "$deck_pkg" && deck_sha256 "$core_name" "$info_name" "$fixture_name" \
+    threedeuce-deck.sh es_systems.threedeuce.xml INSTALL.md > SHA256SUMS)
+
+  deck_fail() {
+    echo "deck helper control failed: $1" >&2
+    cat "$deck_log" >&2 || true
+    exit 1
+  }
+  # deck_refused MESSAGE NAME COMMAND...: exit is non-zero and the output is
+  # exactly the fixed message.
+  deck_refused() {
+    deck_expected=$1
+    deck_case=$2
+    shift 2
+    if "$@" > "$deck_log" 2>&1; then
+      deck_fail "$deck_case was accepted"
+    fi
+    [ "$(cat "$deck_log")" = "$deck_expected" ] ||
+      deck_fail "$deck_case refused with the wrong message"
+  }
+
+  # Force the native task-local core directory so a host with Flatpak RetroArch
+  # cannot steer install into a Flatpak path the assertions do not check.
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_RETROARCH \
+      THREEDEUCE_CORE_DIR="$deck_home/.config/retroarch/cores" \
+      HOME="$deck_home" sh "$deck_pkg/threedeuce-deck.sh" install \
+      > "$deck_log" 2>&1; then
+    deck_fail 'install'
+  fi
+  deck_core=$deck_home/.config/retroarch/cores/$core_name
+  deck_data=$deck_home/.local/share/threedeuce
+  deck_launcher=$deck_home/.local/bin/threedeuce-launch
+  deck_rom=$deck_home/ROMs/threedeuce/$fixture_name
+  [ -f "$deck_core" ] || deck_fail 'core placement'
+  [ -f "$deck_data/$info_name" ] || deck_fail 'info placement'
+  [ -f "$deck_data/$fixture_name" ] || deck_fail 'content placement'
+  [ -f "$deck_data/es_systems.threedeuce.xml" ] || deck_fail 'entry placement'
+  [ -f "$deck_launcher" ] && [ -x "$deck_launcher" ] ||
+    deck_fail 'launcher placement'
+  [ -f "$deck_rom" ] || deck_fail 'rom placement'
+  for placed in "$deck_core" "$deck_data/$info_name" "$deck_data/$fixture_name" \
+    "$deck_data/es_systems.threedeuce.xml" "$deck_launcher" "$deck_rom"; do
+    case "$placed" in
+      "$deck_home"/*) ;;
+      *) deck_fail 'install placed a file outside the task-local home' ;;
+    esac
+  done
+
+  # CR-01: the runbook's own relative form must work -- invoked from the parent
+  # directory as `sh package/threedeuce-deck.sh install`. The helper cd's into
+  # its own directory, so an unpinned "$0" would break the launcher copy.
+  deck_relative_home=$deck_dir/relative-home
+  mkdir -p "$deck_relative_home"
+  if ! (
+    cd "$deck_dir" &&
+      env -u THREEDEUCE_CORE -u THREEDEUCE_RETROARCH \
+        THREEDEUCE_CORE_DIR="$deck_relative_home/.config/retroarch/cores" \
+        HOME="$deck_relative_home" \
+        sh package/threedeuce-deck.sh install > "$deck_log" 2>&1
+  ); then
+    deck_fail 'relative-path install'
+  fi
+  [ -f "$deck_relative_home/.local/bin/threedeuce-launch" ] &&
+    [ -x "$deck_relative_home/.local/bin/threedeuce-launch" ] ||
+    deck_fail 'relative-path install launcher'
+
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR -u THREEDEUCE_RETROARCH \
+      HOME="$deck_home" sh "$deck_pkg/threedeuce-deck.sh" detect \
+      > "$deck_log" 2>&1; then
+    deck_fail 'detect'
+  fi
+  for key in os arch glibc flatpak-present retroarch-flatpak \
+    retroarch-native-on-path retroarch-appimage esde-flatpak \
+    threedeuce-core-installed; do
+    grep -q "^$key:" "$deck_log" || deck_fail "detect key $key"
+  done
+  if grep -qF "$deck_home" "$deck_log" ||
+    grep -qE '/(Users|home)/[A-Za-z0-9._-]+/' "$deck_log"; then
+    deck_fail 'detect output carries a home path'
+  fi
+
+  # DEBT-03: a home directory whose name contains a single quote is data, not
+  # command text. Install into it, detect the core there and keep every path out
+  # of the output.
+  deck_quote_home="$deck_dir/home'quote"
+  mkdir -p "$deck_quote_home"
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_RETROARCH \
+      THREEDEUCE_CORE_DIR="$deck_quote_home/.config/retroarch/cores" \
+      HOME="$deck_quote_home" sh "$deck_pkg/threedeuce-deck.sh" install \
+      > "$deck_log" 2>&1; then
+    deck_fail 'quote-home install'
+  fi
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR -u THREEDEUCE_RETROARCH \
+      HOME="$deck_quote_home" sh "$deck_pkg/threedeuce-deck.sh" detect \
+      > "$deck_log" 2>&1; then
+    deck_fail 'quote-home detect'
+  fi
+  grep -q '^threedeuce-core-installed: yes$' "$deck_log" ||
+    deck_fail 'quote-home detect did not find the core'
+  if grep -qF "$deck_quote_home" "$deck_log" ||
+    grep -qE '/(Users|home)/[A-Za-z0-9._-]+/' "$deck_log"; then
+    deck_fail 'quote-home detect output carries a home path'
+  fi
+
+  printf '%s\n' '#!/bin/sh' \
+    'printf '\''%s\n'\'' "$@" > "$0.args"' \
+    'printf '\''%s\n'\'' "${THREEDEUCE_PREVIEW_STOCK-unset}" > "$0.stock"' \
+    > "$deck_stub"
+  chmod +x "$deck_stub"
+  rm -f "$deck_stub.args" "$deck_stub.stock"
+  # The stock opt-in is exported here; the helper must unset it before the
+  # frontend starts, so the stub records it as unset.
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR HOME="$deck_home" \
+      THREEDEUCE_RETROARCH="$deck_stub" THREEDEUCE_PREVIEW_STOCK=1 \
+      sh "$deck_pkg/threedeuce-deck.sh" launch > "$deck_log" 2>&1; then
+    deck_fail 'launch with the stub'
+  fi
+  [ -f "$deck_stub.args" ] || deck_fail 'stub was not reached'
+  { read -r deck_load && read -r deck_core_arg && read -r deck_content_arg &&
+    ! read -r _; } < "$deck_stub.args" || deck_fail 'stub argument count'
+  [ "$deck_load" = '-L' ] || deck_fail 'stub load flag'
+  [ "$deck_core_arg" = "$deck_core" ] || deck_fail 'stub core path'
+  [ "$deck_content_arg" = "$deck_data/$fixture_name" ] ||
+    deck_fail 'stub content path'
+  [ "$(cat "$deck_stub.stock")" = unset ] ||
+    deck_fail 'stock opt-in reached the frontend'
+  if grep -qF "$deck_home" "$deck_log" ||
+    grep -qE '/(Users|home)/[A-Za-z0-9._-]+/' "$deck_log"; then
+    deck_fail 'launch output carries a home path'
+  fi
+
+  # B-1: install with a non-default core directory, then launch the installed
+  # launcher with the override unset. It must honour the directory install
+  # persisted; a launch that falls back to the default directories cannot find
+  # the core and never reaches the frontend.
+  deck_custom_home=$deck_dir/custom-home
+  deck_custom_cores=$deck_custom_home/custom-cores
+  mkdir -p "$deck_custom_home"
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_RETROARCH \
+      THREEDEUCE_CORE_DIR="$deck_custom_cores" HOME="$deck_custom_home" \
+      sh "$deck_pkg/threedeuce-deck.sh" install > "$deck_log" 2>&1; then
+    deck_fail 'custom core directory install'
+  fi
+  deck_custom_core=$deck_custom_cores/$core_name
+  [ -f "$deck_custom_core" ] || deck_fail 'custom core directory placement'
+  deck_marker_stub=$deck_dir/retroarch-marker-stub
+  printf '%s\n' '#!/bin/sh' \
+    'printf '\''%s\n'\'' "THREEDEUCE_STARTUP frame=blue tick=208542"' \
+    'printf '\''%s\n'\'' "$@" > "$0.args"' \
+    > "$deck_marker_stub"
+  chmod +x "$deck_marker_stub"
+  rm -f "$deck_marker_stub.args"
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR \
+      HOME="$deck_custom_home" THREEDEUCE_RETROARCH="$deck_marker_stub" \
+      sh "$deck_custom_home/.local/bin/threedeuce-launch" launch \
+      > "$deck_log" 2>&1; then
+    deck_fail 'launch after a custom core directory install'
+  fi
+  grep -Fq 'THREEDEUCE_STARTUP frame=blue tick=208542' "$deck_log" ||
+    deck_fail 'custom core directory launch did not reach the authored marker'
+  { read -r deck_load && read -r deck_core_arg &&
+    read -r deck_content_arg && ! read -r _; } < "$deck_marker_stub.args" ||
+    deck_fail 'custom core directory launch argument count'
+  [ "$deck_load" = '-L' ] || deck_fail 'custom core directory load flag'
+  [ "$deck_core_arg" = "$deck_custom_core" ] ||
+    deck_fail 'custom core directory launch ignored the persisted core directory'
+
+  deck_empty_home=$deck_dir/empty-home
+  mkdir -p "$deck_empty_home"
+  rm -f "$deck_stub.args"
+  deck_refused 'core refused: not installed (run install)' 'missing core' \
+    env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR HOME="$deck_empty_home" \
+    THREEDEUCE_RETROARCH="$deck_stub" \
+    sh "$deck_pkg/threedeuce-deck.sh" launch "$deck_pkg/$fixture_name"
+  [ ! -e "$deck_stub.args" ] ||
+    deck_fail 'missing-core refusal still ran the frontend'
+
+  head -c 1048576 /dev/zero > "$deck_dir/deck-large.td3diag"
+  deck_refused 'content refused: not the authored image size' \
+    'oversized content' \
+    env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR HOME="$deck_home" \
+    THREEDEUCE_RETROARCH="$deck_stub" \
+    sh "$deck_pkg/threedeuce-deck.sh" launch "$deck_dir/deck-large.td3diag"
+
+  cp "$deck_pkg/$fixture_name" "$deck_dir/deck-content.bin"
+  deck_refused 'content refused: not a .td3diag file' 'wrong extension' \
+    env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR HOME="$deck_home" \
+    THREEDEUCE_RETROARCH="$deck_stub" \
+    sh "$deck_pkg/threedeuce-deck.sh" launch "$deck_dir/deck-content.bin"
+
+  # WR-02: the ES-DE entry advertises the uppercase suffix, so the helper must
+  # accept it too.
+  cp "$deck_pkg/$fixture_name" "$deck_dir/deck-content.TD3DIAG"
+  rm -f "$deck_stub.args"
+  if ! env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR HOME="$deck_home" \
+      THREEDEUCE_RETROARCH="$deck_stub" \
+      sh "$deck_pkg/threedeuce-deck.sh" launch "$deck_dir/deck-content.TD3DIAG" \
+      > "$deck_log" 2>&1; then
+    deck_fail 'uppercase extension launch'
+  fi
+  [ -f "$deck_stub.args" ] ||
+    deck_fail 'uppercase extension launch did not reach the frontend'
+
+  deck_bad_pkg=$deck_dir/tampered-package
+  cp -R "$deck_pkg" "$deck_bad_pkg"
+  printf 'x' >> "$deck_bad_pkg/$core_name"
+  deck_bad_home=$deck_dir/tampered-home
+  mkdir -p "$deck_bad_home"
+  deck_refused 'package manifest does not match; nothing installed' \
+    'tampered package' \
+    env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR HOME="$deck_bad_home" \
+    sh "$deck_bad_pkg/threedeuce-deck.sh" install
+  [ ! -d "$deck_bad_home/.local" ] && [ ! -d "$deck_bad_home/.config" ] ||
+    deck_fail 'tampered package wrote into the home'
+
+  deck_missing_pkg=$deck_dir/missing-entry-package
+  cp -R "$deck_pkg" "$deck_missing_pkg"
+  rm "$deck_missing_pkg/es_systems.threedeuce.xml"
+  deck_missing_home=$deck_dir/missing-entry-home
+  mkdir -p "$deck_missing_home"
+  deck_refused 'package file missing: es_systems.threedeuce.xml' \
+    'missing entry' \
+    env -u THREEDEUCE_CORE -u THREEDEUCE_CORE_DIR HOME="$deck_missing_home" \
+    sh "$deck_missing_pkg/threedeuce-deck.sh" install
+  [ ! -d "$deck_missing_home/.local" ] && [ ! -d "$deck_missing_home/.config" ] ||
+    deck_fail 'missing-entry package wrote into the home'
+
+  echo "deck helper control: pass"
+}
+
 case "$mode" in
   --platform)
     # The portable subset for hosts that pull requests do not cover.
@@ -1066,10 +1431,12 @@ case "$mode" in
     compile_witness
     compile_trace
     compile_play
+    compile_game
     compile_sector
     "$cc" $strict_flags -fsyntax-only src/libretro_preview.c
     "$task_dir/boot_witness"
     "$task_dir/play_witness"
+    "$task_dir/game_witness"
     "$task_dir/sector_witness"
     trace_smoke
     if [ "$(uname -s)" = Darwin ]; then
@@ -1097,13 +1464,25 @@ case "$mode" in
     compile_play
     "$task_dir/play_witness"
     ;;
+  --game-quick)
+    compile_game
+    "$task_dir/game_witness" --quick
+    game_fixture_pin
+    game_fixture_pin_control
+    ;;
   --sector-quick)
     compile_sector
     "$task_dir/sector_witness"
     ;;
   --try-check)
     compile_play
+    compile_game
     try_preview_control
+    ;;
+  --deck-check)
+    compile_play
+    compile_game
+    deck_helper_control
     ;;
   --write-play-fixture)
     if [ "$#" -ne 2 ]; then
@@ -1112,6 +1491,14 @@ case "$mode" in
     fi
     compile_play
     "$task_dir/play_witness" --write-fixture "$2"
+    ;;
+  --write-game-fixture)
+    if [ "$#" -ne 2 ]; then
+      echo "usage: tools/check.sh --write-game-fixture OUTPUT" >&2
+      exit 2
+    fi
+    compile_game
+    "$task_dir/game_witness" --write-fixture "$2"
     ;;
   --write-stock-fixture)
     if [ "$#" -ne 2 ]; then
@@ -1134,16 +1521,22 @@ case "$mode" in
     tools/check-public-tree.sh --index
     tools/check-public-tree.sh --history HEAD
     tools/check-ci-policy.sh
+    tools/check-firmware-boundary.sh --tree
+    tools/check-firmware-boundary.sh --controls
     preview_limit_control
     checker_controls
     compile_witness
     compile_trace
     compile_play
+    compile_game
     compile_sector
     compile_libretro_sources
     "$cc" $strict_flags -fsyntax-only tools/measure-rtf.c
     "$task_dir/boot_witness"
     "$task_dir/play_witness"
+    "$task_dir/game_witness"
+    game_fixture_pin
+    game_fixture_pin_control
     "$task_dir/sector_witness"
 
     # The sanitizer build repeats the same finite, guest-budgeted source-only
@@ -1169,6 +1562,13 @@ case "$mode" in
       "$task_dir/play_witness-sanitized"
     # shellcheck disable=SC2086
     "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
+      -fsanitize=address,undefined src/machine.c tests/game_witness.c \
+      -o "$task_dir/game_witness-sanitized"
+    ASAN_OPTIONS=halt_on_error=1 \
+      UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+      "$task_dir/game_witness-sanitized"
+    # shellcheck disable=SC2086
+    "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
       -fsanitize=address,undefined src/machine.c tests/sector_witness.c \
       -o "$task_dir/sector_witness-sanitized"
     ASAN_OPTIONS=halt_on_error=1 \
@@ -1184,7 +1584,7 @@ case "$mode" in
     "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
       -fsanitize=address,undefined tests/libretro_preview_abi.c -ldl \
       -o "$task_dir/preview-abi-sanitized"
-    "$task_dir/play_witness" --write-fixture "$task_dir/preview.td3diag"
+    "$task_dir/game_witness" --write-fixture "$task_dir/preview.td3diag"
     ASAN_OPTIONS=halt_on_error=1 \
       UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
       "$task_dir/preview-abi-sanitized" "$task_dir/preview-sanitized.so" \
@@ -1193,13 +1593,14 @@ case "$mode" in
     # Static analysis runs on the core and all host-side consumers. Analyzer
     # reports are confined to the task-owned temporary directory.
     for source in src/machine.c tests/boot_witness.c tests/play_witness.c \
-      tests/sector_witness.c tools/trace-firmware.c src/libretro_preview.c \
-      tests/libretro_preview_abi.c tools/measure-rtf.c; do
+      tests/game_witness.c tests/sector_witness.c tools/trace-firmware.c \
+      src/libretro_preview.c tests/libretro_preview_abi.c tools/measure-rtf.c; do
       analyze_source "$source"
     done
     trace_smoke
     trace_stock_control
     try_preview_control
+    deck_helper_control
     # The branch table is indexed by guest addresses, so its two controls also
     # run under both sanitizers, against the transcripts just checked.
     # shellcheck disable=SC2086
@@ -1222,7 +1623,7 @@ case "$mode" in
     echo "gate-time-seconds=$((end_time - start_time))"
     ;;
   *)
-    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--sector-quick|--try-check|--write-play-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--game-quick|--sector-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-game-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
     exit 2
     ;;
 esac

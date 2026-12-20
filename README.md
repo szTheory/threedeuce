@@ -13,11 +13,15 @@ installed in an Applications folder:
 tools/try-preview.sh
 ```
 
-You should see a black screen with a blue 32x1 mark at the top left. Holding
-RetroPad A (keyboard X by default) turns the mark red and plays a short stereo
-sound. To use a RetroArch installed elsewhere, set `THREEDEUCE_RETROARCH` to its
-program. Extra arguments go to RetroArch. Relative paths, in the variable or
-the arguments, start from the directory you run the command in.
+The game opens with a blue marker and 0 and 0: the number at the top left is
+your score and the number at the top right is your streak. Press RetroPad A
+(keyboard X by default) when the marker turns amber. A green marker is a hit:
+the score and streak increase and a rising cue plays. A red marker is a miss:
+the streak returns to 0 and a falling cue plays. To restart, hold A for about
+half a second while the marker is blue after at least one hit or miss; the score
+and streak return to 0 with no confirmation. To use a RetroArch installed elsewhere, set `THREEDEUCE_RETROARCH`
+to its program. Extra arguments go to RetroArch. Relative paths, in the variable
+or the arguments, start from the directory you run the command in.
 
 The build output stays in the ignored `.local/try` directory, and compiler
 messages go to `.local/try/build.log`. Without `--stock` this runs the authored
@@ -43,3 +47,6 @@ Each such launch takes one of the recorded runs granted by
 `tools/try-preview.sh --stock --owner` takes no run and skips that check. It is
 for a person only: agents and scripts must never pass `--owner`. The script does
 not enforce this.
+
+On a Steam Deck, the owner-local form is the marked stock section of
+`docs/deck-preview.md`; the macOS `--stock` command above is the host-only path.

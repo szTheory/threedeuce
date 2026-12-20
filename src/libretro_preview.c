@@ -1,7 +1,7 @@
 #include "../third_party/libretro/libretro.h"
 #include "machine.h"
 
-#include "../fixtures/play_image.h"
+#include "../fixtures/game_image.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -20,8 +20,12 @@
 /* Sample rate times 1001; over the field rate this is 735.735 per field. */
 #define PREVIEW_SILENCE_NUMERATOR (UINT64_C(44100) * UINT64_C(1001))
 
-_Static_assert(MACHINE_ROM_SIZE == PLAY_IMAGE_SIZE,
+_Static_assert(MACHINE_ROM_SIZE == GAME_IMAGE_SIZE,
                "preview fixture size must match firmware admission");
+/* The play fixture is the source of this extent: the game and play fixtures
+   stay the same size even though only the game fixture is admitted. */
+_Static_assert(GAME_IMAGE_SIZE == (size_t)524288,
+               "preview fixture extent must stay 512 KiB");
 _Static_assert(MACHINE_FRAME_WIDTH == UINT32_C(320),
                "preview expects the authored 320-pixel frame");
 _Static_assert(MACHINE_FRAME_HEIGHT == UINT32_C(240),
@@ -122,6 +126,18 @@ static void capture_log_interface(void) {
   }
 }
 
+/* Fixed vocabulary and no argument that could carry a path: the line is
+   evidence that the core admitted a stock image, not a shell echo. Its only
+   caller is retro_load_game, which has already captured the interface after
+   proving environment_callback non-NULL. */
+static void log_stock_admitted(void) {
+  if (log_callback != NULL) {
+    log_callback(RETRO_LOG_INFO,
+                 "THREEDEUCE_STOCK admitted size=%" PRIu32 "\n",
+                 MACHINE_FZ1_ROM_SIZE);
+  }
+}
+
 static int frame_span_is_safe(size_t stride_pixels, unsigned width,
                               unsigned height) {
   size_t last_row;
@@ -139,19 +155,34 @@ static int frame_span_is_safe(size_t stride_pixels, unsigned width,
 static int is_startup_frame(uint64_t tick, const uint32_t *pixels,
                             size_t stride_pixels, unsigned width,
                             unsigned height) {
+  size_t score_row;
   size_t x;
   if (tick != PREVIEW_STARTUP_TICK || pixels == NULL ||
       width != MACHINE_FRAME_WIDTH || height != MACHINE_FRAME_HEIGHT ||
       !frame_span_is_safe(stride_pixels, width, height)) {
     return 0;
   }
-  for (x = (size_t)0; x < (size_t)32; x += (size_t)1) {
-    if ((pixels[x] & UINT32_C(0x00ffffff)) != UINT32_C(0x000000ff)) {
+  score_row = (size_t)20 * stride_pixels;
+  if ((pixels[(size_t)120 * stride_pixels + (size_t)160] &
+       UINT32_C(0x00ffffff)) != UINT32_C(0x4080ff)) {
+    return 0;
+  }
+  if ((pixels[(size_t)0] & UINT32_C(0x00ffffff)) != UINT32_C(0)) {
+    return 0;
+  }
+  for (x = (size_t)28; x <= (size_t)30; x += (size_t)1) {
+    if ((pixels[score_row + x] & UINT32_C(0x00ffffff)) !=
+        UINT32_C(0xffffff)) {
       return 0;
     }
   }
-  return (pixels[(size_t)32] & UINT32_C(0x00ffffff)) == UINT32_C(0) &&
-         (pixels[stride_pixels] & UINT32_C(0x00ffffff)) == UINT32_C(0);
+  for (x = (size_t)300; x <= (size_t)302; x += (size_t)1) {
+    if ((pixels[score_row + x] & UINT32_C(0x00ffffff)) !=
+        UINT32_C(0xffffff)) {
+      return 0;
+    }
+  }
+  return 1;
 }
 
 static void RETRO_CALLCONV machine_frame(void *context, uint64_t tick,
@@ -283,8 +314,8 @@ static void note_field(void) {
 }
 
 static int fixture_matches(const uint8_t *bytes) {
-  static uint8_t expected[PLAY_IMAGE_SIZE];
-  play_image_build(expected, sizeof(expected));
+  static uint8_t expected[GAME_IMAGE_SIZE];
+  game_image_build(expected, sizeof(expected));
   return memcmp(bytes, expected, sizeof(expected)) == 0;
 }
 
@@ -409,6 +440,9 @@ bool retro_load_game(const struct retro_game_info *game) {
   }
   active_machine = candidate;
   reset_adapter_session_flags();
+  if (stock) {
+    log_stock_admitted();
+  }
   declare_input();
   return true;
 }

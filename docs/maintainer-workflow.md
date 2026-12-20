@@ -30,6 +30,28 @@ RetroArch startup have their own limits. On a slow or translated host, set
 `THREEDEUCE_TIMEOUT_SCALE` (1 to 10) to multiply both: set it in the shell, or
 in `.env` and run the preview script through `tools/with-env.sh`.
 
+## Releases
+
+Every milestone ends with a GitHub Release from a green `main`.
+
+1. Merge the milestone branch to `main` with the required `gate` check green.
+2. Run `tools/check.sh` and dispatch `Platforms` on the final `main` commit if
+   the release workflow has not already run it.
+3. Run `tools/check-release-config.sh` locally; it checks `VERSION`, the
+   `docs/releases/vX.Y.Z.md` notes, and the release workflow's shape.
+4. Cut an annotated tag on the merge commit and push it:
+   `git tag -a vX.Y.Z -m "Threedeuce vX.Y.Z" && git push origin vX.Y.Z`.
+5. The tag-triggered `Release` workflow re-runs `tools/check.sh`, calls
+   `Platforms`, verifies the tag and notes, and creates the GitHub Release.
+6. Run `tools/milestone-close.sh`; it is read-only and requires a clean tree on
+   `main`, a green `Public history` run, no open pull requests, and the latest
+   release matching `VERSION`.
+
+The Deck package is owner-only: it is recorded in the release notes by revision
+and digest, never attached. Do not tag a milestone without a release, and do not
+start the next milestone until `tools/milestone-close.sh` passes.
+
+
 Measured on 2026-12-17 on an arm64 macOS host with the linux/amd64 image
 translated, load average about 13, revision f86e56a with temporary timers and
 the authored fixture:

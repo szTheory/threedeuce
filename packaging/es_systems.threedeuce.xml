@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<!-- Threedeuce authored preview. Merge the <system> block into an existing
+     ~/ES-DE/custom_systems/es_systems.xml if one exists (EmuDeck may manage it);
+     otherwise this file can be used as is. -->
+<systemList>
+  <system>
+    <name>threedeuce</name>
+    <fullname>Threedeuce Diagnostic Preview</fullname>
+    <path>%ROMPATH%/threedeuce</path>
+    <extension>.td3diag .TD3DIAG</extension>
+    <command label="Threedeuce authored preview">~/.local/bin/threedeuce-launch launch %ROM%</command>
+    <theme>threedeuce</theme>
+  </system>
+</systemList>

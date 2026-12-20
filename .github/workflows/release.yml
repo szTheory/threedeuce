@@ -1,0 +1,61 @@
+name: Release
+
+# A pushed release tag re-runs the real gates on the exact tagged commit and
+# creates the GitHub Release from the curated notes. The owner creates the tag:
+# CI never tags. A tag made by GITHUB_TOKEN would not trigger this workflow.
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: tools/check.sh
+
+  platforms:
+    uses: ./.github/workflows/platforms.yml
+    permissions:
+      contents: read
+      actions: read
+
+  publish:
+    needs: [linux, platforms]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the tag, version and notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          test "$(tr -d '[:space:]' < VERSION)" = "${TAG#v}" || {
+            echo "VERSION does not match $TAG"; exit 1; }
+          test -f "docs/releases/${TAG}.md" || {
+            echo "missing docs/releases/${TAG}.md"; exit 1; }
+          tools/check-release-config.sh "$TAG"
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" \
+            --title "$(head -1 "docs/releases/${TAG}.md" | sed 's/^# //')" \
+            --notes-file "docs/releases/${TAG}.md" \
+            --verify-tag

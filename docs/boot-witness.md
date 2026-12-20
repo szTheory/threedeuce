@@ -382,11 +382,13 @@ they must not re-enter the same machine.
 
 ## Devices used during kernel initialisation
 
-These are word registers. Each refusal stops with the existing typed bus
-status and changes no register, memory or device state. Byte access and block
-stores are refused for all of them. Cold reset and a load zero the stored ones.
-A block load and an instruction fetch read these words as a word load does, so
-a branch to `0x0340c000` runs two zero words and stops at `0x0340c008`.
+These are word registers, except where a row states another width. Each refusal
+stops with the existing typed bus status and changes no register, memory or
+device state. Byte access and block stores are refused for every row whose
+accepted-write column does not state otherwise. Cold reset and a load zero the
+stored ones. A block load and an instruction fetch read these words as a word
+load does, so a branch to `0x0340c000` runs two zero words and stops at
+`0x0340c008`.
 
 | Address | Register | Accepted write | Read | Reset |
 | --- | --- | --- | --- | --- |
@@ -404,6 +406,9 @@ a branch to `0x0340c000` runs two zero words and stops at `0x0340c008`.
 | `0x03400208` / `0x0340020c` | Timer control 8 to 15, set / clear | any | the control bits, at both addresses | 0 |
 | `0x03400220` | Timer slack | bits 9:0 | stored | 0 |
 | `0x03400408` | CLIO expansion bus type (timing fields) | any word | no effect | none |
+| `0x03400400` | XBus control | none | `0x00000080` on a word read; byte reads refused | fixed |
+| `0x03400540` | XBus poll | any word, no effect, counted inert | the sector result | 0 |
+| `0x03400580` to `0x034005bf` | XBus command aperture | word and byte stores append one command byte; seven parse and an eighth is rejected with bus ok | none | none |
 | `0x0340c000` | FMV card ID word | none | 0 | fixed |
 | `0x0340c004` | FMV card Uncle word | 0 | 0 | 0 |
 
@@ -416,7 +421,8 @@ The masks, timer words, fence enable and fence words are only stored. Real hardw
 probably take vertical interrupts during this part of the boot.
 
 The machine counts the word writes it accepts and drops: those to
-`0x03400408` and to the four encoder offsets above. The count does not
+`0x03400408`, the poll word at `0x03400540` and the four encoder offsets above.
+The count does not
 identify the register: one encoder store followed by a refused neighbour of
 `0x03400408` counts one, as one timing word store does. It counts reads and
 refused writes never. The horizontal delay and the MADAM revision strobe stay
@@ -430,9 +436,16 @@ These are assumptions that no board measurement supports:
 - Every stored word above resets to zero.
 - A word write of any value to `0x03400408` has no effect. No board was
   measured and whether real hardware needs the timing fields is not known. A
-  read, a byte store, a block store, an unaligned store and the neighbouring
-  words at `0x03400400`, `0x03400404` and `0x0340040c` still stop at the bus
-  boundary.
+  byte read, a byte store, a block store, an unaligned store and the
+  neighbouring words at `0x03400404` and `0x0340040c` still stop at the bus
+  boundary; a word read of `0x03400400` answers as its row states.
+- A word read of `0x03400400` returns `0x00000080`, the `XB_CPUHASXBUS` bit of
+  the public 1994 Portfolio OS header. This is a public-header fact, not a
+  measured hardware value; no board was measured.
+- The command aperture accepts word stores. The public 1994 Portfolio OS
+  header declares the aperture `vuint32[16]`, but the ROM's width is unmeasured,
+  so both widths are accepted. The upper 24 bits of a word store are ignored.
+  These are public-header facts, not measured hardware.
 - The CLIO revision is `0x02020000` on an FZ-1.
 - `0x0340c000` reads zero: no expansion card fitted; no board measured; whether
   real hardware aborts or returns another value is not known.
@@ -527,9 +540,12 @@ use this bounded procedure:
    device return, the
    processor mode on the checkpoint lines, faulting data address with its
    direction and width,
-   the first expansion bus access (`expansion-access`), the inert access count, the raised interrupt
-   sources,
-   the memory configuration value after a DRAM entry, guest-work and first-stop fields; it
+   the first expansion bus access (`expansion-access`), the first expansion
+   control read (`expansion-control`), the first command write after a select
+   (`expansion-command`), the first poll read after a command
+   (`expansion-status`), the inert access count, the raised interrupt sources,
+   the memory configuration value after a DRAM entry, guest-work and first-stop
+   fields; it
    omits the local path and other registers. Lines that start with `private-`
    carry what comes from the image or describes it: a refused write value,
    branch edges, returns from supervisor to user mode and one refused
@@ -600,6 +616,28 @@ it does for a refused access. The words just below and just above the three
 windows print nothing. The select and poll answers come from the authored
 sector model, so the line records that the firmware touched a window and what
 the bus answered, not what real hardware would have answered.
+
+An `expansion-control` line reports the first read of the expansion bus control
+register at `0x03400400`, whatever the bus answered, with its tick, address and
+`bus` status, and a `value` field only when the bus answered. A refused byte
+read still prints it, without a value. The value is the fixed bit-7 answer
+above, so the line shows that the firmware read the register and what the bus
+said; it does not show that the firmware checked the bit or took the intended
+branch.
+
+An `expansion-command` line reports the first command-window write after any
+access in the select window, with its tick, address and `bus` status. It
+carries no value and no width: an accepted write has neither, and the line
+records the sequence, not the command bytes. It does not show what the command
+was, that it was well formed, or that the device acted on it.
+
+An `expansion-status` line reports the first poll-window read after the command
+write, with its tick, address and `bus` status, and a `value` field only when
+the bus answered. The value is the modeled sector result, so the line records
+what the model returned, not what a drive would have returned. The authored
+sector guest polls the CLIO pending word at `0x03400040`, not the XBus poll word,
+so its media and no-media transcripts carry `expansion-command` but not
+`expansion-status`; the authored word-path guest is the positive for both.
 
 An `inert-accesses` line is printed only when the count described above is
 above zero.
@@ -681,17 +719,14 @@ kernel handler works or did the right thing.
 A `ram-device-return` line reports the first fetch of `0x000210f0` that meets
 all four controlled conditions: a successful DRAM fetch, in user mode, after
 `swi-return`, whose previous fetch was in supervisor mode, and whose previous
-user-mode fetch was at `0x000210ec`, the word before it. The tracer also checks
-that the word there is a software interrupt word. That fifth clause has no
-reachable negative, because a software interrupt is the only way from user to
-supervisor mode, so it is defensive and no guest controls it. The address
-comes from static reading of where the RAM device's `CreateItem` software
-interrupt returns. The line shows a user-mode fetch of that address straight
-after supervisor mode, preceded by a user-mode software interrupt at the word
-before it. It does not show which call that was or that its handler did its
-work. An `MSR` to user mode that falls through, and a software interrupt
-elsewhere whose handler returns to the address, do not print it. Nor does it
-show a valid item or a working driver.
+user-mode fetch was at `0x000210ec`, the word before it. The address comes from
+static reading of where the RAM device's `CreateItem` software interrupt
+returns. The line shows a user-mode fetch of that address straight after
+supervisor mode, preceded by a user-mode fetch at the word before it. It does
+not show which call that was or that its handler did its work. An `MSR` to
+user mode that falls through, and a software interrupt elsewhere whose handler
+returns to the address, do not print it. Nor does it show a valid item or a
+working driver. The line has four controlled conditions and no software-interrupt-word check.
 
 The first-stop tick is the zero-based attempted instruction where a guest
 fault occurs. `guest-work attempted` is the total attempt count, including a
