@@ -549,9 +549,14 @@ use this bounded procedure:
    the first expansion bus access (`expansion-access`), the first expansion
    control read (`expansion-control`), the first command write after a select
    (`expansion-command`), the first poll read after a command
-   (`expansion-status`), the inert access count, the raised interrupt sources,
+   (`expansion-status`), the authored identify (`xbus-identify`), the first
+   status-valid poll read (`xbus-status-valid`), the first status response read
+   (`xbus-status-read`), the first data-abort entry (`data-abort-entry`) and
+   the first data-abort return (`data-abort-return`), the inert access count,
+   the raised interrupt sources,
    the memory configuration value after a DRAM entry, guest-work and first-stop
-   fields; it
+   fields; the expansion-bus and exception lines carry no firmware-derived
+   command or status bytes and no saved link; it
    omits the local path and other registers. Lines that start with `private-`
    carry what comes from the image or describes it: a refused write value,
    branch edges, returns from supervisor to user mode and one refused
