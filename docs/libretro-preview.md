@@ -79,9 +79,10 @@ For ES-DE, merge the entry's `<system>` block into
 `~/ES-DE/custom_systems/es_systems.xml` after making a backup, and never
 overwrite an EmuDeck-managed file.
 
-On the Deck setup the owner reported, holding physical Xbox B (RetroPad A
-logical; keyboard X in a desktop preview) turns the mark red and plays a short
-tone, and View + Menu returns to ES-DE.
+On the Deck setup the owner reported, a press of physical Xbox B (RetroPad A
+logical; keyboard X in a desktop preview) when the marker turns amber is a green hit with a rising cue;
+holding A while the marker is blue restarts, and the hold's starting press shows
+the early miss first. View + Menu returns to ES-DE.
 
 The package is authored-only: it carries no firmware, and the helper unsets
 `THREEDEUCE_PREVIEW_STOCK` on every run. The helper checks only the `.td3diag`
