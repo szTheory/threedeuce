@@ -45,8 +45,10 @@
 #define MACHINE_MADAM_SLTIME UINT32_C(0x0330000c)
 #define MACHINE_MADAM_SLTIME_FIELDS UINT32_C(0x007fffff)
 /* MADAM abort bits. Write-to-clear behaviour is unknown, so only zero is
-   accepted. */
+   accepted. Bit 2 is the CLIO timeout cause this model latches on the
+   absent-unit data abort; the bit value is a labelled assumption. */
 #define MACHINE_MADAM_ABORT_BITS UINT32_C(0x03300020)
+#define MACHINE_MADAM_ABORT_CLIOT UINT32_C(0x00000004)
 /* Device words that are stored and read back and do nothing else. Their zero
    reset value, their field widths, the quiet Uncle word and the CLIO revision
    are assumptions. */
@@ -73,7 +75,7 @@
 #define MACHINE_MADAM_FENCE_0R UINT32_C(0x0330021c)
 #define MACHINE_MADAM_FENCE_1L UINT32_C(0x03300238)
 #define MACHINE_MADAM_FENCE_1R UINT32_C(0x0330023c)
-#define MACHINE_STORED_SINGLE_WORDS 9U
+#define MACHINE_STORED_SINGLE_WORDS 8U
 #define MACHINE_STORED_WORDS                                                   \
   (MACHINE_STORED_SINGLE_WORDS + MACHINE_CLIO_TIMER_WORDS)
 #define MACHINE_MADAM_XBUS_ADDR UINT32_C(0x03300540)
@@ -187,6 +189,9 @@ struct machine {
   uint32_t madam_msysbits;
   uint32_t madam_sltime;
   uint32_t madam_mctl;
+  /* The latched expansion-abort cause (bit 2 is the CLIO timeout). A zero
+     write clears it; a nonzero write keeps its refusal. */
+  uint32_t madam_abort_bits;
   uint32_t stored_words[MACHINE_STORED_WORDS];
   uint32_t clio_set_clear[MACHINE_CLIO_SET_CLEAR_BANKS];
   /* Volatile. There is no persistence or save-memory export. */
@@ -214,6 +219,9 @@ struct machine {
   int xbus_dma_address_written;
   int xbus_dma_programmed;
   uint8_t xbus_selected;
+  /* Per-unit presence override. 0xFF means no override, so the fitted map
+     below decides; a stored 0 or 1 overrides it. */
+  int8_t xbus_presence[256];
   uint8_t xbus_command[7];
   size_t xbus_command_length;
   /* Authored poll/status model: the low nibble of the poll byte is the stored
@@ -383,6 +391,7 @@ static void reset_device_state(machine *instance) {
   instance->madam_msysbits = MACHINE_MADAM_MSYSBITS_RESET;
   instance->madam_sltime = MACHINE_MADAM_SLTIME_FIELDS;
   instance->madam_mctl = UINT32_C(0);
+  instance->madam_abort_bits = UINT32_C(0);
   (void)memset(instance->stored_words, 0, sizeof(instance->stored_words));
   (void)memset(instance->clio_set_clear, 0, sizeof(instance->clio_set_clear));
   (void)memset(instance->nvram, 0, sizeof(instance->nvram));
@@ -406,6 +415,7 @@ static void reset_device_state(machine *instance) {
   instance->xbus_dma_address_written = 0;
   instance->xbus_dma_programmed = 0;
   instance->xbus_selected = UINT8_C(0xff);
+  (void)memset(instance->xbus_presence, 0xff, sizeof(instance->xbus_presence));
   (void)memset(instance->xbus_command, 0, sizeof(instance->xbus_command));
   instance->xbus_command_length = (size_t)0;
   instance->xbus_poll_enables = UINT8_C(0);
@@ -446,6 +456,13 @@ static void try_start_sector(machine *instance);
 static void parse_sector_command(machine *instance);
 static void switch_mode(machine *instance, uint32_t control);
 static int saved_status_slot(const machine *instance, unsigned *out_index);
+static machine_bus_status failed_bus_status(machine_status status);
+static void enter_exception(machine *instance, uint32_t mode, uint32_t vector,
+                            uint32_t link, uint32_t extra_mask,
+                            machine_exception_kind kind, uint32_t address,
+                            uint64_t tick, uint32_t instruction_address,
+                            machine_observer_fn observer,
+                            void *observer_context);
 
 /* A data access of the given width, which the event keeps only when it was
    refused. */
@@ -594,7 +611,6 @@ static int stored_word(uint32_t address, size_t *out_slot,
     uint32_t address;
     uint32_t writable;
   } singles[MACHINE_STORED_SINGLE_WORDS] = {
-      {MACHINE_MADAM_ABORT_BITS, UINT32_C(0)},
       {MACHINE_CLIO_CSYSBITS, MACHINE_CLIO_CSYSBITS_FIELDS},
       {MACHINE_CLIO_VINT1, MACHINE_CLIO_VINT1_FIELDS},
       {MACHINE_CLIO_SLACK, MACHINE_CLIO_SLACK_FIELDS},
@@ -667,6 +683,21 @@ static uint8_t xbus_status_peek(const machine *instance) {
 /* Any address in the command window reads the queued status byte. */
 static int in_xbus_command_window(uint32_t address) {
   return address >= MACHINE_XBUS_COMMAND && address < MACHINE_XBUS_END;
+}
+
+/* The fitted-unit map is a labelled assumption: unit 0, 0x0F and 0x8F are
+   present and every other unit is absent. 0xFF means no selection, so the bus
+   is idle and reads normally. A stored override wins. */
+static int xbus_unit_present(const machine *instance, uint8_t unit) {
+  int override;
+  if (unit == UINT8_C(0xff)) {
+    return 1;
+  }
+  override = (int)instance->xbus_presence[unit];
+  if (override >= 0) {
+    return override;
+  }
+  return unit == UINT8_C(0) || unit == UINT8_C(0x0f) || unit == UINT8_C(0x8f);
 }
 
 static machine_status read_word_at(const machine *instance, uint32_t address,
@@ -789,6 +820,9 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_XBUS_POLL) {
+    if (!xbus_unit_present(instance, instance->xbus_selected)) {
+      return MACHINE_STATUS_DATA_ABORT;
+    }
     *out_value = (uint32_t)xbus_poll_byte(instance);
     return MACHINE_STATUS_OK;
   }
@@ -797,6 +831,11 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
      both consume one byte and inspection consumes none. */
   if (in_xbus_command_window(address)) {
     *out_value = (uint32_t)xbus_status_peek(instance);
+    return MACHINE_STATUS_OK;
+  }
+  /* The abort cause is a plain field: only the execution layer latches it. */
+  if (address == MACHINE_MADAM_ABORT_BITS) {
+    *out_value = instance->madam_abort_bits;
     return MACHINE_STATUS_OK;
   }
   if (set_clear_word(address, &slot, &clear)) {
@@ -1126,6 +1165,15 @@ static machine_status write_word_at(machine *instance, uint32_t address,
                instance->mapping, instance->mapping);
     return MACHINE_STATUS_OK;
   }
+  /* A zero write clears the latched abort cause; a nonzero write keeps its
+     existing unmapped refusal (the write-to-clear value is an assumption). */
+  if (address == MACHINE_MADAM_ABORT_BITS && value == UINT32_C(0)) {
+    instance->madam_abort_bits = UINT32_C(0);
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
   if (set_clear_word(address, &slot, &clear)) {
     if (clear != 0) {
       instance->clio_set_clear[slot] &= ~value;
@@ -1277,8 +1325,11 @@ static machine_status read_byte_at(const machine *instance, uint32_t address,
   }
   if (address >= MACHINE_XBUS_POLL &&
       address - MACHINE_XBUS_POLL < UINT32_C(4)) {
-    unsigned shift = (unsigned)(UINT32_C(3) -
-                                (address - MACHINE_XBUS_POLL)) * 8U;
+    unsigned shift;
+    if (!xbus_unit_present(instance, instance->xbus_selected)) {
+      return MACHINE_STATUS_DATA_ABORT;
+    }
+    shift = (unsigned)(UINT32_C(3) - (address - MACHINE_XBUS_POLL)) * 8U;
     *out_value = (uint8_t)((uint32_t)xbus_poll_byte(instance) >> shift);
     return MACHINE_STATUS_OK;
   }
@@ -2006,10 +2057,19 @@ static machine_status execute_single_transfer(
                access_status == MACHINE_STATUS_OK ? value : UINT32_C(0),
                access_status == MACHINE_STATUS_OK
                    ? MACHINE_BUS_OK
-                   : (access_status == MACHINE_STATUS_DATA_UNALIGNED
-                          ? MACHINE_BUS_UNALIGNED
-                          : MACHINE_BUS_UNMAPPED),
+                   : failed_bus_status(access_status),
                instance->mapping, instance->mapping, byte != 0U ? MACHINE_ACCESS_BYTE : MACHINE_ACCESS_WORD);
+    if (access_status == MACHINE_STATUS_DATA_ABORT) {
+      /* A poll read of a selected absent unit enters the data-abort exception
+         before any destination write or writeback. */
+      instance->madam_abort_bits |= MACHINE_MADAM_ABORT_CLIOT;
+      enter_exception(instance, MACHINE_PSR_MODE_ABT, UINT32_C(0x10),
+                      instruction_address + UINT32_C(8),
+                      MACHINE_PSR_IRQ_DISABLE, MACHINE_EXCEPTION_DATA_ABORT,
+                      address, tick, instruction_address, observer,
+                      observer_context);
+      return MACHINE_STATUS_OK;
+    }
     if (access_status != MACHINE_STATUS_OK) {
       return access_status;
     }
@@ -2088,6 +2148,9 @@ static machine_status classify_block_store(const machine *instance,
 static machine_bus_status failed_bus_status(machine_status status) {
   if (status == MACHINE_STATUS_DATA_UNALIGNED) {
     return MACHINE_BUS_UNALIGNED;
+  }
+  if (status == MACHINE_STATUS_DATA_ABORT) {
+    return MACHINE_BUS_ABORT;
   }
   return status == MACHINE_STATUS_READ_ONLY ? MACHINE_BUS_READ_ONLY
                                             : MACHINE_BUS_UNMAPPED;
@@ -2820,6 +2883,15 @@ machine_status machine_set_logical_a(machine *instance, int pressed) {
   return MACHINE_STATUS_OK;
 }
 
+machine_status machine_set_xbus_unit(machine *instance, uint8_t unit,
+                                     int present) {
+  if (instance == NULL || (present != 0 && present != 1)) {
+    return MACHINE_STATUS_INVALID;
+  }
+  instance->xbus_presence[unit] = (int8_t)present;
+  return MACHINE_STATUS_OK;
+}
+
 machine_status machine_attach_media(machine *instance,
                                     uint64_t cooked_byte_extent,
                                     machine_sector_provider_fn provider,
@@ -2928,6 +3000,8 @@ const char *machine_status_name(machine_status status) {
     return "budget";
   case MACHINE_STATUS_CLOCK_OVERFLOW:
     return "clock-overflow";
+  case MACHINE_STATUS_DATA_ABORT:
+    return "data-abort";
   default:
     return "unknown";
   }

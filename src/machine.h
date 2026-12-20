@@ -40,7 +40,8 @@ typedef enum machine_status {
   MACHINE_STATUS_DATA_UNALIGNED,
   MACHINE_STATUS_READ_ONLY,
   MACHINE_STATUS_BUDGET,
-  MACHINE_STATUS_CLOCK_OVERFLOW
+  MACHINE_STATUS_CLOCK_OVERFLOW,
+  MACHINE_STATUS_DATA_ABORT
 } machine_status;
 
 typedef enum machine_stage {
@@ -80,7 +81,8 @@ typedef enum machine_bus_status {
   MACHINE_BUS_OK = 0,
   MACHINE_BUS_UNMAPPED,
   MACHINE_BUS_UNALIGNED,
-  MACHINE_BUS_READ_ONLY
+  MACHINE_BUS_READ_ONLY,
+  MACHINE_BUS_ABORT
 } machine_bus_status;
 
 /* The width of a refused data access. */
@@ -218,6 +220,12 @@ machine_status machine_advance_observed(machine *instance, uint64_t budget,
 /* Replaces pending logical A state; the Player Bus packet changes only at a
    subsequent field latch. */
 machine_status machine_set_logical_a(machine *instance, int pressed);
+
+/* Overrides the fitted expansion-unit map for one unit. `present` must be 0 or
+   1. The map is a labelled assumption: unit 0, 0x0F and 0x8F are fitted and
+   every other unit is absent; 0xFF (no selection) reads as present and idle. */
+machine_status machine_set_xbus_unit(machine *instance, uint8_t unit,
+                                     int present);
 
 /* Provider context and callback code remain caller-owned and must stay valid
    while attached. The provider is synchronous, non-reentrant, and may not
