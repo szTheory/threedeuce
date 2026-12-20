@@ -124,6 +124,9 @@ static void keep_frame(void);
 static int frame_is_kept(void);
 static int audio_is_silent_from(size_t start);
 static int audio_is_silent_range(size_t start, size_t end);
+static size_t first_audible_index(size_t start);
+static int pcm_is_cue(size_t start_index, size_t first_half_period,
+                      size_t second_half_period);
 
 #define REQUIRE(condition, label)                                             \
   do {                                                                         \
@@ -460,6 +463,28 @@ static int second_pixel_is(size_t frame_number, size_t x, size_t y,
   return 0;
 }
 
+/* rows is five top-to-bottom 3-character rows; '1' is the lit colour. */
+static const char GLYPH_ZERO[] = "111101101101111";
+static const char GLYPH_ONE[] = "010110010010111";
+static const char GLYPH_TWO[] = "111001111100111";
+static const char GLYPH_THREE[] = "111001111001111";
+
+static int second_glyph_is(size_t frame_number, size_t x, const char *rows,
+                           uint32_t lit, uint32_t unlit) {
+  size_t row;
+  size_t column;
+  for (row = (size_t)0; row < (size_t)5; row += (size_t)1) {
+    for (column = (size_t)0; column < (size_t)3; column += (size_t)1) {
+      uint32_t expected = rows[row * (size_t)3 + column] == '1' ? lit : unlit;
+      if (!second_pixel_is(frame_number, x + column, (size_t)16 + row,
+                           expected)) {
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
 static int load_mutated_fixture(const char *path) {
   uint8_t *bytes = read_fixture(path);
   struct retro_game_info game;
@@ -607,6 +632,401 @@ static void check_second_admission(const char *fixture_path) {
           "guest-derived startup marker logged after pixel verification");
   REQUIRE(strstr(captured_logs, fixture_path) == NULL,
           "core startup and refusal logs omit host paths");
+  api.unload_game();
+}
+
+static void start_second_fields(void) {
+  api.reset();
+  clear_observations();
+  controller_pressed = 0;
+  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
+}
+
+static void run_second_fields(size_t fields) {
+  size_t index;
+  size_t base = seen.frames;
+  for (index = (size_t)0; index < fields; index += (size_t)1) {
+    api.run();
+  }
+  REQUIRE(seen.frames == base + fields, "one video callback per field");
+  REQUIRE(seen.bad_video == 0U, "video geometry and byte pitch");
+  REQUIRE(seen.bad_audio == 0U, "bounded audio callback input");
+  REQUIRE(seen.input_polls == seen.frames,
+          "input polled once on every run");
+  REQUIRE(seen.input_reads == seen.frames,
+          "port-zero A sampled once per run");
+  REQUIRE(seen.read_before_poll == 0U, "input poll precedes input read");
+  REQUIRE(seen.wrong_input_query == 0U, "only port-zero RetroPad A queried");
+}
+
+static int marker_colour_is(size_t frame_number, uint32_t expected) {
+  if (frame_number == (size_t)0 || frame_number > seen.frames) {
+    return 0;
+  }
+  return seen.marker_colour[frame_number - (size_t)1] ==
+         (expected & UINT32_C(0x00ffffff));
+}
+
+/* Press at frame 2 and release inside the band at frame 22: the hit is drawn
+   at frame 23. */
+static void run_to_hit_result(void) {
+  start_second_fields();
+  run_second_fields((size_t)1);
+  controller_pressed = 1;
+  run_second_fields((size_t)1);
+  run_second_fields((size_t)19);
+  controller_pressed = 0;
+  run_second_fields((size_t)1);
+  run_second_fields((size_t)1);
+}
+
+/* Press at frame 2 and release outside the band at frame 21: the miss is
+   drawn at frame 22. */
+static void run_to_miss_result(void) {
+  start_second_fields();
+  run_second_fields((size_t)1);
+  controller_pressed = 1;
+  run_second_fields((size_t)1);
+  run_second_fields((size_t)18);
+  controller_pressed = 0;
+  run_second_fields((size_t)1);
+  run_second_fields((size_t)1);
+}
+
+/* Three misses with the witness's pacing: RUN_OVER is drawn at frame 46. */
+static void run_to_run_over(void) {
+  start_second_fields();
+  run_second_fields((size_t)1);
+  controller_pressed = 1;
+  run_second_fields((size_t)1);
+  controller_pressed = 0;
+  run_second_fields((size_t)14);
+  controller_pressed = 1;
+  run_second_fields((size_t)1);
+  controller_pressed = 0;
+  run_second_fields((size_t)14);
+  controller_pressed = 1;
+  run_second_fields((size_t)1);
+  controller_pressed = 0;
+  run_second_fields((size_t)14);
+}
+
+static void check_second_charge(const char *fixture_path) {
+  static const size_t expected_marker[] = {
+      (size_t)64, (size_t)64, (size_t)64,  (size_t)70, (size_t)76,
+      (size_t)82, (size_t)88, (size_t)94,  (size_t)100, (size_t)106};
+  size_t index;
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for the charge");
+    return;
+  }
+  start_second_fields();
+  run_second_fields((size_t)1);
+  controller_pressed = 1;
+  run_second_fields((size_t)9);
+  for (index = (size_t)0;
+       index < sizeof(expected_marker) / sizeof(expected_marker[0]);
+       index += (size_t)1) {
+    REQUIRE(seen.marker_x[index] == expected_marker[index],
+            "the charge marker advances six pixels per field");
+    REQUIRE(seen.marker_colour[index] ==
+                (SECOND_MARKER_COLOUR & UINT32_C(0x00ffffff)),
+            "the charge marker stays the marker colour");
+  }
+  REQUIRE(second_glyph_is((size_t)10, (size_t)28, GLYPH_ZERO,
+                          UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "the charge leaves score 0");
+  REQUIRE(second_glyph_is((size_t)10, (size_t)300, GLYPH_THREE,
+                          UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "the charge leaves lives 3");
+  REQUIRE(audio_is_silent_from((size_t)0), "the charge is silent");
+  api.unload_game();
+}
+
+static void check_second_hit(const char *fixture_path) {
+  size_t cue_start;
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for the hit frame");
+    return;
+  }
+  run_to_hit_result();
+  REQUIRE(marker_colour_is((size_t)23, SECOND_HIT_COLOUR),
+          "frame 23 is the hit colour");
+  REQUIRE(seen.marker_x[22] == (size_t)184,
+          "the hit marker is at charge 20");
+  REQUIRE(second_glyph_is((size_t)23, (size_t)28, GLYPH_ONE,
+                          UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "the hit score renders the digit 1");
+  REQUIRE(second_glyph_is((size_t)23, (size_t)300, GLYPH_THREE,
+                          UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "the hit leaves lives 3");
+  REQUIRE(seen.window_x[22] == (size_t)184,
+          "the frozen window is at position 20");
+  run_second_fields((size_t)17);
+  cue_start = first_audible_index(seen.frame_audio_totals[22]);
+  REQUIRE(cue_start > seen.frame_audio_totals[22],
+          "the hit cue starts after the result frame's audio boundary");
+  REQUIRE(audio_is_silent_range((size_t)0, cue_start),
+          "every sample before the hit cue is zero");
+  REQUIRE(pcm_is_cue(cue_start, (size_t)25, (size_t)10),
+          "the hit cue is 4000 ascending pairs with silence after it");
+  api.unload_game();
+}
+
+static void check_second_miss(const char *fixture_path) {
+  size_t cue_start;
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for the miss frame");
+    return;
+  }
+  run_to_miss_result();
+  REQUIRE(marker_colour_is((size_t)22, SECOND_MISS_COLOUR),
+          "frame 22 is the miss colour");
+  REQUIRE(seen.marker_x[21] == (size_t)178,
+          "the miss marker is at charge 19");
+  REQUIRE(second_glyph_is((size_t)22, (size_t)28, GLYPH_ZERO,
+                          UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "the miss leaves score 0");
+  REQUIRE(second_glyph_is((size_t)22, (size_t)300, GLYPH_TWO,
+                          UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "the miss renders lives 2");
+  REQUIRE(seen.window_x[21] == (size_t)190,
+          "the frozen window is at position 21");
+  run_second_fields((size_t)18);
+  cue_start = first_audible_index(seen.frame_audio_totals[21]);
+  REQUIRE(cue_start > seen.frame_audio_totals[21],
+          "the miss cue starts after the result frame's audio boundary");
+  REQUIRE(audio_is_silent_range((size_t)0, cue_start),
+          "every sample before the miss cue is zero");
+  REQUIRE(pcm_is_cue(cue_start, (size_t)50, (size_t)100),
+          "the miss cue is 4000 descending pairs with silence after it");
+  api.unload_game();
+}
+
+static void check_second_lives_run_over(const char *fixture_path) {
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for the run-over");
+    return;
+  }
+  run_to_run_over();
+  REQUIRE(marker_colour_is((size_t)34, SECOND_MISS_COLOUR),
+          "the third miss result shows the miss colour");
+  REQUIRE(marker_colour_is((size_t)46, SECOND_OVER_COLOUR),
+          "frame 46 shows the run-over colour");
+  REQUIRE(second_glyph_is((size_t)46, (size_t)300, GLYPH_ZERO,
+                          UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "the run-over renders lives 0");
+  REQUIRE(second_glyph_is((size_t)46, (size_t)28, GLYPH_ZERO,
+                          UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "the run-over leaves score 0");
+  REQUIRE(seen.window_x[45] == (size_t)214,
+          "the run-over window is frozen at position 25");
+  run_second_fields((size_t)2);
+  REQUIRE(marker_colour_is((size_t)48, SECOND_OVER_COLOUR),
+          "the run-over colour holds");
+  REQUIRE(seen.window_x[47] == seen.window_x[45],
+          "the run-over window stays put");
+  api.unload_game();
+}
+
+static void check_second_restart(const char *fixture_path) {
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for the restart");
+    return;
+  }
+  run_to_run_over();
+  controller_pressed = 1;
+  run_second_fields((size_t)29);
+  REQUIRE(marker_colour_is((size_t)75, SECOND_OVER_COLOUR),
+          "29 held latches do not restart");
+  run_second_fields((size_t)1);
+  REQUIRE(marker_colour_is((size_t)76, SECOND_OVER_COLOUR),
+          "the restart threshold is not crossed early");
+  run_second_fields((size_t)1);
+  REQUIRE(seen.marker_x[76] == (size_t)64,
+          "the restart returns the marker to charge 0");
+  REQUIRE(marker_colour_is((size_t)77, SECOND_MARKER_COLOUR),
+          "the restart returns the marker colour");
+  REQUIRE(seen.window_x[76] == (size_t)160,
+          "the restart returns the window to position 16");
+  REQUIRE(second_glyph_is((size_t)77, (size_t)28, GLYPH_ZERO,
+                          UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)) &&
+              second_glyph_is((size_t)77, (size_t)300, GLYPH_THREE,
+                              UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "the restart redraws score 0 and lives 3");
+  REQUIRE(audio_is_silent_from(seen.frame_audio_totals[76]),
+          "the restart fields are silent");
+  api.unload_game();
+}
+
+static void check_second_reset(const char *fixture_path) {
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for the reset");
+    return;
+  }
+  run_to_hit_result();
+  REQUIRE(marker_colour_is((size_t)23, SECOND_HIT_COLOUR),
+          "the session scores before the reset");
+  REQUIRE(second_glyph_is((size_t)23, (size_t)28, GLYPH_ONE,
+                          UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "the session scores 1 before the reset");
+  clear_logs();
+  api.reset();
+  clear_observations();
+  controller_pressed = 0;
+  api.run();
+  REQUIRE(seen.frames == (size_t)1, "the reset runs one field");
+  REQUIRE(seen.marker_x[0] == (size_t)64 &&
+              marker_colour_is((size_t)1, SECOND_MARKER_COLOUR),
+          "the reset returns the marker to charge 0");
+  REQUIRE(seen.window_x[0] == (size_t)160,
+          "the reset returns the window to position 16");
+  REQUIRE(second_glyph_is((size_t)1, (size_t)28, GLYPH_ZERO,
+                          UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)) &&
+              second_glyph_is((size_t)1, (size_t)300, GLYPH_THREE,
+                              UINT32_C(0xFFFFFFFF), UINT32_C(0xFF000000)),
+          "the reset redraws score 0 and lives 3");
+  REQUIRE(seen.audio_frames == (size_t)735 && audio_is_silent_from((size_t)0),
+          "the reset field carries 735 silent audio frames");
+  REQUIRE(log_count("THREEDEUCE_ADMISSION") == (size_t)0,
+          "the reset does not reload the content");
+  api.unload_game();
+}
+
+static void check_second_replacement_preserved(const char *fixture_path) {
+  size_t cue_start;
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for the refused replacement");
+    return;
+  }
+  run_to_hit_result();
+  REQUIRE(seen.frames == (size_t)23,
+          "the hit session runs to frame 23");
+  REQUIRE(marker_colour_is((size_t)23, SECOND_HIT_COLOUR),
+          "frame 23 is the hit colour before the replacement");
+  keep_frame();
+  REQUIRE(load_mutated_fixture(fixture_path),
+          "a same-size modified replacement is refused");
+  REQUIRE(seen.frames == (size_t)23,
+          "the refused replacement runs no fields");
+  REQUIRE(frame_is_kept(),
+          "the refused replacement leaves the last good frame untouched");
+  run_second_fields((size_t)17);
+  REQUIRE(seen.frames == (size_t)40,
+          "the running session continues from frame 23 to frame 40");
+  REQUIRE(marker_colour_is((size_t)23, SECOND_HIT_COLOUR),
+          "the result frame is unchanged after the refusal");
+  REQUIRE(marker_colour_is((size_t)35, SECOND_MARKER_COLOUR),
+          "the next idle frame is unaffected");
+  cue_start = first_audible_index(seen.frame_audio_totals[22]);
+  REQUIRE(audio_is_silent_range((size_t)0, cue_start),
+          "every sample before the continued hit cue is zero");
+  REQUIRE(pcm_is_cue(cue_start, (size_t)25, (size_t)10),
+          "the hit cue plays in the continued session");
+  api.unload_game();
+}
+
+static void check_second_scalar_audio(const char *fixture_path) {
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for the scalar audio control");
+    return;
+  }
+  api.set_audio_batch(NULL);
+  api.set_audio(audio_sample);
+  start_second_fields();
+  run_second_fields((size_t)7);
+  REQUIRE(seen.batch_calls == (size_t)0,
+          "scalar audio makes no batch calls");
+  REQUIRE(seen.scalar_calls == seen.audio_frames,
+          "every scalar callback stores one stereo frame");
+  REQUIRE(seen.audio_frames == (size_t)5150,
+          "seven fields deliver their sample frames once");
+  REQUIRE(audio_is_silent_from((size_t)0), "the scalar fields are silent");
+  api.unload_game();
+  api.set_audio_batch(audio_batch);
+}
+
+static void check_second_controller_removal(const char *fixture_path) {
+  size_t run;
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for the controller removal control");
+    return;
+  }
+  clear_observations();
+  controller_pressed = 0;
+  api.set_audio_batch(audio_batch);
+  api.set_audio(audio_sample);
+  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
+  api.reset();
+  for (run = (size_t)0; run < (size_t)3; run += (size_t)1) {
+    api.run();
+  }
+  api.set_controller(0U, RETRO_DEVICE_NONE);
+  for (run = (size_t)0; run < (size_t)4; run += (size_t)1) {
+    api.run();
+  }
+  REQUIRE(seen.input_polls == 7U,
+          "controller removal keeps polling input");
+  REQUIRE(seen.input_reads == 3U,
+          "controller removal stops reading input");
+  REQUIRE(seen.frames == (size_t)7,
+          "controller removal keeps sending fields");
+  REQUIRE(seen.marker_x[6] == (size_t)64 &&
+              marker_colour_is((size_t)7, SECOND_MARKER_COLOUR),
+          "frame 7 is the marker colour without a controller");
+  REQUIRE(audio_is_silent_from((size_t)0),
+          "controller removal leaves audio silent");
+  REQUIRE(seen.bad_video == 0U && seen.bad_audio == 0U,
+          "controller removal keeps the callbacks bounded");
+  api.unload_game();
+  api.set_controller(0U, RETRO_DEVICE_JOYPAD);
+}
+
+static void check_withheld_input_negative_control(const char *fixture_path) {
+  size_t frame_number;
+  size_t window_min = WINDOW_LAST_X;
+  size_t window_max = WINDOW_FIRST_X;
+  int moved = 0;
+  int unexpected = 0;
+  if (!load_fixture_path(fixture_path, 1)) {
+    REQUIRE(0, "fixture admission for withheld-input negative control");
+    return;
+  }
+  start_second_fields();
+  run_second_fields((size_t)73);
+  REQUIRE(seen.marker_x[0] == (size_t)64 &&
+              marker_colour_is((size_t)1, SECOND_MARKER_COLOUR),
+          "withheld A leaves frame 1 at the marker colour");
+  for (frame_number = (size_t)1; frame_number <= seen.frames;
+       frame_number += (size_t)1) {
+    size_t index = frame_number - (size_t)1;
+    if (seen.marker_x[index] != (size_t)64 ||
+        seen.marker_colour[index] !=
+            (SECOND_MARKER_COLOUR & UINT32_C(0x00ffffff))) {
+      unexpected = 1;
+    }
+    if (seen.window_x[index] < WINDOW_FIRST_X ||
+        seen.window_x[index] > (size_t)(64 + 6 * 29)) {
+      unexpected = 1;
+    }
+    if (seen.window_x[index] > window_max) {
+      window_max = seen.window_x[index];
+    }
+    if (seen.window_x[index] < window_min) {
+      window_min = seen.window_x[index];
+    }
+    if (seen.window_x[index] != (size_t)160) {
+      moved = 1;
+    }
+  }
+  REQUIRE(!unexpected,
+          "withheld A never shows a hit, miss or run-over colour");
+  REQUIRE(moved, "the window advances with no press");
+  REQUIRE(window_max >= (size_t)(64 + 6 * 28) &&
+              window_min <= (size_t)(64 + 6 * 2),
+          "the window bounces at both ends");
+  REQUIRE(audio_is_silent_from((size_t)0),
+          "withheld A is silent for the whole run");
   api.unload_game();
 }
 
@@ -770,6 +1190,43 @@ static int audio_is_silent_range(size_t start, size_t end) {
 
 static int audio_is_silent_from(size_t start) {
   return audio_is_silent_range(start, seen.audio_frames);
+}
+
+/* The first non-zero stereo pair at or after start, or audio_frames. */
+static size_t first_audible_index(size_t start) {
+  size_t index = start;
+  while (index < seen.audio_frames && seen.left[index] == 0 &&
+         seen.right[index] == 0) {
+    index += (size_t)1;
+  }
+  return index;
+}
+
+/* Checks a cue that starts exactly at start_index: 4000 non-zero stereo
+   pairs with equal channels, the documented half-period runs, first +4096,
+   last -4096, and silence on every sample after it. */
+static int pcm_is_cue(size_t start_index, size_t first_half_period,
+                      size_t second_half_period) {
+  size_t index;
+  if (first_half_period == (size_t)0 || second_half_period == (size_t)0 ||
+      start_index > seen.audio_frames ||
+      seen.audio_frames - start_index < (size_t)4000) {
+    return 0;
+  }
+  for (index = (size_t)0; index < (size_t)4000; index += (size_t)1) {
+    size_t half_period =
+        index < (size_t)2000 ? first_half_period : second_half_period;
+    size_t within =
+        index < (size_t)2000 ? index : index - (size_t)2000;
+    int16_t expected = (within / half_period) % (size_t)2 == (size_t)0
+                           ? INT16_C(4096)
+                           : INT16_C(-4096);
+    if (seen.left[start_index + index] != expected ||
+        seen.right[start_index + index] != expected) {
+      return 0;
+    }
+  }
+  return audio_is_silent_from(start_index + (size_t)4000);
 }
 
 static int frame_is_blank(void) {
@@ -1037,7 +1494,17 @@ int main(int argc, char **argv) {
   check_metadata();
   check_initial_rejections(argv[2]);
   check_second_admission(argv[2]);
+  check_second_charge(argv[2]);
+  check_second_hit(argv[2]);
+  check_second_miss(argv[2]);
+  check_second_lives_run_over(argv[2]);
+  check_second_restart(argv[2]);
+  check_second_reset(argv[2]);
+  check_second_replacement_preserved(argv[2]);
+  check_second_scalar_audio(argv[2]);
+  check_second_controller_removal(argv[2]);
   check_format_refusal(argv[2]);
+  check_withheld_input_negative_control(argv[2]);
   check_replay_lifecycle(argv[2]);
   check_short_batch_consumption(argv[2]);
   check_stock_admission(argv[2]);
