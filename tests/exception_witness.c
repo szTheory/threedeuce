@@ -1397,17 +1397,26 @@ static void build_export_xbus_identify(uint8_t *image) {
   build_ops_image(image, ops, COUNT_OF(ops), OP_UNDEFINED);
 }
 
-/* XBUS-08/CPU-08: select absent unit 1 and poll, entering the abort. */
+/* XBUS-08/CPU-08: select absent unit 1 and poll, entering the abort. The
+   handler selects present unit zero and returns with SUBS pc, lr, #8, so the
+   retried poll succeeds; the guest then stops on an undefined instruction. */
 static void build_export_data_abort(uint8_t *image) {
   build_abort_main(image);
-  put_abort_spin(image);
+  put_be32(image, (size_t)0x10, UINT32_C(0xe59f0008)); /* LDR r0, [0x20]. */
+  put_be32(image, (size_t)0x14, UINT32_C(0xe3a01000)); /* MOV r1, #0. */
+  put_be32(image, (size_t)0x18, UINT32_C(0xe5801000)); /* STR r1, [r0]. */
+  put_be32(image, (size_t)0x1c, UINT32_C(0xe25ef008)); /* SUBS pc, lr, #8. */
+  put_be32(image, (size_t)0x20, XBUS_SELECT);
+  put_be32(image, (size_t)0x5c, OP_UNDEFINED);
 }
 
-/* The negative control: branch to the abort vector with no abort at all. */
+/* The negative control: branch to the abort vector with no abort at all. The
+   target is an undefined instruction, so the guest stops there without a
+   delivery line. */
 static void build_export_data_abort_jump(uint8_t *image) {
   (void)memset(image, 0, EXCEPTION_IMAGE_SIZE);
   put_be32(image, (size_t)0x00, UINT32_C(0xea000002)); /* B 0x10. */
-  put_be32(image, (size_t)0x10, UINT32_C(0xeafffffe)); /* B . */
+  put_be32(image, (size_t)0x10, OP_UNDEFINED);
 }
 
 static int write_named_fixture(const char *name, const char *path) {

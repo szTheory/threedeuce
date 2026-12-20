@@ -368,6 +368,7 @@ trace_media_control() {
 trace_smoke() {
   compile_witness
   compile_trace
+  compile_exception
 
   # One hand-written transcript per name in tests/transcripts, each compared
   # with two runs of the guest that boot_witness writes for that name.
@@ -444,6 +445,16 @@ trace_smoke() {
   # xbus-below, -above: the word before the select window and the first word
   #   after the command window print no access line.
   # xbus-irq, xbus-irq-none: see trace_media_control, which runs them.
+  # xbus-identify: the word-width 0x83 identify. The select, command and status
+  #   lines print in order, then the identify line on the seventh command byte,
+  #   the status-valid line on the poll read and the status-read line on the
+  #   first command read. The identify raises bit 2; nothing delivers it.
+  # data-abort: a poll read of selected absent unit one enters the data abort at
+  #   0x10; the handler selects a present unit and returns with SUBS pc, lr, #8,
+  #   so the retried poll succeeds. The refused read prints as an abort access
+  #   and no terminal data-fault line appears.
+  # data-abort-jump: a branch to the abort vector with no abort. No delivery
+  #   line prints, so a vector fetch is not reported as an exception.
   # kernel-create-skip, -create-loop: the creation address counts only after a
   #   C entry, and only once.
   # kernel-operator-early: the operator entry counts only after a C entry. This
@@ -474,6 +485,21 @@ trace_smoke() {
     xbus-poll-write-inert \
     xbus-control-read xbus-control-byte xbus-command-word xbus-below xbus-above; do
     "$task_dir/boot_witness" "--write-$name" "$task_dir/$name.bin"
+    "$task_dir/trace-firmware" "$task_dir/$name.bin" > "$task_dir/$name.out"
+    "$task_dir/trace-firmware" "$task_dir/$name.bin" \
+      > "$task_dir/$name-repeat.out"
+    check_transcript "tests/transcripts/$name.txt" "$task_dir/$name.out"
+    check_transcript "tests/transcripts/$name.txt" "$task_dir/$name-repeat.out"
+    if grep -qF "$task_dir" "$task_dir/$name.out" "$task_dir/$name-repeat.out"
+    then
+      echo "trace disclosed a host path" >&2
+      exit 1
+    fi
+  done
+  # The exception witness exports: each fixture runs twice and both runs must
+  # match the pinned transcript, as above.
+  for name in xbus-identify data-abort data-abort-jump; do
+    "$task_dir/exception_witness" "--write-$name" "$task_dir/$name.bin"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" > "$task_dir/$name.out"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" \
       > "$task_dir/$name-repeat.out"

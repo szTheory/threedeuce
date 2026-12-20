@@ -86,6 +86,17 @@ typedef struct trace_state {
   uint32_t data_fault_value;
   machine_event_kind data_fault_kind;
   machine_access data_fault_access;
+  /* The authored identify and status model. The command accumulator follows
+     the machine: a select-window write clears it and command-window writes
+     append one byte each. */
+  uint8_t xbus_command_bytes[7];
+  unsigned xbus_command_count;
+  int xbus_identify_seen;
+  int xbus_status_valid_seen;
+  unsigned xbus_status_reads;
+  int xbus_status_read_seen;
+  int data_abort_entry_seen;
+  int data_abort_return_seen;
 } trace_state;
 
 static const char *bus_name(machine_bus_status status) {
@@ -98,6 +109,8 @@ static const char *bus_name(machine_bus_status status) {
     return "unaligned";
   case MACHINE_BUS_READ_ONLY:
     return "read-only";
+  case MACHINE_BUS_ABORT:
+    return "abort";
   default:
     return "unknown";
   }
@@ -195,7 +208,9 @@ static void trace_kernel(trace_state *state, const machine_event *event) {
   }
   /* In this model software interrupt is the only way from user to supervisor
      mode, so gating on operator_code_seen is what makes the entry come from the
-     operator's user code. The next exception type added must revisit this. */
+     operator's user code. The condition stays SWI-specific: a data abort uses
+     vector 0x10 in ABT mode and FIQ uses 0x1c in FIQ mode, and both are
+     reported from the explicit exception event instead of a fetch here. */
   if (state->operator_code_seen && !state->swi_vector_seen &&
       event->address == TRACE_SWI_VECTOR &&
       event->mode == TRACE_SUPERVISOR_MODE) {
@@ -373,6 +388,54 @@ static void trace_event(void *context, const machine_event *event) {
     }
     (void)putchar('\n');
   }
+  /* The authored identify: a select-window write clears the command
+     accumulator, and command-window writes append their low byte in event
+     order. A seventh byte whose tag is 0x83 prints once. No command byte is
+     printed. */
+  if (event->kind == MACHINE_EVENT_WRITE &&
+      event->address >= TRACE_XBUS_SELECT && event->address < TRACE_XBUS_POLL) {
+    state->xbus_command_count = 0U;
+  }
+  if (event->kind == MACHINE_EVENT_WRITE &&
+      event->address >= TRACE_XBUS_COMMAND && event->address < TRACE_XBUS_END) {
+    if (state->xbus_command_count < 7U) {
+      state->xbus_command_bytes[state->xbus_command_count] =
+          (uint8_t)(event->value & UINT32_C(0xff));
+      state->xbus_command_count += 1U;
+    }
+    if (state->xbus_command_count == 7U && !state->xbus_identify_seen &&
+        state->xbus_command_bytes[0] == UINT8_C(0x83)) {
+      state->xbus_identify_seen = 1;
+      (void)printf("xbus-identify tick=%" PRIu64 " address=%08" PRIx32
+                   " bus=%s\n",
+                   event->tick, event->address, bus_name(event->bus_status));
+    }
+  }
+  /* The first poll read whose modeled byte has STAT_VALID set. The value is
+     the authored model byte, not a firmware-derived status byte. */
+  if (event->kind == MACHINE_EVENT_READ &&
+      event->address >= TRACE_XBUS_POLL &&
+      event->address < TRACE_XBUS_COMMAND &&
+      event->bus_status == MACHINE_BUS_OK &&
+      (event->value & UINT32_C(0x10)) != UINT32_C(0) &&
+      !state->xbus_status_valid_seen) {
+    state->xbus_status_valid_seen = 1;
+    (void)printf("xbus-status-valid tick=%" PRIu64 " address=%08" PRIx32
+                 " value=%08" PRIx32 "\n",
+                 event->tick, event->address, event->value);
+  }
+  /* The first command-window read after a completed identify. The count is
+     the 1-based read index; no byte value is printed. */
+  if (event->kind == MACHINE_EVENT_READ && state->xbus_identify_seen &&
+      event->address >= TRACE_XBUS_COMMAND && event->address < TRACE_XBUS_END) {
+    state->xbus_status_reads += 1U;
+    if (!state->xbus_status_read_seen) {
+      state->xbus_status_read_seen = 1;
+      (void)printf("xbus-status-read tick=%" PRIu64 " address=%08" PRIx32
+                   " count=%u\n",
+                   event->tick, event->address, state->xbus_status_reads);
+    }
+  }
   /* The first read of the expansion bus control register, whatever the bus
      answered, so a refused byte read still prints it once. The value prints
      only when the bus answered: a refused read carries no value. */
@@ -388,9 +451,33 @@ static void trace_event(void *context, const machine_event *event) {
     }
     (void)putchar('\n');
   }
+  /* Exception entry and return are keyed on the explicit event, never on a
+     fetch at the vector: an authored jump to 0x10 prints no delivery line.
+     Only ticks, the faulting data address, the vector and the modes are
+     printed; the saved link is a code address and stays private. */
+  if (event->kind == MACHINE_EVENT_EXCEPTION &&
+      event->exception == MACHINE_EXCEPTION_DATA_ABORT &&
+      !state->data_abort_entry_seen) {
+    state->data_abort_entry_seen = 1;
+    (void)printf("data-abort-entry tick=%" PRIu64 " address=%08" PRIx32
+                 " vector=%08" PRIx32 " mode=%02" PRIx32 "\n",
+                 event->tick, event->address, event->vector, event->mode);
+  }
+  /* ABT mode is 0x17; a return from it is the data-abort handler. */
+  if (event->kind == MACHINE_EVENT_EXCEPTION &&
+      event->exception == MACHINE_EXCEPTION_RETURN &&
+      event->from_mode == UINT32_C(0x17) && !state->data_abort_return_seen) {
+    state->data_abort_return_seen = 1;
+    (void)printf("data-abort-return tick=%" PRIu64
+                 " from_mode=%02" PRIx32 " to_mode=%02" PRIx32 "\n",
+                 event->tick, event->from_mode, event->to_mode);
+  }
+  /* A recovered abort is not a terminal data fault: the refused read still
+     prints on expansion-access with bus=abort, and the handler continues. */
   if ((event->kind == MACHINE_EVENT_READ ||
        event->kind == MACHINE_EVENT_WRITE) &&
-      event->bus_status != MACHINE_BUS_OK) {
+      event->bus_status != MACHINE_BUS_OK &&
+      event->bus_status != MACHINE_BUS_ABORT) {
     state->data_fault_seen = 1;
     state->data_fault_address = event->address;
     state->data_fault_value = event->value;

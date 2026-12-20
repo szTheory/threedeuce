@@ -1,0 +1,7 @@
+admission ok
+first-fetch tick=0 address=00000000 bus=ok
+expansion-access tick=5 kind=select access=write bus=ok
+data-abort-entry tick=7 address=03400540 vector=00000010 mode=17
+data-abort-return tick=11 from_mode=17 to_mode=13
+first-stop reason=unsupported stage=decode tick=13 address=0000005c
+guest-work attempted=14
