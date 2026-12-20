@@ -754,6 +754,34 @@ both 10000000 because all 10000000 instructions completed. Neither value is host
 elapsed time or a nominal clock count. Authored trace evidence does not stand
 in for a supplied-firmware result.
 
+### Supplied-firmware stop record (Phase 26)
+
+The model changed: a same-unit re-select now retains the queued identify response
+and its read cursor in both select paths, so the documented identify poll can see
+status-valid. A different-unit select still drops the response. This is model
+wording, not a measured value.
+
+Two cold runs at one committed revision, with the model frozen before the first
+run, agreed byte-for-byte on their private traces. Both exited zero and both
+name the same revision. The canonical gate printed `canonical gate: pass` at
+that revision before the first run.
+
+The next stop past the status read is a guest stop: both runs stopped at the
+same data write to an unmapped address in the data-write stage. The stop is not
+the 10,000,000 guest-work cap and not a model defect; the cap is unchanged. The
+stop address is not one of the public expansion windows, so it is not named
+here. The first-stop tick, the guest-work count and the exact stop address stay
+in the ignored owner-only run directory, and the image is never named or hashed
+here.
+
+This is a stop-class observation, not model validation. It rests on the labelled
+assumptions recorded for the phase: the public-header poll and status bit model,
+the absent-unit trigger, the fitted unit map, the authored identify response, the
+read-cursor shape, the same-unit retention and the two-level enable path, with
+the bit and command layout facts from the public 1994 Portfolio OS header. The
+claim does not include identify proper, status bytes, a drive, a disc read or a
+region, and it is not a player-visible change.
+
 ## Native source contract inspected
 
 The adjacent `../libfuturo` checkout was inspected read-only at revision
