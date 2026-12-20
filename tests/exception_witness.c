@@ -967,8 +967,9 @@ static void build_abort_main(uint8_t *image) {
 }
 
 /* XBUS-08/CPU-08: the byte-width twin of build_abort_main. The faulting load
-   is LDRB r5, [r2] at 0x58, so the byte read path's presence guard is the one
-   under test. */
+   is LDRB r5, [r5] at 0x58, so the byte read path's presence guard is the one
+   under test. r5 is pre-loaded with the nonzero poll address, which the aborted
+   read cannot produce, so a committed destination write would be observable. */
 static void build_abort_byte_main(uint8_t *image) {
   (void)memset(image, 0, EXCEPTION_IMAGE_SIZE);
   put_be32(image, (size_t)0x00, UINT32_C(0xea00000e)); /* B 0x40. */
@@ -977,8 +978,8 @@ static void build_abort_byte_main(uint8_t *image) {
   put_be32(image, (size_t)0x48, UINT32_C(0xe59f2034)); /* LDR r2, [0x84]. */
   put_be32(image, (size_t)0x4c, UINT32_C(0xe59f3034)); /* LDR r3, [0x88]. */
   put_be32(image, (size_t)0x50, UINT32_C(0xe5823000)); /* STR r3, [r2]. */
-  put_be32(image, (size_t)0x54, UINT32_C(0xe59f2030)); /* LDR r2, [0x8c]. */
-  put_be32(image, (size_t)0x58, UINT32_C(0xe5d25000)); /* LDRB r5, [r2]. */
+  put_be32(image, (size_t)0x54, UINT32_C(0xe59f5030)); /* LDR r5, [0x8c]. */
+  put_be32(image, (size_t)0x58, UINT32_C(0xe5d55000)); /* LDRB r5, [r5]. */
   put_be32(image, (size_t)0x5c, UINT32_C(0xeafffffe)); /* B . */
   put_be32(image, (size_t)0x80, UINT32_C(0x00000013)); /* SVC, I and F clear. */
   put_be32(image, (size_t)0x84, XBUS_SELECT);
@@ -1014,6 +1015,11 @@ static void test_abort_entry_state(void) {
     return;
   }
   build_abort_main(image);
+  /* Pre-load the destination with the nonzero poll address, which the aborted
+     read cannot produce, and use it as the base too so the layout and tick
+     count are unchanged. A committed destination write would make r5 zero. */
+  put_be32(image, (size_t)0x54, UINT32_C(0xe59f5030)); /* LDR r5, [0x8c]. */
+  put_be32(image, (size_t)0x58, UINT32_C(0xe5955000)); /* LDR r5, [r5]. */
   put_be32(image, (size_t)0x10, UINT32_C(0xe14f0000)); /* MRS r0, SPSR. */
   put_be32(image, (size_t)0x14, UINT32_C(0xe10f1000)); /* MRS r1, CPSR. */
   put_be32(image, (size_t)0x18, UINT32_C(0xe59f2010)); /* LDR r2, [0x30]. */
@@ -1043,11 +1049,8 @@ static void test_abort_entry_state(void) {
               value == UINT32_C(0x60),
           "LR_abt is the faulting instruction plus eight");
   REQUIRE(machine_read_register(instance, 5U, &value) == MACHINE_STATUS_OK &&
-              value == UINT32_C(0),
-          "the aborted load commits no destination register");
-  REQUIRE(machine_read_register(instance, 2U, &value) == MACHINE_STATUS_OK &&
               value == XBUS_POLL,
-          "the aborted load commits no writeback");
+          "the aborted load commits no destination register");
   REQUIRE(machine_inspect_word(instance, ABORT_BITS, &value) ==
                   MACHINE_STATUS_OK &&
               (value & ABORT_BITS_CLIOT) != UINT32_C(0),
@@ -1147,7 +1150,9 @@ static void test_abort_retry(void) {
 
 /* XBUS-08/CPU-08: a byte-width poll read of a selected absent unit enters the
    data abort, commits no destination byte, and succeeds when the handler
-   selects a present unit and retries the byte load. */
+   selects a present unit and retries the byte load. The destination is
+   pre-loaded with the poll address, so the abort-entry assertion would fail if
+   the aborted read committed its destination. */
 static void test_abort_byte_poll(void) {
   uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
   machine *instance;
@@ -1174,14 +1179,18 @@ static void test_abort_byte_poll(void) {
   if (instance == NULL) {
     return;
   }
-  REQUIRE(machine_advance_observed(instance, UINT64_C(13), observe, &log, NULL,
+  REQUIRE(machine_advance_observed(instance, UINT64_C(8), observe, &log, NULL,
+                                   &stop) == MACHINE_STATUS_BUDGET &&
+              stop.cpu_address == UINT32_C(0x10),
+          "the byte poll abort enters the abort vector");
+  REQUIRE(reg_is(instance, 5U, XBUS_POLL),
+          "the aborted byte load commits no destination register");
+  REQUIRE(machine_advance_observed(instance, UINT64_C(5), observe, &log, NULL,
                                    &stop) == MACHINE_STATUS_BUDGET &&
               stop.cpu_address == UINT32_C(0x5c),
           "the handler selects a present unit and the retried byte poll runs");
   REQUIRE(reg_is(instance, 5U, UINT32_C(0)),
           "the retried byte poll succeeds");
-  REQUIRE(reg_is(instance, 2U, XBUS_POLL),
-          "the aborted byte read leaves its base unchanged");
   for (index = 0U; index < log.count; index += 1U) {
     event = &log.events[index];
     if (event->kind == MACHINE_EVENT_READ && event->address == XBUS_POLL) {
@@ -1204,6 +1213,55 @@ static void test_abort_byte_poll(void) {
   REQUIRE(find_exception(&log, MACHINE_EXCEPTION_DATA_ABORT, 1U) == NULL,
           "the retried byte poll does not re-abort");
   assert_non_exception_fields_zero(&log);
+  machine_destroy(instance);
+}
+
+/* CPU-08: a faulting post-indexed load with writeback commits neither the
+   destination nor the base increment. r5 is pre-loaded with a sentinel the
+   aborted read cannot produce, and r2 holds the nonzero poll address, so a
+   committed destination or writeback would be observable. */
+static void test_abort_writeback_no_commit(void) {
+  static const guest_op ops[] = {
+      {OP_STR, XBUS_SELECT, 0x00000001U},
+      {UINT32_C(0xe3a050aa), 0U, 0U},        /* MOV r5, #0xaa. */
+      {UINT32_C(0xe4925004), XBUS_POLL, 0U}, /* LDR r5, [r2], #4. */
+  };
+  uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
+  machine *instance;
+  machine_stop stop;
+  event_log log = {0};
+  const machine_event *event;
+  uint32_t value = UINT32_C(0);
+  REQUIRE(image != NULL, "writeback-abort fixture allocation");
+  if (image == NULL) {
+    return;
+  }
+  build_ops_abort_image(image, ops, COUNT_OF(ops), OP_SPIN);
+  instance = new_exception_machine(image);
+  free(image);
+  REQUIRE(instance != NULL, "writeback-abort machine create");
+  if (instance == NULL) {
+    return;
+  }
+  REQUIRE(machine_advance_observed(instance, UINT64_C(10), observe, &log, NULL,
+                                   &stop) == MACHINE_STATUS_BUDGET &&
+              stop.cpu_address == UINT32_C(0x10),
+          "the faulting writeback load enters the abort");
+  REQUIRE(reg_is(instance, 2U, XBUS_POLL),
+          "the aborted writeback load leaves its base unchanged");
+  REQUIRE(reg_is(instance, 5U, UINT32_C(0xaa)),
+          "the aborted writeback load commits no destination register");
+  REQUIRE(machine_inspect_word(instance, ABORT_BITS, &value) ==
+                  MACHINE_STATUS_OK &&
+              (value & ABORT_BITS_CLIOT) != UINT32_C(0),
+          "the writeback abort latches the cause");
+  event = find_exception(&log, MACHINE_EXCEPTION_DATA_ABORT, 0U);
+  REQUIRE(event != NULL, "the writeback load emits a data-abort event");
+  if (event != NULL) {
+    REQUIRE(event->instruction_address == CODE_BASE + UINT32_C(0x60) &&
+                event->saved_address == CODE_BASE + UINT32_C(0x68),
+            "the writeback abort links the load plus eight");
+  }
   machine_destroy(instance);
 }
 
@@ -1421,11 +1479,14 @@ static void test_abort_inspect_side_effect_free(void) {
   machine_destroy(instance);
 }
 
-/* CPU-08: a faulting block load commits no register or writeback. */
+/* CPU-08: a faulting block load commits no register or writeback. The
+   destinations are pre-loaded with sentinels and the base holds the nonzero
+   poll address, so any committed write or writeback would be observable. */
 static void test_abort_block_load_no_commit(void) {
   static const guest_op ops[] = {
       {OP_STR, XBUS_SELECT, 0x00000001U},
-      {OP_LDM2_W, XBUS_POLL, 0U},
+      {UINT32_C(0xe3a040bb), 0U, 0U},      /* MOV r4, #0xbb. */
+      {OP_LDM2_W, XBUS_POLL, 0x000000aaU}, /* LDMIA r2!, {r3, r4}. */
   };
   uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
   machine *instance;
@@ -1444,14 +1505,14 @@ static void test_abort_block_load_no_commit(void) {
   if (instance == NULL) {
     return;
   }
-  REQUIRE(machine_advance_observed(instance, UINT64_C(7), observe, &log, NULL,
+  REQUIRE(machine_advance_observed(instance, UINT64_C(10), observe, &log, NULL,
                                    &stop) == MACHINE_STATUS_BUDGET &&
               stop.cpu_address == UINT32_C(0x10),
           "the faulting block load enters the abort");
   REQUIRE(reg_is(instance, 2U, XBUS_POLL),
           "the block load writeback is not committed");
-  REQUIRE(reg_is(instance, 3U, UINT32_C(0)) &&
-              reg_is(instance, 4U, UINT32_C(0)),
+  REQUIRE(reg_is(instance, 3U, UINT32_C(0xaa)) &&
+              reg_is(instance, 4U, UINT32_C(0xbb)),
           "no block-load destination register is committed");
   REQUIRE(machine_inspect_word(instance, ABORT_BITS, &value) ==
                   MACHINE_STATUS_OK &&
@@ -1460,19 +1521,21 @@ static void test_abort_block_load_no_commit(void) {
   event = find_exception(&log, MACHINE_EXCEPTION_DATA_ABORT, 0U);
   REQUIRE(event != NULL, "the block load emits a data-abort event");
   if (event != NULL) {
-    REQUIRE(event->instruction_address == CODE_BASE + UINT32_C(0x54) &&
-                event->saved_address == CODE_BASE + UINT32_C(0x5c),
+    REQUIRE(event->instruction_address == CODE_BASE + UINT32_C(0x60) &&
+                event->saved_address == CODE_BASE + UINT32_C(0x68),
             "the block abort links the block instruction plus eight");
   }
   machine_destroy(instance);
 }
 
-/* CPU-08: a faulting swap commits no store, destination or base. */
+/* CPU-08: a faulting swap commits no store, destination or base. The
+   destination is pre-loaded with a sentinel and the base holds the nonzero poll
+   address, so a committed destination or base would be observable. */
 static void test_abort_swap_no_commit(void) {
   static const guest_op ops[] = {
       {OP_STR, XBUS_SELECT, 0x00000001U},
-      {UINT32_C(0xe1a04003), 0U, 0x0000005aU}, /* MOV r4, r3. */
-      {UINT32_C(0xe1023094), XBUS_POLL, 0U},   /* SWP r3, r4, [r2]. */
+      {UINT32_C(0xe1a04003), 0U, 0x0000005aU},        /* MOV r4, r3. */
+      {UINT32_C(0xe1023094), XBUS_POLL, 0x000000aaU}, /* SWP r3, r4, [r2]. */
   };
   uint8_t *image = (uint8_t *)malloc(EXCEPTION_IMAGE_SIZE);
   machine *instance;
@@ -1497,7 +1560,7 @@ static void test_abort_swap_no_commit(void) {
                                    &stop) == MACHINE_STATUS_BUDGET &&
               stop.cpu_address == UINT32_C(0x10),
           "the faulting swap enters the abort");
-  REQUIRE(reg_is(instance, 3U, UINT32_C(0)),
+  REQUIRE(reg_is(instance, 3U, UINT32_C(0xaa)),
           "the swap destination register is not committed");
   REQUIRE(reg_is(instance, 4U, UINT32_C(0x5a)),
           "the swap source register is unchanged");
@@ -1739,6 +1802,7 @@ int main(int argc, char **argv) {
   test_abort_entry_state();
   test_abort_retry();
   test_abort_byte_poll();
+  test_abort_writeback_no_commit();
   test_abort_reentry();
   test_xbus_presence_overrides();
   test_abort_unaligned_poll();

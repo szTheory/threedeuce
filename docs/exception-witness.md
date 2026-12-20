@@ -31,7 +31,7 @@ One shared entry helper reads the old status before the bank switch and writes t
 
 The return decoder accepts only the immediate `SUB` form with `Rn = 14`, `Rd = 15` and `S = 1`, and only with a written saved status for the current mode. A shifted `MOVS pc, lr`, an `S = 0` form, `SBCS` and register-operand forms stay refused.
 
-A data-abort entry starts in ABT mode (`0x17`). `SPSR_abt` holds the pre-abort CPSR with `I` set and `F` unchanged; `LR_abt` is the faulting instruction plus eight. The abort commits no destination register, writeback or store. The refused poll read is a word- or byte-width abort event emitted before the exception event, and the vector fetch is the next tick. The return restores the saved status through the bank switch and sets the program counter to the retry target.
+A data-abort entry starts in ABT mode (`0x17`). `SPSR_abt` holds the pre-abort CPSR with `I` set and `F` unchanged; `LR_abt` is the faulting instruction plus eight. The abort commits no destination register, writeback or store. The no-commit controls pre-load the destination (and, for the writeback form, the base) with a nonzero sentinel the aborted read cannot produce, so a committed write changes the observed value. The refused poll read is a word- or byte-width abort event emitted before the exception event, and the vector fetch is the next tick. The return restores the saved status through the bank switch and sets the program counter to the retry target.
 
 Presence is a labelled model. Unit zero and the `0x0F`/`0x8F` special buffer are present; `0xFF` means no selection and is idle, so a poll before any select reads normally; every other unit is absent. `machine_set_xbus_unit` overrides one unit for a control. Only the poll read of a selected absent unit aborts. Command reads and writes, the `0x10` READ path, unaligned and unmapped accesses, and a fetch from the poll window keep their existing terminal stops.
 
@@ -43,9 +43,9 @@ Raised, pending and delivered are distinct. Raised is the sticky latch that `mac
 
 ## Authored controls
 
-The witness covers the `#8`, `#4` and `#0` returns, the no-written-status refusal, the shifted `MOVS pc, lr` refusal and the bank-leak return. It covers the abort entry state, a successful retry, a byte-width poll abort and retry, a re-abort when the handler changes nothing, the presence overrides, an unaligned poll read, a split budget, side-effect-free inspection, block and swap no-commit, and a terminal fetch from the poll window. It also covers the identify, status-valid, status-read, cursor, rollback, post-drain, reselect-drop, eighth-byte, nonzero-unit identify rejection and unchanged `0x10` READ controls.
+The witness covers the `#8`, `#4` and `#0` returns, the no-written-status refusal, the shifted `MOVS pc, lr` refusal and the bank-leak return. It covers the abort entry state, a successful retry, a byte-width poll abort and retry, a post-indexed writeback abort, a re-abort when the handler changes nothing, the presence overrides, an unaligned poll read, a split budget, side-effect-free inspection, block and swap no-commit, and a terminal fetch from the poll window. It also covers the identify, status-valid, status-read, cursor, rollback, post-drain, reselect-drop, eighth-byte, nonzero-unit identify rejection and unchanged `0x10` READ controls.
 
-Every control fails when its guard is removed. The plan summary records the twenty guard-removal probes and the owning check for each. The two tracer controls are the `xbus-identify-refused` transcript (a refused command-window write must not append) and the `data-abort-status` transcript (the `expansion-status` line must render `bus=abort`).
+Every control fails when its guard is removed. The plan summary records the twenty-one guard-removal probes and the owning check for each. The two tracer controls are the `xbus-identify-refused` transcript (a refused command-window write must not append) and the `data-abort-status` transcript (the `expansion-status` line must render `bus=abort`).
 
 ## Limits and labelled assumptions
 
