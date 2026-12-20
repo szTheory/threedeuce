@@ -820,8 +820,8 @@ try_preview_control() {
   mkdir -p "$try_repo/tools" "$try_repo/src" "$try_repo/fixtures" \
     "$try_repo/tests" "$try_repo/third_party/libretro"
   for file in tools/check.sh src/machine.c src/machine.h \
-    src/libretro_preview.c fixtures/play_image.h fixtures/game_image.h \
-    fixtures/stock_image.h tests/play_witness.c tests/game_witness.c \
+    src/libretro_preview.c fixtures/play_image.h fixtures/second_image.h \
+    fixtures/stock_image.h tests/play_witness.c tests/second_witness.c \
     third_party/libretro/libretro.h; do
     cp "$file" "$try_repo/$file"
   done
@@ -925,7 +925,7 @@ try_preview_control() {
     /*/.local/try/"${content##*/}") ;;
     *) try_fail 'content argument' ;;
   esac
-  "$task_dir/game_witness" --write-fixture "$task_dir/try-expected.bin"
+  "$task_dir/second_witness" --write-fixture "$task_dir/try-expected.bin"
   cmp "$task_dir/try-expected.bin" "$content" || try_fail 'exported diagnostic'
   # Intentional word splitting supplies the compiler flag list.
   # shellcheck disable=SC2086
@@ -945,7 +945,7 @@ try_preview_control() {
     chmod +x "$task_dir/$1"
   }
   try_compiler try-no-core -shared
-  try_compiler try-no-fixture tests/game_witness.c
+  try_compiler try-no-fixture tests/second_witness.c
   # Run by a relative path with a decoy in CDPATH, then through relative and
   # absolute symlinks.
   mkdir -p "$task_dir/try-decoy/tools" "$task_dir/try links"
@@ -1586,7 +1586,7 @@ case "$mode" in
     ;;
   --try-check)
     compile_play
-    compile_game
+    compile_second
     try_preview_control
     ;;
   --deck-check)
