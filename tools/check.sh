@@ -4,7 +4,7 @@ cd "$(git rev-parse --show-toplevel)"
 
 mode=${1:-full}
 if [ "$#" -gt 2 ]; then
-  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--game-quick|--sector-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-game-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--game-quick|--sector-quick|--exception-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-game-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
   exit 2
 fi
 case "$mode" in
@@ -60,6 +60,13 @@ compile_sector() {
   # shellcheck disable=SC2086
   "$cc" $strict_flags -O2 src/machine.c tests/sector_witness.c \
     -o "$task_dir/sector_witness"
+}
+
+compile_exception() {
+  # Intentional word splitting supplies the compiler flag list.
+  # shellcheck disable=SC2086
+  "$cc" $strict_flags -O2 src/machine.c tests/exception_witness.c \
+    -o "$task_dir/exception_witness"
 }
 
 compile_libretro_sources() {
@@ -1474,6 +1481,10 @@ case "$mode" in
     compile_sector
     "$task_dir/sector_witness"
     ;;
+  --exception-quick)
+    compile_exception
+    "$task_dir/exception_witness"
+    ;;
   --try-check)
     compile_play
     compile_game
@@ -1623,7 +1634,7 @@ case "$mode" in
     echo "gate-time-seconds=$((end_time - start_time))"
     ;;
   *)
-    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--game-quick|--sector-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-game-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--game-quick|--sector-quick|--exception-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-game-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
     exit 2
     ;;
 esac

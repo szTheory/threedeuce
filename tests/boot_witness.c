@@ -3609,7 +3609,10 @@ static void test_pc_writes_and_refusals(machine *instance, uint8_t *image) {
   };
   static const uint32_t refused[] = {
       0xe080f211U, 0xe08f4211U, 0xe080421fU, 0xe0804f11U, /* R15 shifts. */
-      0xe1b0f001U, 0xe25ef004U, 0xe3b0f000U, /* S with Rd of 15. */
+      0xe1b0f001U, 0xe3b0f000U, /* S with Rd of 15. */
+      /* The accepted SUBS form is refused here because this fixture writes no
+         saved status; the written-status check, not the blanket rule, decides. */
+      0xe25ef004U,
       0xe1004001U, 0xe3204001U, 0xe1404001U, 0xe1604001U, /* S clear. */
       0xe0040294U, 0xe1404091U, 0xe1d040b0U, 0xe0004ff1U, /* Bits 7 and 4. */
       0xe1104001U, 0xe1304001U, 0xe1504001U, 0xe1704001U, /* Compare Rd. */

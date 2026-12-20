@@ -2271,6 +2271,23 @@ static void enter_exception(machine *instance, uint32_t mode, uint32_t vector,
                  instruction_address, address, from_mode, mode, vector, link);
 }
 
+/* The matching return for SUBS pc, lr, #imm. The saved status is restored
+   through the bank switch, so the banked registers follow it, and PC takes the
+   target. */
+static void leave_exception(machine *instance, uint32_t saved, uint32_t target,
+                            uint64_t tick, uint32_t instruction_address,
+                            machine_observer_fn observer,
+                            void *observer_context) {
+  uint32_t from_mode = instance->cpsr_control & MACHINE_PSR_MODE;
+  instance->cpsr_flags = saved & MACHINE_CPSR_FLAGS;
+  switch_mode(instance, saved);
+  instance->pc = target;
+  emit_exception(instance, observer, observer_context,
+                 MACHINE_EXCEPTION_RETURN, tick, instruction_address,
+                 UINT32_C(0), from_mode, saved & MACHINE_PSR_MODE, UINT32_C(0),
+                 target);
+}
+
 /* MSR SPSR. A partial write needs an earlier full one. */
 static machine_status write_spsr(machine *instance, uint32_t field,
                                  uint32_t value) {
@@ -2379,6 +2396,24 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     instance->cpsr_flags = saved & MACHINE_CPSR_FLAGS;
     switch_mode(instance, saved);
     instance->pc = next_pc;
+    return MACHINE_STATUS_OK;
+  }
+
+  /* SUBS pc, lr, #imm: the data-abort retry (#8) and the FIQ return (#4). Only
+     the immediate SUB form with Rn=14, Rd=15, S=1. The saved status must have
+     been written for the current mode; every other S-bit PC write, including
+     a shifted MOVS pc, lr, stays refused by the blanket rule below. */
+  if ((word & UINT32_C(0x0ffff000)) == UINT32_C(0x025ef000)) {
+    unsigned slot;
+    uint32_t saved;
+    uint32_t target;
+    if (!saved_status_slot(instance, &slot) || !instance->spsr_written[slot]) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    saved = instance->spsr[slot];
+    target = instance->registers[14] - (word & UINT32_C(0xfff));
+    leave_exception(instance, saved, target, tick, instruction_address,
+                    observer, observer_context);
     return MACHINE_STATUS_OK;
   }
 
