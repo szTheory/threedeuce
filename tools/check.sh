@@ -279,8 +279,7 @@ game_fixture_pin() {
   [ "$game_actual" = "$game_expected" ] ||
     { echo "game fixture digest drifted from the pinned value" >&2; exit 1; }
   if [ "$compare_only" -eq 0 ]; then
-    for site in tools/check-libretro-preview.sh docs/device-witnesses.md \
-      docs/libretro-preview.md; do
+    for site in docs/device-witnesses.md; do
       grep -Fq "$game_expected" "$site" ||
         { echo "game fixture digest missing from $site" >&2; exit 1; }
     done
@@ -329,8 +328,11 @@ second_fixture_pin() {
   [ "$second_actual" = "$second_expected" ] ||
     { echo "second fixture digest drifted from the pinned value" >&2; exit 1; }
   if [ "$second_compare_only" -eq 0 ]; then
-    grep -Fq "$second_expected" docs/device-witnesses.md ||
-      { echo "second fixture digest missing from docs/device-witnesses.md" >&2; exit 1; }
+    for site in tools/check-libretro-preview.sh docs/device-witnesses.md \
+      docs/libretro-preview.md; do
+      grep -Fq "$second_expected" "$site" ||
+        { echo "second fixture digest missing from $site" >&2; exit 1; }
+    done
   fi
   echo "second fixture pin: pass"
 }
@@ -1283,7 +1285,7 @@ deck_helper_control() {
   cp packaging/threedeuce_libretro.info "$deck_pkg/$info_name"
   # A placeholder core: this control never loads it in a frontend.
   printf 'placeholder core; no frontend loads it here\n' > "$deck_pkg/$core_name"
-  "$task_dir/game_witness" --write-fixture "$deck_pkg/$fixture_name"
+  "$task_dir/second_witness" --write-fixture "$deck_pkg/$fixture_name"
   cp docs/libretro-preview.md "$deck_pkg/INSTALL.md"
   cp tools/deck-preview.sh "$deck_pkg/threedeuce-deck.sh"
   cp packaging/es_systems.threedeuce.xml "$deck_pkg/es_systems.threedeuce.xml"
@@ -1591,7 +1593,7 @@ case "$mode" in
     ;;
   --deck-check)
     compile_play
-    compile_game
+    compile_second
     deck_helper_control
     ;;
   --write-play-fixture)
@@ -1724,7 +1726,7 @@ case "$mode" in
     "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
       -fsanitize=address,undefined tests/libretro_preview_abi.c -ldl \
       -o "$task_dir/preview-abi-sanitized"
-    "$task_dir/game_witness" --write-fixture "$task_dir/preview.td3diag"
+    "$task_dir/second_witness" --write-fixture "$task_dir/preview.td3diag"
     ASAN_OPTIONS=halt_on_error=1 \
       UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
       "$task_dir/preview-abi-sanitized" "$task_dir/preview-sanitized.so" \
