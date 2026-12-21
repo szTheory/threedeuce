@@ -53,7 +53,7 @@ worker_build() {
     "$source_root/tests/second_witness.c" -o "$build_dir/second_witness"
   "$build_dir/second_witness" --write-fixture "$build_dir/$fixture_name"
   actual_fixture_sha=$(sha256sum "$build_dir/$fixture_name" | awk '{print $1}')
-  [ "$actual_fixture_sha" = 52e4bd16bbac65a72769075cad8161f2c3f400724f4f0860e3ea095f96ae6461 ] ||
+  [ "$actual_fixture_sha" = 5f8d06a184d49aaa9a2023dc2cc6177a62a57f087b0fe40300bdb8f271a21681 ] ||
     fail "Authored fixture digest mismatch"
 
   cp "$build_dir/$core_name" "$stage_dir/$core_name"
@@ -222,7 +222,7 @@ PY
     "$extract_dir/INSTALL.md" || fail "Header source provenance is missing"
   grep -Fq 'bd3398d29c3763d18617087020ff56b5450a48a63123403a4b674f8e79947acb' \
     "$extract_dir/INSTALL.md" || fail "Header digest provenance is missing"
-  grep -Fq '52e4bd16bbac65a72769075cad8161f2c3f400724f4f0860e3ea095f96ae6461' \
+  grep -Fq '5f8d06a184d49aaa9a2023dc2cc6177a62a57f087b0fe40300bdb8f271a21681' \
     "$extract_dir/INSTALL.md" || fail "Fixture provenance is missing"
   grep -Fq '<core-dir>' "$extract_dir/INSTALL.md" &&
     grep -Fq '<roms-dir>' "$extract_dir/INSTALL.md" &&

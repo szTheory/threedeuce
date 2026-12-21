@@ -80,11 +80,12 @@ For ES-DE, merge the entry's `<system>` block into
 `~/ES-DE/custom_systems/es_systems.xml` after making a backup, and never
 overwrite an EmuDeck-managed file.
 
-On the Deck setup the owner reported, a press of physical Xbox B (RetroPad A
-logical; keyboard X in a desktop preview) is the hold input: hold it to fill the
-meter and release inside the amber window to score, or release outside to lose a
-life. Three misses end the run; hold A after the run ends to restart. View +
-Menu returns to ES-DE.
+RetroPad A is the logical hold input: hold it to fill the meter and release
+inside the amber window to score, or release outside to lose a life. Three
+misses end the run; hold A after the run ends to restart. The earlier Deck
+session used physical Xbox B for RetroPad A; the phase-28 pass did not re-verify
+the physical mapping or the View + Menu return. Use the command-line launch and
+the report template if the entry does not return to ES-DE.
 
 The package is authored-only: it carries no firmware, and the helper unsets
 `THREEDEUCE_PREVIEW_STOCK` on every run. The helper checks only the `.td3diag`
@@ -98,7 +99,7 @@ not exercised by this install.
 | Component | Provenance | License and rights |
 | --- | --- | --- |
 | `libretro.h` used to build the core | RetroArch commit `69a4f0ea1e8aaf442ae4858f2e7f2b31a1776576`; SHA-256 `bd3398d29c3763d18617087020ff56b5450a48a63123403a4b674f8e79947acb` | The upstream header's MIT-style notice below applies to this header only. |
-| `threedeuce-diagnostic.td3diag` | Generated from this repository's original `fixtures/second_image.h` (source-checkout context; neither the fixture header nor the generator script is in this package) by the source checkout's `tools/check.sh --write-second-fixture`; SHA-256 `52e4bd16bbac65a72769075cad8161f2c3f400724f4f0860e3ea095f96ae6461` | Authored Threedeuce hold-and-release timing game; contains no OEM firmware, retail software, or third-party guest assets. |
+| `threedeuce-diagnostic.td3diag` | Generated from this repository's original `fixtures/second_image.h` (source-checkout context; neither the fixture header nor the generator script is in this package) by the source checkout's `tools/check.sh --write-second-fixture`; SHA-256 `5f8d06a184d49aaa9a2023dc2cc6177a62a57f087b0fe40300bdb8f271a21681` | Authored Threedeuce hold-and-release timing game; contains no OEM firmware, retail software, or third-party guest assets. |
 | Core adapter, core info, and install notes | This repository | Threedeuce project source. The package is a local preview artifact, not a public release. |
 
 The diagnostic is an original test program created for Threedeuce. Its known

@@ -310,7 +310,7 @@ game_fixture_pin_control() {
 # it as preview content. The optional expected digest compares only, so the
 # negative control can plant a wrong value without touching the record.
 second_fixture_pin() {
-  second_expected=52e4bd16bbac65a72769075cad8161f2c3f400724f4f0860e3ea095f96ae6461
+  second_expected=5f8d06a184d49aaa9a2023dc2cc6177a62a57f087b0fe40300bdb8f271a21681
   second_compare_only=0
   if [ "$#" -gt 0 ]; then
     second_expected=$1

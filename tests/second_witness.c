@@ -13,7 +13,10 @@
 #define SECOND_CHARGE_ADDR UINT32_C(0x0000110c)
 #define SECOND_WINDOW_ADDR UINT32_C(0x00001110)
 #define SECOND_DIR_ADDR UINT32_C(0x00001114)
-#define SECOND_PREVIOUS_ADDR UINT32_C(0x00001118)
+/* 0x1118 holds the latched pressed state for this field; the guest keeps the
+   previous value in a register for edge detection, so the word is not a
+   "previous pressed" value. */
+#define SECOND_PRESSED_ADDR UINT32_C(0x00001118)
 #define SECOND_RESULT_ADDR UINT32_C(0x0000111c)
 #define SECOND_RESTART_ADDR UINT32_C(0x00001120)
 #define SECOND_RESTART_COUNT_ADDR UINT32_C(0x00001124)
@@ -40,6 +43,7 @@ typedef struct second_observations {
   uint64_t frame_ticks[SECOND_MAX_FRAMES];
   uint32_t marker_row[SECOND_MAX_FRAMES][SECOND_MARKER_COLUMNS];
   uint32_t window_row[SECOND_MAX_FRAMES][SECOND_MARKER_COLUMNS];
+  size_t window_runs[SECOND_MAX_FRAMES];
   uint32_t background[SECOND_MAX_FRAMES];
   uint32_t outside[SECOND_MAX_FRAMES];
   uint32_t score[SECOND_MAX_FRAMES][5][SECOND_SCORE_COLUMNS];
@@ -88,6 +92,25 @@ static void observe_frame(void *context, uint64_t tick, const uint32_t *pixels,
         pixels[(size_t)120 * stride_pixels + (size_t)64 + column];
     observations->window_row[frame_index][column] =
         pixels[(size_t)116 * stride_pixels + (size_t)64 + column];
+  }
+  {
+    /* The window is drawn on row 116. Count its colour runs across the whole
+       row so a wrapped duplicate left of the target is visible here. */
+    size_t x;
+    size_t runs = (size_t)0;
+    int in_run = 0;
+    for (x = (size_t)0; x < (size_t)width; x += (size_t)1) {
+      int is_window =
+          (pixels[(size_t)116 * stride_pixels + x] & UINT32_C(0x00ffffff)) ==
+          (SECOND_WINDOW_COLOUR & UINT32_C(0x00ffffff));
+      if (is_window && !in_run) {
+        runs += (size_t)1;
+        in_run = 1;
+      } else if (!is_window) {
+        in_run = 0;
+      }
+    }
+    observations->window_runs[frame_index] = runs;
   }
   observations->background[frame_index] = pixels[(size_t)0];
   observations->outside[frame_index] =
@@ -202,7 +225,8 @@ static int same_observations(const second_observations *left,
   for (index = (size_t)0; index < left->frames; index += (size_t)1) {
     if (left->frame_ticks[index] != right->frame_ticks[index] ||
         left->background[index] != right->background[index] ||
-        left->outside[index] != right->outside[index]) {
+        left->outside[index] != right->outside[index] ||
+        left->window_runs[index] != right->window_runs[index]) {
       return 0;
     }
     for (column = (size_t)0; column < SECOND_MARKER_COLUMNS;
@@ -256,12 +280,28 @@ static machine *new_second_machine(const uint8_t *image) {
 
 static uint32_t marker_at(const second_observations *observations,
                           size_t frame, uint32_t charge) {
-  return observations->marker_row[frame][(size_t)6 * charge + (size_t)2];
+  size_t column;
+  if (frame >= observations->frames || charge > SECOND_CHARGE_MAX) {
+    return UINT32_C(0xffffffff);
+  }
+  column = (size_t)6 * charge + (size_t)2;
+  if (column >= SECOND_MARKER_COLUMNS) {
+    return UINT32_C(0xffffffff);
+  }
+  return observations->marker_row[frame][column];
 }
 
 static uint32_t window_at(const second_observations *observations,
                           size_t frame, uint32_t window) {
-  return observations->window_row[frame][(size_t)6 * window + (size_t)2];
+  size_t column;
+  if (frame >= observations->frames || window > SECOND_WINDOW_MAX) {
+    return UINT32_C(0xffffffff);
+  }
+  column = (size_t)6 * window + (size_t)2;
+  if (column >= SECOND_MARKER_COLUMNS) {
+    return UINT32_C(0xffffffff);
+  }
+  return observations->window_row[frame][column];
 }
 
 static int silent_before(const second_observations *observations,
@@ -433,7 +473,9 @@ static int hold_until_release(machine *instance, uint64_t press,
   return advance_to(instance, field_tick(release + UINT64_C(1)), &seen);
 }
 
-/* Three misses with the documented pacing leave the run over at field 46. */
+/* Three misses with the documented pacing leave the run over at field 46: the
+   third miss result begins at field 34 and lasts SECOND_RESULT_TOGGLES field
+   latches. */
 static int reach_run_over(machine *instance) {
   if (!advance_to(instance, field_tick(1), &seen)) {
     return 0;
@@ -462,7 +504,8 @@ static int reach_run_over(machine *instance) {
   }
   if (machine_set_logical_a(instance, 0) != MACHINE_STATUS_OK ||
       !advance_to(instance, field_tick(33), &seen) ||
-      !advance_to(instance, field_tick(46), &seen)) {
+      !advance_to(instance,
+                  field_tick(UINT64_C(34) + SECOND_RESULT_TOGGLES), &seen)) {
     return 0;
   }
   return 1;
@@ -501,6 +544,10 @@ static void test_first_frame(void) {
           "first frame marker at charge 0 is the marker colour");
   REQUIRE(window_at(&seen, 0, SECOND_WINDOW_START) == SECOND_WINDOW_COLOUR,
           "first frame window at position 16 is the window colour");
+  REQUIRE(seen.window_runs[0] == (size_t)1,
+          "first frame shows exactly one amber window run");
+  REQUIRE(seen.marker_row[0][6] == SECOND_TRACK_COLOUR,
+          "first frame shows the dim track beside the marker");
   REQUIRE(seen.background[0] == BLACK, "first frame background is black");
   REQUIRE(seen.outside[0] == BLACK, "first frame outside the meter is black");
   REQUIRE(seen.score[0][4][12] == WHITE && seen.score[0][4][13] == WHITE &&
@@ -558,7 +605,7 @@ static void test_charge(void) {
   REQUIRE(advance_to(instance, field_tick(1), &seen), "charge: first field");
   REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
           "charge: press is pending before the frame-2 latch");
-  for (frame = UINT64_C(2); frame <= UINT64_C(13); frame += UINT64_C(1)) {
+  for (frame = UINT64_C(2); frame <= UINT64_C(34); frame += UINT64_C(1)) {
     uint32_t charge;
     uint32_t expected = frame >= UINT64_C(3)
                             ? (uint32_t)(frame - UINT64_C(3))
@@ -574,6 +621,25 @@ static void test_charge(void) {
                       read_value(instance, SECOND_WINDOW_ADDR)) ==
                 SECOND_WINDOW_COLOUR,
             "the window is observable at every position");
+    REQUIRE(seen.window_runs[(size_t)(frame - UINT64_C(1))] == (size_t)1,
+            "the frame shows exactly one amber window run");
+  }
+  /* Field 34 reaches the documented maximum; further latches hold it there. */
+  REQUIRE(read_word(instance, SECOND_CHARGE_ADDR, SECOND_CHARGE_MAX),
+          "charge: the charge reaches the documented maximum");
+  REQUIRE(marker_at(&seen, (size_t)33, SECOND_CHARGE_MAX) ==
+              SECOND_MARKER_COLOUR,
+          "the marker is observable at the maximum charge");
+  for (frame = UINT64_C(35); frame <= UINT64_C(36); frame += UINT64_C(1)) {
+    REQUIRE(advance_to(instance, field_tick(frame), &seen),
+            "charge: hold past the maximum");
+    REQUIRE(read_word(instance, SECOND_CHARGE_ADDR, SECOND_CHARGE_MAX),
+            "charge: further latches keep the charge at the maximum");
+    REQUIRE(marker_at(&seen, (size_t)(frame - UINT64_C(1)),
+                      SECOND_CHARGE_MAX) == SECOND_MARKER_COLOUR,
+            "the marker stays visible at the maximum charge");
+    REQUIRE(seen.window_runs[(size_t)(frame - UINT64_C(1))] == (size_t)1,
+            "the frame shows exactly one amber window run");
   }
   REQUIRE(read_word(instance, SECOND_STATE_ADDR, SECOND_STATE_CHARGING),
           "charge: state is CHARGING while A is held");
@@ -654,6 +720,8 @@ static void test_window_motion(void) {
     REQUIRE(window_at(&seen, (size_t)(frame - UINT64_C(1)), window) ==
                 SECOND_WINDOW_COLOUR,
             "the window is observable at every position");
+    REQUIRE(seen.window_runs[(size_t)(frame - UINT64_C(1))] == (size_t)1,
+            "the frame shows exactly one amber window run");
     if (previous == SECOND_WINDOW_MAX) {
       REQUIRE(direction == UINT32_C(0xffffffff),
               "window direction reverses at 29");
@@ -698,6 +766,9 @@ static void test_release_hit(void) {
   window = read_value(instance, SECOND_WINDOW_ADDR);
   REQUIRE(charge == UINT32_C(20) && window == UINT32_C(20),
           "hit: the release lands on the low edge of the band");
+  REQUIRE(charge >= window &&
+              charge <= window + SECOND_WINDOW_WIDTH - UINT32_C(1),
+          "hit: the release lands inside the documented band width");
   REQUIRE(marker_at(&seen, (size_t)22, charge) == SECOND_HIT_COLOUR,
           "hit: the marker shows the hit colour at the release position");
   REQUIRE(window_at(&seen, (size_t)22, window) == SECOND_WINDOW_COLOUR,
@@ -845,10 +916,11 @@ static void test_restart(void) {
           "restart: 29 consecutive pressed latches");
   REQUIRE(read_word(instance, SECOND_RESTART_COUNT_ADDR, UINT32_C(0)),
           "restart: 29 latches do not restart");
-  REQUIRE(read_word(instance, SECOND_RESTART_ADDR, UINT32_C(29)),
-          "restart: the restart counter reaches 29");
+  REQUIRE(read_word(instance, SECOND_RESTART_ADDR,
+                    SECOND_RESTART_LATCHES - UINT32_C(1)),
+          "restart: one latch short of the threshold does not restart");
   REQUIRE(advance_to(instance, field_tick(77), &seen),
-          "restart: the 30th consecutive pressed latch");
+          "restart: the final consecutive pressed latch");
   REQUIRE(read_word(instance, SECOND_RESTART_COUNT_ADDR, UINT32_C(1)),
           "restart: the 30th latch restarts");
   REQUIRE(read_word(instance, SECOND_STATE_ADDR, SECOND_STATE_READY),
@@ -978,7 +1050,7 @@ static void test_determinism(void) {
       SECOND_STATE_ADDR,         SECOND_SCORE_ADDR,
       SECOND_LIVES_ADDR,         SECOND_CHARGE_ADDR,
       SECOND_WINDOW_ADDR,        SECOND_DIR_ADDR,
-      SECOND_PREVIOUS_ADDR,      SECOND_RESULT_ADDR,
+      SECOND_PRESSED_ADDR,       SECOND_RESULT_ADDR,
       SECOND_RESTART_ADDR,       SECOND_RESTART_COUNT_ADDR,
       SECOND_CUE_COUNT_ADDR,     SECOND_CUE_KIND_ADDR};
   size_t index;
@@ -1078,6 +1150,34 @@ static void test_digit_states(void) {
             "digit: the seeded lives render exactly");
     machine_destroy(instance);
   }
+  (void)free(image);
+}
+
+/* A seeded score at the documented maximum stays there after a scoring hit,
+   so the guest's score clamp is exercised without a long hit-only run. */
+static void test_score_cap(void) {
+  uint8_t *image = (uint8_t *)malloc(SECOND_IMAGE_SIZE);
+  machine *instance;
+  if (image == NULL) {
+    REQUIRE(0, "score cap fixture allocation");
+    return;
+  }
+  second_image_build_seeded(image, SECOND_IMAGE_SIZE, SECOND_SCORE_MAX,
+                            SECOND_LIVES_START);
+  instance = new_second_machine(image);
+  if (instance == NULL) {
+    REQUIRE(0, "score cap machine admission");
+    (void)free(image);
+    return;
+  }
+  (void)memset(&seen, 0, sizeof(seen));
+  REQUIRE(hold_until_release(instance, UINT64_C(2), UINT64_C(22)),
+          "score cap: hold and release inside the band");
+  REQUIRE(read_word(instance, SECOND_STATE_ADDR, SECOND_STATE_HIT),
+          "score cap: the release scores");
+  REQUIRE(read_word(instance, SECOND_SCORE_ADDR, SECOND_SCORE_MAX),
+          "score cap: a hit at the maximum leaves the score capped");
+  machine_destroy(instance);
   (void)free(image);
 }
 
@@ -1227,6 +1327,29 @@ static void test_mutations(void) {
     REQUIRE(0, "no marker machine admission");
   }
 
+  /* 9. No charge cap: the charge drifts past its documented maximum, and the
+     witness refuses the out-of-range marker sample instead of reading past
+     the row. */
+  instance = mutated_machine(image, SECOND_MUT_CAP_OFFSET,
+                             SECOND_MUT_CAP_VALUE);
+  if (instance != NULL) {
+    uint32_t charge;
+    (void)memset(&seen, 0, sizeof(seen));
+    REQUIRE(advance_to(instance, field_tick(1), &seen), "no cap: first field");
+    REQUIRE(machine_set_logical_a(instance, 1) == MACHINE_STATUS_OK,
+            "no cap: press is pending");
+    REQUIRE(advance_to(instance, field_tick(35), &seen),
+            "no cap: hold past the documented maximum");
+    charge = read_value(instance, SECOND_CHARGE_ADDR);
+    REQUIRE(charge == SECOND_CHARGE_MAX + UINT32_C(1),
+            "no cap: the charge drifts past its maximum");
+    REQUIRE(marker_at(&seen, (size_t)34, charge) == UINT32_C(0xffffffff),
+            "no cap: the out-of-range marker sample is refused");
+    machine_destroy(instance);
+  } else {
+    REQUIRE(0, "no cap machine admission");
+  }
+
   (void)free(image);
 }
 
@@ -1269,6 +1392,7 @@ static void run_quick(void) {
 static void run_full(void) {
   run_quick();
   test_digit_states();
+  test_score_cap();
 }
 
 int main(int argc, char **argv) {

@@ -570,8 +570,10 @@ static const second_fixture_word second_image_words[] = {
     {(size_t)0x850, UINT32_C(0xe5812500)},
     {(size_t)0x854, UINT32_C(0xe5812a00)},
     {(size_t)0x858, UINT32_C(0xe5812f00)},
-    {(size_t)0x85c, UINT32_C(0xe5812400)},
-    {(size_t)0x860, UINT32_C(0xe5812900)},
+    /* NOP the two wrapped stores (STR r2,[r1,#0x400] and STR r2,[r1,#0x900])
+       that wrote a duplicate amber bar 64 pixels left of the target window. */
+    {(size_t)0x85c, UINT32_C(0xe1a00000)},
+    {(size_t)0x860, UINT32_C(0xe1a00000)},
     {(size_t)0x864, UINT32_C(0xe2811004)},
     {(size_t)0x868, UINT32_C(0xe25ee001)},
     {(size_t)0x86c, UINT32_C(0x1afffff6)},
@@ -770,6 +772,8 @@ static const second_fixture_word second_image_words[] = {
 #define SECOND_MUT_MISS_CUE_VALUE UINT32_C(0xe3a00000)
 #define SECOND_MUT_MARKER_OFFSET ((size_t)0x21c)
 #define SECOND_MUT_MARKER_VALUE UINT32_C(0xe1a00000)
+#define SECOND_MUT_CAP_OFFSET ((size_t)0x1b8)
+#define SECOND_MUT_CAP_VALUE UINT32_C(0xe1a00000)
 
 static void second_image_build_core(uint8_t *out_bytes, size_t capacity) {
   size_t index;

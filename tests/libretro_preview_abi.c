@@ -87,6 +87,7 @@ typedef struct observations {
   size_t marker_x[MAX_FRAMES];
   uint32_t marker_colour[MAX_FRAMES];
   size_t window_x[MAX_FRAMES];
+  size_t window_runs[MAX_FRAMES];
   uint32_t background[MAX_FRAMES];
   uint32_t outside[MAX_FRAMES];
   uint32_t score[MAX_FRAMES][SCORE_ROWS][SCORE_COLUMNS];
@@ -234,25 +235,28 @@ static void RETRO_CALLCONV video_refresh(const void *data, unsigned width,
       }
     }
     seen.window_x[frame_index] = (size_t)0;
-    for (x = WINDOW_FIRST_X; x <= WINDOW_LAST_X; x += (size_t)1) {
-      /* The guest's window draw also writes a wrapped artifact 64 pixels to
-         the left. The documented window starts at 64 + 6 * window, so take
-         the first run start on that lattice and ignore the artifact. */
-      if ((x - WINDOW_FIRST_X) % (size_t)6 != (size_t)0) {
-        continue;
+    seen.window_runs[frame_index] = (size_t)0;
+    {
+      /* The window is drawn on row 116. Count its colour runs across the whole
+         row so a wrapped duplicate left of the target cannot hide; the run
+         start is recorded only when the frame shows exactly one. */
+      size_t run_start = (size_t)0;
+      int in_run = 0;
+      for (x = (size_t)0; x < (size_t)EXPECTED_FRAME_WIDTH; x += (size_t)1) {
+        int is_window =
+            (pixels[(size_t)116 * stride + x] & UINT32_C(0x00ffffff)) ==
+            (SECOND_WINDOW_COLOUR & UINT32_C(0x00ffffff));
+        if (is_window && !in_run) {
+          run_start = x;
+          seen.window_runs[frame_index] += (size_t)1;
+          in_run = 1;
+        } else if (!is_window) {
+          in_run = 0;
+        }
       }
-      if ((pixels[(size_t)116 * stride + x] & UINT32_C(0x00ffffff)) !=
-          (SECOND_WINDOW_COLOUR & UINT32_C(0x00ffffff))) {
-        continue;
+      if (seen.window_runs[frame_index] == (size_t)1) {
+        seen.window_x[frame_index] = run_start;
       }
-      if (x > WINDOW_FIRST_X &&
-          (pixels[(size_t)116 * stride + x - (size_t)1] &
-           UINT32_C(0x00ffffff)) ==
-              (SECOND_WINDOW_COLOUR & UINT32_C(0x00ffffff))) {
-        continue;
-      }
-      seen.window_x[frame_index] = x;
-      break;
     }
     seen.background[frame_index] =
         pixels[(size_t)0] & UINT32_C(0x00ffffff);
@@ -632,6 +636,10 @@ static void check_second_admission(const char *fixture_path) {
           "guest-derived startup marker logged after pixel verification");
   REQUIRE(strstr(captured_logs, fixture_path) == NULL,
           "core startup and refusal logs omit host paths");
+  for (index = (size_t)0; index < seen.frames; index += (size_t)1) {
+    REQUIRE(seen.window_runs[index] == (size_t)1,
+            "each admission frame shows exactly one amber window run");
+  }
   api.unload_game();
 }
 
@@ -657,6 +665,10 @@ static void run_second_fields(size_t fields) {
           "port-zero A sampled once per run");
   REQUIRE(seen.read_before_poll == 0U, "input poll precedes input read");
   REQUIRE(seen.wrong_input_query == 0U, "only port-zero RetroPad A queried");
+  for (index = base; index < seen.frames; index += (size_t)1) {
+    REQUIRE(seen.window_runs[index] == (size_t)1,
+            "each frame shows exactly one amber window run");
+  }
 }
 
 static int marker_colour_is(size_t frame_number, uint32_t expected) {

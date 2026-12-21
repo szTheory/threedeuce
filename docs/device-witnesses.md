@@ -18,7 +18,7 @@ tools/check.sh --write-second-fixture /tmp/threedeuce-second.bin
 tools/check.sh --write-sector-fixture /tmp/threedeuce-sector.bin
 ```
 
-The default gate runs strict C11 builds, boot/play/game/second/sector witnesses, trace smoke, static analysis, AddressSanitizer, UndefinedBehaviorSanitizer, and public-tree checks. The boot, play, game and sector fixtures are raw 524288-byte source-generated images; the stock stand-in is a separate 1 MiB extent written only by `--write-stock-fixture` for the deck and try stock controls; exports are disposable.
+The default gate runs strict C11 builds, boot/play/game/second/sector witnesses, trace smoke, static analysis, AddressSanitizer, UndefinedBehaviorSanitizer, and public-tree checks. The boot, play, game, second and sector fixtures are raw 524288-byte source-generated images; the stock stand-in is a separate 1 MiB extent written only by `--write-stock-fixture` for the deck and try stock controls; exports are disposable.
 
 ## Interactive guest
 
@@ -27,7 +27,7 @@ The default gate runs strict C11 builds, boot/play/game/second/sector witnesses,
 | Fixture | Size | SHA-256 |
 | --- | ---: | --- |
 | Game guest | 524288 bytes | `2ec3ec563690fbacf934e10efb44a501571011262077d35111fefd68c4a679d2` |
-| Second guest | 524288 bytes | `52e4bd16bbac65a72769075cad8161f2c3f400724f4f0860e3ea095f96ae6461` |
+| Second guest | 524288 bytes | `5f8d06a184d49aaa9a2023dc2cc6177a62a57f087b0fe40300bdb8f271a21681` |
 | Interactive guest | 524288 bytes | `8ced648b2c86cabd4af36274044173815cf0843514684ad4cbeaf08a0ac35ca9` |
 | Sector guest | 524288 bytes | `ef87bce0aa2700cc26d1099ab2305aea59d1fd5df853d751cb393a6228137843` |
 
@@ -61,9 +61,9 @@ Holding A for 30 consecutive field latches while the marker is idle restarts the
 
 The guest has five states: READY, CHARGING, HIT, MISS and RUN_OVER. Holding A charges the meter by one per field latch up to 31; the window moves one position per field latch and bounces at 0 and 29. A release inside the band, both edges included, is a hit: the score increments, lives are unchanged and a 4000-pair rising cue plays. A release outside the band is a miss: lives decrement and a 4000-pair falling cue plays. The third miss ends the run. Holding A for 30 consecutive field latches in RUN_OVER restarts with score 0, lives 3, charge 0 and window 16; a hold begun in any other state does not count.
 
-The state words are `0x00001100` state, `0x00001104` score, `0x00001108` lives, `0x0000110c` charge, `0x00001110` window, `0x00001114` direction, `0x00001118` previous pressed, `0x0000111c` result counter, `0x00001120` restart counter, `0x00001124` restart count, `0x00001128` cue count, `0x0000112c` cue phase and `0x00001130` cue kind. The marker is sampled at `(64 + 6 * charge + 2, 120)` and the window at `(64 + 6 * window + 2, 116)`.
+The state words are `0x00001100` state, `0x00001104` score, `0x00001108` lives, `0x0000110c` charge, `0x00001110` window, `0x00001114` direction, `0x00001118` latched pressed state (the previous value is used for edge detection), `0x0000111c` result counter, `0x00001120` restart counter, `0x00001124` restart count, `0x00001128` cue count, `0x0000112c` cue phase and `0x00001130` cue kind. The marker is sampled at `(64 + 6 * charge + 2, 120)` and the window at `(64 + 6 * window + 2, 116)`.
 
-`tools/check.sh --second-quick` replays a fixed input sequence on one machine advanced to each field boundary and on a second advanced in split budgets; the marker and window pixels, the score and lives fields, the inspected words and the PCM must match exactly at every checkpoint. The quick lane runs the first-frame, charge, no-press, window, hit, edge, miss, run-over, restart, determinism and mutation controls. The full run adds the seeded score and lives digit states. Eight one-word `put_word` mutations each remove one condition and produce their documented wrong outcome: no charge increment, no window motion, no hit comparison, no miss branch, no lives decrement, no restart threshold, no miss cue and no marker colour.
+`tools/check.sh --second-quick` replays a fixed input sequence on one machine advanced to each field boundary and on a second advanced in split budgets; the marker and window pixels, the score and lives fields, the inspected words and the PCM must match exactly at every checkpoint. The quick lane runs the first-frame, charge, no-press, window, hit, edge, miss, run-over, restart, restart-requires-run-over, held-charge, determinism and mutation controls. The full run adds the seeded score and lives digit states and the score cap. Nine one-word `put_word` mutations each remove one condition and produce their documented wrong outcome: no charge increment, no window motion, no hit comparison, no miss branch, no lives decrement, no restart threshold, no miss cue, no marker colour and no charge cap.
 
 The second fixture is the admitted preview content: the macOS preview and the packaged core admit exactly these 524288 bytes and refuse a short or one-byte-changed image. The adapter proves `check_second_charge`, `check_second_hit`, `check_second_miss`, `check_second_lives_run_over`, `check_second_restart`, `check_second_reset` and `check_second_replacement_preserved` through the video, audio and log seams only. The game fixture and its witness remain test-only. The host gate re-exports the fixture and checks the second digest against this record, the Linux qualifier and the shipped install note.
 
