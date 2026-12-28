@@ -217,18 +217,18 @@ static void test_poll_access_width(void) {
     return;
   }
   sector_image_build(image, SECTOR_IMAGE_SIZE);
-  /* Immediately after arming DMA, compare the full status word with its
-     low and high byte lanes. After completion, compare the word and low
-     byte again. This leaves the supported ROM fixture unchanged. */
+  /* Immediately after arming DMA, store enables and compare the full poll
+     word with its low and high byte lanes. Completion is read through
+     machine_sector_status(), not the poll word, which now carries the
+     public-header bit model. This leaves the supported ROM fixture
+     unchanged. */
   put_word(image, (size_t)0x09c, UINT32_C(0xe59f8050)); /* ldr r8,[pc,#80] */
-  put_word(image, (size_t)0x0a0, UINT32_C(0xe598a000)); /* ldr r10,[r8] */
-  put_word(image, (size_t)0x0a4, UINT32_C(0xe5d8b003)); /* ldrb r11,[r8,#3] */
-  put_word(image, (size_t)0x0a8, UINT32_C(0xe5d8c000)); /* ldrb r12,[r8] */
-  put_word(image, (size_t)0x0ac, UINT32_C(0xe5980000)); /* ldr r0,[r8] */
-  put_word(image, (size_t)0x0b0, UINT32_C(0xe3500004)); /* cmp r0,#4 */
-  put_word(image, (size_t)0x0b4, UINT32_C(0x1afffffc)); /* bne 0xac */
-  put_word(image, (size_t)0x0b8, UINT32_C(0xe5d81003)); /* ldrb r1,[r8,#3] */
-  put_word(image, (size_t)0x0bc, UINT32_C(0xeafffffe)); /* branch to itself */
+  put_word(image, (size_t)0x0a0, UINT32_C(0xe3a0000f)); /* mov r0,#0x0f */
+  put_word(image, (size_t)0x0a4, UINT32_C(0xe5880000)); /* str r0,[r8] */
+  put_word(image, (size_t)0x0a8, UINT32_C(0xe598a000)); /* ldr r10,[r8] */
+  put_word(image, (size_t)0x0ac, UINT32_C(0xe5d8b003)); /* ldrb r11,[r8,#3] */
+  put_word(image, (size_t)0x0b0, UINT32_C(0xe5d8c000)); /* ldrb r12,[r8] */
+  put_word(image, (size_t)0x0b4, UINT32_C(0xeafffffe)); /* branch to itself */
   put_word(image, (size_t)0x0f4, UINT32_C(0x03400540));
   instance = new_sector_machine(image, &provider);
   free(image);
@@ -240,17 +240,16 @@ static void test_poll_access_width(void) {
               MACHINE_STATUS_BUDGET && provider.calls == (size_t)1,
           "poll-width replay reaches a single completed transfer");
   REQUIRE(machine_read_register(instance, 10U, &actual) == MACHINE_STATUS_OK &&
-              actual == UINT32_C(3),
-          "in-flight word uses the modeled busy value");
+              actual == UINT32_C(0x0f),
+          "the stored low-nibble enables read back zero-extended");
   REQUIRE(machine_read_register(instance, 11U, &actual) == MACHINE_STATUS_OK &&
-              actual == UINT32_C(3),
-          "in-flight low byte agrees with the status word");
+              actual == UINT32_C(0x0f),
+          "the least-significant byte lane carries the enables");
   REQUIRE(machine_read_register(instance, 12U, &actual) == MACHINE_STATUS_OK &&
               actual == UINT32_C(0),
-          "big-endian high byte is zero");
-  REQUIRE(machine_read_register(instance, 1U, &actual) == MACHINE_STATUS_OK &&
-              actual == UINT32_C(4),
-          "completed low byte agrees with the completion word");
+          "the most-significant byte lane is zero");
+  REQUIRE(machine_sector_status(instance) == MACHINE_SECTOR_COMPLETE,
+          "the sector result is read through machine_sector_status");
   machine_destroy(instance);
 }
 

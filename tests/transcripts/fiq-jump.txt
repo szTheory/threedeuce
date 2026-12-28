@@ -1,0 +1,4 @@
+admission ok
+first-fetch tick=0 address=00000000 bus=ok
+first-stop reason=unsupported stage=decode tick=1 address=0000001c
+guest-work attempted=2

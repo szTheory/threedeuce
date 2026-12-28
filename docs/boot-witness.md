@@ -170,7 +170,8 @@ Other supported forms:
   and user mode has none. Cold reset and a load zero the banks, which is a
   modelling choice.
 - A control write that selects another mode switches banks. The I and F bits
-  are stored and read back. No interrupt is delivered.
+  are stored and read back. FIQ delivery for CLIO pending bits 2 and 29 is
+  modelled; no IRQ is delivered.
 - In user mode an `MSR CPSR` changes the flags only. The control byte is
   ignored, even when it names an unmodelled mode. A write of both fields still
   refuses reserved bits.
@@ -367,9 +368,14 @@ The model has these open limits:
   operator task or the RAM driver works or that any device matches a board.
 - The store that triggers the remap is discarded.
 - Byte swap, `STM` with the S bit (the user-bank store) and the refused S-bit forms
-  of `LDM` stop at decode. Software interrupt is the only exception modelled:
-  data abort and FIQ are not entered, a failed access stops the machine, and no
-  hardware interrupt is delivered.
+  of `LDM` stop at decode. Software interrupt and a recoverable data abort are
+  modelled: a poll read of a selected absent expansion unit enters ABT at vector
+  `0x10` and returns through `SUBS pc, lr, #8`; FIQ delivery for CLIO pending
+  bits 2 and 29 enters FIQ at `0x1c` when unmasked in mask bank 0 and CPSR F is
+  clear. Every
+  other failed access stops the machine and no IRQ is delivered.
+  The exception entry and return evidence is recorded in
+  [the exception witness](exception-witness.md).
 
 Other instruction encodings, unaligned
 data accesses, unsupported or unbacked addresses, and unsupported device
@@ -393,7 +399,7 @@ load does, so a branch to `0x0340c000` runs two zero words and stops at
 | Address | Register | Accepted write | Read | Reset |
 | --- | --- | --- | --- | --- |
 | `0x03300008` | MADAM control | bits 13, 14 and 16 | stored | 0 |
-| `0x03300020` | MADAM abort bits | 0 | 0 | 0 |
+| `0x03300020` | MADAM abort bits | 0 clears the latch; any nonzero is refused | the latched bits | 0 |
 | `0x03300218` / `0x0330021c` | MADAM fence 0, left / right | any | stored | 0 |
 | `0x03300238` / `0x0330023c` | MADAM fence 1, left / right | any | stored | 0 |
 | `0x03400000` | CLIO revision | none | `0x02020000` | fixed |
@@ -407,7 +413,7 @@ load does, so a branch to `0x0340c000` runs two zero words and stops at
 | `0x03400220` | Timer slack | bits 9:0 | stored | 0 |
 | `0x03400408` | CLIO expansion bus type (timing fields) | any word | no effect | none |
 | `0x03400400` | XBus control | none | `0x00000080` on a word read; byte reads refused | fixed |
-| `0x03400540` | XBus poll | any word, no effect, counted inert | the sector result | 0 |
+| `0x03400540` | XBus poll | a word stores its low-nibble enables and is no longer counted inert | the public-header bit model: the stored enables plus STAT_VALID while the response has bytes, a word read zero-extends the byte | 0 |
 | `0x03400580` to `0x034005bf` | XBus command aperture | word and byte stores append one command byte; seven parse and an eighth is rejected with bus ok | none | none |
 | `0x0340c000` | FMV card ID word | none | 0 | fixed |
 | `0x0340c004` | FMV card Uncle word | 0 | 0 | 0 |
@@ -416,13 +422,15 @@ A write to a set address turns on the bits that are one in the value. A write
 to a clear address turns them off. The CLIO pending word at `0x03400040` and
 its clear at `0x03400044` behave as before.
 
-**No interrupt is delivered, timers do not count and nothing is protected.**
-The masks, timer words, fence enable and fence words are only stored. Real hardware would
+**No IRQ is delivered, timers do not count and nothing is protected.** FIQ
+delivery for CLIO pending bits 2 and 29 is modelled: a set bit in mask bank 0
+unmasks its source and a clear CPSR F lets it deliver. Mask bank 1, the timer
+words, the fence enable and the fence words are only stored. Real hardware would
 probably take vertical interrupts during this part of the boot.
 
 The machine counts the word writes it accepts and drops: those to
-`0x03400408`, the poll word at `0x03400540` and the four encoder offsets above.
-The count does not
+`0x03400408` and the four encoder offsets above. A poll-word store now stores
+its low-nibble enables and is no longer counted. The count does not
 identify the register: one encoder store followed by a refused neighbour of
 `0x03400408` counts one, as one timing word store does. It counts reads and
 refused writes never. The horizontal delay and the MADAM revision strobe stay
@@ -450,7 +458,10 @@ These are assumptions that no board measurement supports:
 - `0x0340c000` reads zero: no expansion card fitted; no board measured; whether
   real hardware aborts or returns another value is not known.
 - `0x0340c004` reads zero. Whether real hardware aborts there is not known.
-- `0x03300020` needs zero writes only. Its write behavior is not known.
+- `0x03300020` latches bit 2 when a poll read of a selected absent unit enters
+  the data abort. A zero write clears the latch and a nonzero write is refused.
+  The bit value and the zero-write clear convention are assumptions; whether
+  real hardware aborts or clears another way is not known.
 - The field widths of CSysBits, the vertical interrupt line, the timer words
   and the slack word. An over-wide value is refused where an emulator
   truncates it.
@@ -543,9 +554,14 @@ use this bounded procedure:
    the first expansion bus access (`expansion-access`), the first expansion
    control read (`expansion-control`), the first command write after a select
    (`expansion-command`), the first poll read after a command
-   (`expansion-status`), the inert access count, the raised interrupt sources,
+   (`expansion-status`), the authored identify (`xbus-identify`), the first
+   status-valid poll read (`xbus-status-valid`), the first status response read
+   (`xbus-status-read`), the first data-abort entry (`data-abort-entry`) and
+   the first data-abort return (`data-abort-return`), the inert access count,
+   the raised interrupt sources,
    the memory configuration value after a DRAM entry, guest-work and first-stop
-   fields; it
+   fields; the expansion-bus and exception lines carry no firmware-derived
+   command or status bytes and no saved link; it
    omits the local path and other registers. Lines that start with `private-`
    carry what comes from the image or describes it: a refused write value,
    branch edges, returns from supervisor to user mode and one refused
@@ -633,18 +649,25 @@ was, that it was well formed, or that the device acted on it.
 
 An `expansion-status` line reports the first poll-window read after the command
 write, with its tick, address and `bus` status, and a `value` field only when
-the bus answered. The value is the modeled sector result, so the line records
-what the model returned, not what a drive would have returned. The authored
-sector guest polls the CLIO pending word at `0x03400040`, not the XBus poll word,
-so its media and no-media transcripts carry `expansion-command` but not
-`expansion-status`; the authored word-path guest is the positive for both.
+the bus answered. The value is the modeled poll byte: the stored low-nibble
+enables plus STAT_VALID while the identify response has bytes. It is not the
+sector result, which stays internal to `machine_sector_status()`. The line
+records what the model returned, not what a drive would have returned. The
+authored sector guest polls the CLIO pending word at `0x03400040`, not the XBus
+poll word, so its media and no-media transcripts carry `expansion-command` but
+not `expansion-status`; the authored word-path guest is the positive for both.
 
 An `inert-accesses` line is printed only when the count described above is
 above zero.
 
 An `interrupt-raised` line shows every pending bit the machine has raised
 since reset, as eight hex digits, and prints only when one is nonzero. Raised
-is not delivered: no interrupt entry exists in the machine. Only the gate can
+is not delivered: the line reports the sticky raised latch, not that the guest
+took an interrupt. A raised bit is separate from pending (the `0x03400040`
+level, cleared by a `0x03400044` write) and from delivered (an actual interrupt
+entry). Identify raises bit 2; Phase 27 delivers bits 2 and 29 as FIQ when
+unmasked in mask bank 0 and F is clear. The data
+abort is an exception entry, not an interrupt delivery. Only the gate can
 reach a nonzero value with an authored guest, because the authored sector
 provider exists under `TRACE_AUTHORED_MEDIA`, which only `tools/check.sh`
 defines. `tools/trace-stock.sh` never defines it, and the gate runs the stock
@@ -709,8 +732,10 @@ show that the operator task works.
 
 A `swi-vector` line reports the first successful supervisor-mode DRAM fetch of
 `0x00000008` after `operator-code`. It relies on software interrupt being the
-only exception the model enters: after a user-mode fetch, nothing else leads to
-supervisor mode. A `swi-return` line reports the first successful user-mode DRAM
+only exception that enters at this vector: a data abort enters ABT at `0x10`
+and a FIQ enters FIQ at `0x1c`, so neither prints this line. After
+a user-mode fetch, nothing else leads to supervisor mode at `0x08`. A
+`swi-return` line reports the first successful user-mode DRAM
 fetch of `0x00020a30` after `swi-vector`. That address comes from static
 reading. Each line prints at most once, and a fetch that misses a condition
 does not use up the line. They report fetches only: they do not show that the
@@ -734,6 +759,64 @@ faulting attempt. For budget exhaustion, the stop tick and attempted count are
 both 10000000 because all 10000000 instructions completed. Neither value is host
 elapsed time or a nominal clock count. Authored trace evidence does not stand
 in for a supplied-firmware result.
+
+### Supplied-firmware stop record (Phase 26)
+
+The model changed: a same-unit re-select now retains the queued identify response
+and its read cursor in both select paths, so the documented identify poll can see
+status-valid. A different-unit select still drops the response. This is model
+wording, not a measured value.
+
+Two cold runs at one committed revision, with the model frozen before the first
+run, agreed byte-for-byte on their private traces. Both exited zero and both
+name the same revision. The canonical gate printed `canonical gate: pass` at
+that revision before the first run.
+
+The next stop past the status read is a guest stop: both runs stopped at the
+same data write to an unmapped address in the data-write stage. The stop is not
+the 10,000,000 guest-work cap and not a model defect; the cap is unchanged. The
+stop address is not one of the public expansion windows, so it is not named
+here. The first-stop tick, the guest-work count and the exact stop address stay
+in the ignored owner-only run directory, and the image is never named or hashed
+here.
+
+This is a stop-class observation, not model validation. It rests on the labelled
+assumptions recorded for the phase: the public-header poll and status bit model,
+the absent-unit trigger, the fitted unit map, the authored identify response, the
+read-cursor shape, the same-unit retention and the two-level enable path, with
+the bit and command layout facts from the public 1994 Portfolio OS header. The
+claim does not include identify proper, status bytes, a drive, a disc read or a
+region, and it is not a player-visible change.
+
+### FIQ delivery record (Phase 27)
+
+There is no player-visible change. The claim is authored-only FIQ delivery for
+CLIO pending bit 2 (expansion bus) and bit 29 (expansion DMA) when the source is
+pending, unmasked in mask bank 0 and CPSR F is clear. Entry is at vector `0x1c`
+in FIQ mode, with `SPSR_fiq` set to the old CPSR, `LR_fiq` set to the next
+instruction plus four, and F and I set; the handler returns through
+`SUBS pc, lr, #4`. Entry does not acknowledge the source, so delivery is
+level-triggered and an uncleared source re-enters at the next boundary. A
+synchronous data abort is taken during the faulting instruction and wins a
+contested boundary while the FIQ stays pending.
+
+The labels are that identify proper, real status bytes, a drive, a disc read and
+a region stay unclaimed; the mask bank 0 polarity and the two-source set are
+authored assumptions; and the stock path did not exercise the FIQ vector. The
+authored controls are the entry state, bit 29, the mask and F negatives, the
+no-acknowledge pair, abort-over-FIQ priority, the tracer entry and return, and
+the jump negative. Each guard-removal probe failed its named assertion and was
+restored.
+
+The Phase 26 measured stop is unchanged: both cold runs stopped at a guest data
+write to an unmapped address in the data-write stage, not at the guest-work cap.
+The distance stays private.
+
+The next step is Phase 28, the second playable on macOS and the Deck. The stock
+path resumes only if the owner chooses, and the disc-media decision remains
+open.
+
+This phase made no stock run, no allowance and no package member change.
 
 ## Native source contract inspected
 

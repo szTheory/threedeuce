@@ -192,10 +192,10 @@ build_failed() {
   build_failed 'The preview core did not build.'
 
 if [ -z "$stock" ]; then
-  tools/check.sh --write-game-fixture "$content" >> "$log" 2>&1 ||
+  tools/check.sh --write-second-fixture "$content" >> "$log" 2>&1 ||
     build_failed 'The authored diagnostic was not written.'
 
-  echo "Starting the authored preview. Press A when the marker turns amber; the top-left number is the score and the top-right number is the streak. Green is a hit with a rising cue, red is a miss with a falling cue, and holding A for about half a second while the marker is blue restarts after at least one hit or miss."
+  echo "Starting the authored preview. The screen opens with a blue charge marker, an amber target window, score 0 at the top left and lives 3 at the top right. Hold A to fill the meter; release inside the amber window to score with a rising cue; release outside to lose a life with a falling cue; three misses end the run; hold A after the run ends to restart."
   # Relative paths among the extra arguments mean what they meant to the caller.
   cd "$caller"
   exec "$program" "$@" -L "$core" "$content"

@@ -106,7 +106,10 @@ static int trace_equal(const event_log *left, const event_log *right) {
         a->mapping_before != b->mapping_before ||
         a->mapping_after != b->mapping_after ||
         a->fetch_from_dram != b->fetch_from_dram ||
-        a->access != b->access || a->mode != b->mode) {
+        a->access != b->access || a->mode != b->mode ||
+        a->exception != b->exception || a->from_mode != b->from_mode ||
+        a->to_mode != b->to_mode || a->vector != b->vector ||
+        a->saved_address != b->saved_address) {
       return 0;
     }
   }
@@ -2315,10 +2318,31 @@ typedef struct return_log {
   uint64_t svc_tick[RETURN_LOG];
   uint32_t svc_previous_mode[RETURN_LOG];
   size_t before_svc_count;
+  /* Exception events, in order. The kernel guests emit no return event. */
+  size_t exception_count;
+  machine_exception_kind exception_kind[RETURN_LOG];
+  uint32_t exception_from[RETURN_LOG];
+  uint32_t exception_to[RETURN_LOG];
+  uint32_t exception_vector[RETURN_LOG];
+  uint32_t exception_saved[RETURN_LOG];
+  uint32_t exception_instruction[RETURN_LOG];
 } return_log;
 
 static void observe_returns(void *context, const machine_event *event) {
   return_log *log = (return_log *)context;
+  if (event->kind == MACHINE_EVENT_EXCEPTION) {
+    if (log->exception_count < RETURN_LOG) {
+      size_t index = log->exception_count;
+      log->exception_kind[index] = event->exception;
+      log->exception_from[index] = event->from_mode;
+      log->exception_to[index] = event->to_mode;
+      log->exception_vector[index] = event->vector;
+      log->exception_saved[index] = event->saved_address;
+      log->exception_instruction[index] = event->instruction_address;
+      log->exception_count += 1U;
+    }
+    return;
+  }
   if (event->kind != MACHINE_EVENT_FETCH) {
     return;
   }
@@ -2352,6 +2376,7 @@ static void test_software_interrupt_path(void) {
   uint8_t *image;
   machine_stop stop;
   return_log log = {0};
+  size_t index;
 
   if (!open_fixture(&instance, &image)) {
     return;
@@ -2379,6 +2404,17 @@ static void test_software_interrupt_path(void) {
               log.tick[2] == 8103U && log.tick[3] == 8115U &&
               log.address[3] == UINT32_C(0x00020a30),
           "the interrupt guest returns once more after swi-return");
+  REQUIRE(log.exception_count == 3U,
+          "each software interrupt emits one explicit exception event");
+  for (index = 0U; index < log.exception_count; index += 1U) {
+    REQUIRE(log.exception_kind[index] == MACHINE_EXCEPTION_SWI &&
+                log.exception_from[index] == UINT32_C(0x10) &&
+                log.exception_to[index] == UINT32_C(0x13) &&
+                log.exception_vector[index] == UINT32_C(0x08) &&
+                log.exception_saved[index] ==
+                    log.exception_instruction[index] + UINT32_C(4),
+            "a software interrupt event names its modes, vector and link");
+  }
   free(image);
   machine_destroy(instance);
 }
@@ -3573,7 +3609,10 @@ static void test_pc_writes_and_refusals(machine *instance, uint8_t *image) {
   };
   static const uint32_t refused[] = {
       0xe080f211U, 0xe08f4211U, 0xe080421fU, 0xe0804f11U, /* R15 shifts. */
-      0xe1b0f001U, 0xe25ef004U, 0xe3b0f000U, /* S with Rd of 15. */
+      0xe1b0f001U, 0xe3b0f000U, /* S with Rd of 15. */
+      /* The accepted SUBS form is refused here because this fixture writes no
+         saved status; the written-status check, not the blanket rule, decides. */
+      0xe25ef004U,
       0xe1004001U, 0xe3204001U, 0xe1404001U, 0xe1604001U, /* S clear. */
       0xe0040294U, 0xe1404091U, 0xe1d040b0U, 0xe0004ff1U, /* Bits 7 and 4. */
       0xe1104001U, 0xe1304001U, 0xe1504001U, 0xe1704001U, /* Compare Rd. */
@@ -6954,7 +6993,7 @@ static void test_set_clear_lifetime(machine *instance, uint8_t *image) {
   machine_destroy(other);
 }
 
-/* Nothing is delivered and no timer counts, with IRQ and FIQ enabled. */
+/* No source is pending and no timer counts, with IRQ and FIQ enabled. */
 static void test_set_clear_inert(machine *instance, uint8_t *image) {
   static const guest_op ops[] = {
       {OP_STR, 0x03400048U, 0xffffffffU},
@@ -6973,7 +7012,7 @@ static void test_set_clear_inert(machine *instance, uint8_t *image) {
   REQUIRE(machine_advance(instance, 500000U, NULL, NULL, &stop) ==
                   MACHINE_STATUS_BUDGET &&
               stop.cpu_address == 0x03000000U + (uint32_t)end + 4U,
-          "a masked and enabled guest is never interrupted");
+          "an enabled guest with no pending source is never interrupted");
   REQUIRE(reg(instance, 4U) == 0U &&
               word_at(instance, 0x03400040U) == 0U &&
               word_at(instance, 0x03400100U) == 0x1234U &&
@@ -6982,39 +7021,66 @@ static void test_set_clear_inert(machine *instance, uint8_t *image) {
           "no interrupt pends, no timer counts and the masks hold");
 }
 
-/* A completed sector read leaves a source pending. With its mask bit stored
-   and IRQ and FIQ enabled, the guest stays in its closing loop. */
-static void test_pending_is_not_delivered(uint8_t *image) {
-  static const guest_op ops[] = {
-      SET_MSYSBITS(0x52U),
-      REMAP,
-      {OP_STR, 0x03400048U, 0x20000000U}, /* Unmask the XBUS source. */
-      {UINT32_C(0xe321f013), 0U, 0U},     /* MSR CPSR_c, #0x13. */
-      {UINT32_C(0xe10f4000), 0U, 0U},     /* MRS r4, CPSR. */
-      {OP_STRB, 0x03400500U, 0U},
-      {OP_STRB, 0x03400580U, 0x10U}, /* One-sector READ of LBA 0. */
-      {OP_STRB, 0x03400580U, 0U},
-      {OP_STRB, 0x03400580U, 0U},
-      {OP_STRB, 0x03400580U, 0U},
-      {OP_STRB, 0x03400580U, 1U},
-      {OP_STRB, 0x03400580U, 0U},
-      {OP_STRB, 0x03400580U, 1U},
-      {OP_STR, 0x03300540U, 0x400000U},
-      {OP_STR, 0x03300544U, 2048U},
-  };
-  const uint32_t loop = 0x03000040U + (uint32_t)COUNT_OF(ops) * 12U;
-  block_provider provider = {0U};
+/* Builds the completed-sector bit-29 fixture. cpsr is the MSR CPSR_c value and
+   mask_bits is written to mask bank 0 (zero leaves both sources masked). The
+   caller owns the provider so the machine's sector context stays valid. */
+static machine *sector_fiq_machine(uint8_t *image, uint32_t cpsr,
+                                   uint32_t mask_bits,
+                                   block_provider *provider) {
+  guest_op ops[16];
+  size_t count = 0U;
   machine *instance = NULL;
+  ops[count++] = (guest_op)SET_MSYSBITS(0x52U);
+  ops[count++] = (guest_op)REMAP;
+  /* The remap switches the low overlay to DRAM, so write the FIQ vector there. */
+  ops[count++] = (guest_op){OP_STR, 0x1cU, UINT32_C(0xeafffffe)};
+  if (mask_bits != 0U) {
+    ops[count++] = (guest_op){OP_STR, 0x03400048U, mask_bits};
+  }
+  ops[count++] = (guest_op){cpsr, 0U, 0U};
+  ops[count++] = (guest_op){UINT32_C(0xe10f4000), 0U, 0U}; /* MRS r4, CPSR. */
+  ops[count++] = (guest_op){OP_STRB, 0x03400500U, 0U};
+  ops[count++] = (guest_op){OP_STRB, 0x03400580U, 0x10U};
+  ops[count++] = (guest_op){OP_STRB, 0x03400580U, 0U};
+  ops[count++] = (guest_op){OP_STRB, 0x03400580U, 0U};
+  ops[count++] = (guest_op){OP_STRB, 0x03400580U, 0U};
+  ops[count++] = (guest_op){OP_STRB, 0x03400580U, 1U};
+  ops[count++] = (guest_op){OP_STRB, 0x03400580U, 0U};
+  ops[count++] = (guest_op){OP_STRB, 0x03400580U, 1U};
+  ops[count++] = (guest_op){OP_STR, 0x03300540U, 0x400000U};
+  ops[count++] = (guest_op){OP_STR, 0x03300544U, 2048U};
+  build_access_image(image, ops, count);
+  put_be32(image, 0x1cU, UINT32_C(0xeafffffe)); /* B . at the FIQ vector. */
+  if (machine_create(&instance) != MACHINE_STATUS_OK || instance == NULL) {
+    return NULL;
+  }
+  if (machine_attach_media(instance, 2048U, provide_block, provider) !=
+      MACHINE_STATUS_OK) {
+    machine_destroy(instance);
+    return NULL;
+  }
+  load_fixture(instance, image);
+  return instance;
+}
+
+/* The guest loop address for the sector fixture with or without the mask op. */
+static uint32_t sector_fiq_loop(uint32_t mask_bits) {
+  size_t count = mask_bits != 0U ? 16U : 15U;
+  return 0x03000040U + (uint32_t)count * 12U;
+}
+
+/* FIQ-01: a completed sector read raises bit 29; with mask bank 0 bit 29 set
+   and F clear, the next boundary enters FIQ at 0x1c and the pending bit stays
+   set because entry does not acknowledge. */
+static void test_pending_is_delivered(uint8_t *image) {
+  block_provider provider = {0U};
+  machine *instance =
+      sector_fiq_machine(image, UINT32_C(0xe321f013), 0x20000000U, &provider);
   machine_stop stop;
-  REQUIRE(machine_create(&instance) == MACHINE_STATUS_OK &&
-              machine_attach_media(instance, 2048U, provide_block,
-                                   &provider) == MACHINE_STATUS_OK,
-          "pending source machine and media");
+  REQUIRE(instance != NULL, "pending-delivery machine and media");
   if (instance == NULL) {
     return;
   }
-  build_access_image(image, ops, COUNT_OF(ops));
-  load_fixture(instance, image);
   REQUIRE(machine_advance(instance, 500000U, NULL, NULL, &stop) ==
                   MACHINE_STATUS_BUDGET &&
               machine_sector_status(instance) == MACHINE_SECTOR_COMPLETE &&
@@ -7022,9 +7088,43 @@ static void test_pending_is_not_delivered(uint8_t *image) {
               word_at(instance, 0x03400040U) == 0x20000000U &&
               word_at(instance, 0x03400048U) == 0x20000000U,
           "a source pends with its mask bit and the CPU enabled");
-  REQUIRE(stop.cpu_address == loop,
-          "a pending unmasked source is not delivered");
+  REQUIRE(stop.cpu_address == 0x1cU,
+          "a pending unmasked source is delivered at the FIQ vector");
   machine_destroy(instance);
+}
+
+/* FIQ-01: the F-set and mask-bank-0-clear negatives stay in the guest loop and
+   keep the pending bit. */
+static void test_fiq_delivery_gates(uint8_t *image) {
+  block_provider provider = {0U};
+  machine *instance;
+  machine_stop stop;
+  instance =
+      sector_fiq_machine(image, UINT32_C(0xe321f053), 0x20000000U, &provider);
+  REQUIRE(instance != NULL, "F-set gate machine and media");
+  if (instance != NULL) {
+    REQUIRE(machine_advance(instance, 500000U, NULL, NULL, &stop) ==
+                    MACHINE_STATUS_BUDGET &&
+                machine_sector_status(instance) == MACHINE_SECTOR_COMPLETE &&
+                word_at(instance, 0x03400040U) == 0x20000000U,
+            "an F-set source pends and is not delivered");
+    REQUIRE(stop.cpu_address == sector_fiq_loop(0x20000000U),
+            "an F-set source stays in the guest loop");
+    machine_destroy(instance);
+  }
+  provider = (block_provider){0U};
+  instance = sector_fiq_machine(image, UINT32_C(0xe321f013), 0U, &provider);
+  REQUIRE(instance != NULL, "mask-clear gate machine and media");
+  if (instance != NULL) {
+    REQUIRE(machine_advance(instance, 500000U, NULL, NULL, &stop) ==
+                    MACHINE_STATUS_BUDGET &&
+                machine_sector_status(instance) == MACHINE_SECTOR_COMPLETE &&
+                word_at(instance, 0x03400040U) == 0x20000000U,
+            "a mask-bank-0-clear source pends and is not delivered");
+    REQUIRE(stop.cpu_address == sector_fiq_loop(0U),
+            "a mask-bank-0-clear source stays in the guest loop");
+    machine_destroy(instance);
+  }
 }
 
 static void test_set_clear_refusals(machine *instance, uint8_t *image) {
@@ -7052,7 +7152,8 @@ static void test_clio_set_clear(void) {
   test_set_clear_results(instance, image);
   test_set_clear_lifetime(instance, image);
   test_set_clear_inert(instance, image);
-  test_pending_is_not_delivered(image);
+  test_pending_is_delivered(image);
+  test_fiq_delivery_gates(image);
   test_set_clear_refusals(instance, image);
   free(image);
   machine_destroy(instance);
@@ -7595,8 +7696,8 @@ static int export_xbus_poll_write_fixture(const char *path) {
   return export_ops_fixture(path, ops, COUNT_OF(ops));
 }
 
-/* XBUS-01 positive: a word store to the poll word is accepted with no effect
-   and counted inert. */
+/* XBUS-04/XBUS-05: a word store to the poll word stores its low-nibble
+   enables and is no longer counted inert. */
 static int export_xbus_poll_write_inert_fixture(const char *path) {
   const guest_op ops[] = {
       {OP_STR, UINT32_C(0x03400540), UINT32_C(1)},
@@ -7847,10 +7948,12 @@ static void test_expansion_control_read(void) {
   machine_destroy(instance);
 }
 
-/* XBUS-01: a word store to exactly the poll word is accepted with no effect
-   and counted inert. The existing word and byte reads still return the sector
-   result. Byte, block and unaligned stores at the poll word, and word stores to
-   the neighbouring words, keep their typed refusals and are not counted. */
+/* XBUS-01/XBUS-04/XBUS-05: a word store to the poll word stores its low
+   nibble as the enables and is no longer counted inert. The word read returns
+   the byte zero-extended and the byte reads return the matching lane; the
+   status bits stay clear and a bit-7 write reads back clear. Byte, block and
+   unaligned stores at the poll word, and word stores to the neighbouring
+   words, keep their typed refusals and are not counted. */
 static void test_xbus_poll_write(void) {
   static const struct {
     guest_op op;
@@ -7869,15 +7972,19 @@ static void test_xbus_poll_write(void) {
        MACHINE_STAGE_DATA_WRITE},
   };
   static const guest_op accepted[] = {
-      {OP_STR, 0x03400500U, 0x00000001U}, /* Select device one: rejected. */
-      {OP_STR, 0x03400540U, 0x00000000U},
-      {OP_STR, 0x03400540U, 0xa5a5a5a5U},
+      {OP_STR, 0x03400500U, 0x00000000U}, /* Select present device zero. */
+      {OP_LDR(6), 0x03400540U, 0U},       /* Bit 7 clear before any store. */
+      {OP_STR, 0x03400540U, 0x0000000fU},
+      {OP_LDR(4), 0x03400540U, 0U},
+      {OP_STR, 0x03400540U, 0xa5a5a5a5U}, /* Bit 7 set: not stored. */
+      {OP_LDR(5), 0x03400540U, 0U},
   };
   machine *instance;
   uint8_t *image;
   event_log log;
   machine_stop stop;
   uint32_t word = 0U;
+  uint32_t lane = 0U;
   size_t row;
   size_t index;
   size_t poll_writes = 0U;
@@ -7891,8 +7998,8 @@ static void test_xbus_poll_write(void) {
   REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(accepted), observe, &log,
                           &stop) == MACHINE_STATUS_BUDGET,
           "two word stores of different values to the poll word both succeed");
-  REQUIRE(machine_inert_accesses(instance) == UINT64_C(2),
-          "both poll word stores are counted inert");
+  REQUIRE(machine_inert_accesses(instance) == UINT64_C(0),
+          "a poll word store is no longer counted inert");
   for (index = 0U; index < log.count; index += 1U) {
     if (log.events[index].kind == MACHINE_EVENT_WRITE &&
         log.events[index].address == UINT32_C(0x03400540)) {
@@ -7902,35 +8009,47 @@ static void test_xbus_poll_write(void) {
     }
   }
   REQUIRE(poll_writes == 2U, "both poll word stores are observed");
+  REQUIRE(machine_read_register(instance, 6U, &word) == MACHINE_STATUS_OK &&
+              word == UINT32_C(0),
+          "bit 7 reads back clear before a store that sets it");
+  REQUIRE(machine_read_register(instance, 4U, &word) == MACHINE_STATUS_OK &&
+              word == UINT32_C(0x0f),
+          "the word read returns the stored low-nibble enables");
+  REQUIRE(machine_read_register(instance, 5U, &word) == MACHINE_STATUS_OK &&
+              word == UINT32_C(0x05),
+          "a bit-7 store leaves only the low nibble and bit 7 reads back clear");
   REQUIRE(machine_inspect_word(instance, 0x03400540U, &word) ==
                   MACHINE_STATUS_OK &&
-              word == (uint32_t)MACHINE_SECTOR_REJECTED,
-          "the poll word read still returns the sector result");
+              word == UINT32_C(0x05),
+          "the poll word reads the last stored low nibble, not the sector result");
 
   {
-    /* A byte read of the poll word's low byte still answers with the sector
-       result. Select device one again so the result is not the idle zero. */
+    /* The byte lanes: store 0x0f, then read the low and high byte; store
+       0xa5a5a5a5, then read the low byte again. Both selects target present
+       device zero. */
     static const guest_op byte_read[] = {
-        {OP_STR, 0x03400500U, 0x00000001U},
+        {OP_STR, 0x03400500U, 0x00000000U},
+        {OP_STR, 0x03400540U, 0x0000000fU},
         {OP_LDRB(4), 0x03400543U, 0U},
+        {OP_LDRB(5), 0x03400540U, 0U},
+        {OP_STR, 0x03400540U, 0xa5a5a5a5U},
+        {OP_LDRB(6), 0x03400543U, 0U},
     };
-    const machine_event *read = NULL;
     (void)memset(&log, 0, sizeof(log));
     build_access_image(image, byte_read, COUNT_OF(byte_read));
     load_fixture(instance, image);
     REQUIRE(machine_advance(instance, 1U + 3U * COUNT_OF(byte_read), observe,
                             &log, &stop) == MACHINE_STATUS_BUDGET,
             "a byte read of the poll word succeeds");
-    for (index = 0U; index < log.count; index += 1U) {
-      if (log.events[index].kind == MACHINE_EVENT_READ &&
-          log.events[index].address == UINT32_C(0x03400543)) {
-        read = &log.events[index];
-        break;
-      }
-    }
-    REQUIRE(read != NULL && read->bus_status == MACHINE_BUS_OK &&
-                read->value == (uint32_t)MACHINE_SECTOR_REJECTED,
-            "the byte poll read still returns the sector result");
+    REQUIRE(machine_read_register(instance, 4U, &lane) == MACHINE_STATUS_OK &&
+                lane == UINT32_C(0x0f),
+            "the least-significant byte lane carries the enables");
+    REQUIRE(machine_read_register(instance, 5U, &lane) == MACHINE_STATUS_OK &&
+                lane == UINT32_C(0),
+            "the most-significant byte lane is zero");
+    REQUIRE(machine_read_register(instance, 6U, &lane) == MACHINE_STATUS_OK &&
+                lane == UINT32_C(0x05),
+            "the low byte reads the stored nibble after a bit-7 store");
   }
 
   for (row = 0U; row < COUNT_OF(refusals); row += 1U) {

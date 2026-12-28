@@ -1,7 +1,7 @@
 #include "../third_party/libretro/libretro.h"
 #include "machine.h"
 
-#include "../fixtures/game_image.h"
+#include "../fixtures/second_image.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -20,11 +20,11 @@
 /* Sample rate times 1001; over the field rate this is 735.735 per field. */
 #define PREVIEW_SILENCE_NUMERATOR (UINT64_C(44100) * UINT64_C(1001))
 
-_Static_assert(MACHINE_ROM_SIZE == GAME_IMAGE_SIZE,
+_Static_assert(MACHINE_ROM_SIZE == SECOND_IMAGE_SIZE,
                "preview fixture size must match firmware admission");
-/* The play fixture is the source of this extent: the game and play fixtures
-   stay the same size even though only the game fixture is admitted. */
-_Static_assert(GAME_IMAGE_SIZE == (size_t)524288,
+/* The second fixture is the admitted content: the game and play fixtures stay
+   the same size even though only the second fixture is admitted. */
+_Static_assert(SECOND_IMAGE_SIZE == (size_t)524288,
                "preview fixture extent must stay 512 KiB");
 _Static_assert(MACHINE_FRAME_WIDTH == UINT32_C(320),
                "preview expects the authored 320-pixel frame");
@@ -163,8 +163,14 @@ static int is_startup_frame(uint64_t tick, const uint32_t *pixels,
     return 0;
   }
   score_row = (size_t)20 * stride_pixels;
-  if ((pixels[(size_t)120 * stride_pixels + (size_t)160] &
-       UINT32_C(0x00ffffff)) != UINT32_C(0x4080ff)) {
+  if ((pixels[(size_t)120 * stride_pixels + (size_t)66] &
+       UINT32_C(0x00ffffff)) !=
+      (SECOND_MARKER_COLOUR & UINT32_C(0x00ffffff))) {
+    return 0;
+  }
+  if ((pixels[(size_t)116 * stride_pixels + (size_t)162] &
+       UINT32_C(0x00ffffff)) !=
+      (SECOND_WINDOW_COLOUR & UINT32_C(0x00ffffff))) {
     return 0;
   }
   if ((pixels[(size_t)0] & UINT32_C(0x00ffffff)) != UINT32_C(0)) {
@@ -314,8 +320,8 @@ static void note_field(void) {
 }
 
 static int fixture_matches(const uint8_t *bytes) {
-  static uint8_t expected[GAME_IMAGE_SIZE];
-  game_image_build(expected, sizeof(expected));
+  static uint8_t expected[SECOND_IMAGE_SIZE];
+  second_image_build(expected, sizeof(expected));
   return memcmp(bytes, expected, sizeof(expected)) == 0;
 }
 

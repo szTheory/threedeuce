@@ -1,0 +1,12 @@
+admission ok
+first-fetch tick=0 address=00000000 bus=ok
+permanent-rom-fetch tick=1 address=03000040
+expansion-access tick=3 kind=select access=write bus=ok
+expansion-command tick=6 address=03400580 bus=ok
+xbus-identify tick=24 address=03400598 bus=ok
+expansion-status tick=27 address=03400540 bus=ok value=00000010
+xbus-status-valid tick=27 address=03400540 value=00000010
+xbus-status-read tick=30 address=03400580 count=1
+interrupt-raised sources=00000004
+first-stop reason=unsupported stage=decode tick=64 address=0300013c
+guest-work attempted=65

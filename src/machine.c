@@ -12,6 +12,9 @@
 #define MACHINE_PSR_CONTROL UINT32_C(0x000000ff)
 #define MACHINE_PSR_MODE UINT32_C(0x0000001f)
 #define MACHINE_PSR_IRQ_DISABLE UINT32_C(0x00000080)
+/* Bit 6 masks FIQ. Phase 27 gates delivery on it; status_source_accepted
+   already accepts it because only the reserved bit below is refused. */
+#define MACHINE_PSR_FIQ_DISABLE UINT32_C(0x00000040)
 /* Bit 5 of the control byte is reserved. */
 #define MACHINE_PSR_RESERVED_CONTROL UINT32_C(0x00000020)
 #define MACHINE_PSR_MODE_USR UINT32_C(0x10)
@@ -42,8 +45,10 @@
 #define MACHINE_MADAM_SLTIME UINT32_C(0x0330000c)
 #define MACHINE_MADAM_SLTIME_FIELDS UINT32_C(0x007fffff)
 /* MADAM abort bits. Write-to-clear behaviour is unknown, so only zero is
-   accepted. */
+   accepted. Bit 2 is the CLIO timeout cause this model latches on the
+   absent-unit data abort; the bit value is a labelled assumption. */
 #define MACHINE_MADAM_ABORT_BITS UINT32_C(0x03300020)
+#define MACHINE_MADAM_ABORT_CLIOT UINT32_C(0x00000004)
 /* Device words that are stored and read back and do nothing else. Their zero
    reset value, their field widths, the quiet Uncle word and the CLIO revision
    are assumptions. */
@@ -70,7 +75,7 @@
 #define MACHINE_MADAM_FENCE_0R UINT32_C(0x0330021c)
 #define MACHINE_MADAM_FENCE_1L UINT32_C(0x03300238)
 #define MACHINE_MADAM_FENCE_1R UINT32_C(0x0330023c)
-#define MACHINE_STORED_SINGLE_WORDS 9U
+#define MACHINE_STORED_SINGLE_WORDS 8U
 #define MACHINE_STORED_WORDS                                                   \
   (MACHINE_STORED_SINGLE_WORDS + MACHINE_CLIO_TIMER_WORDS)
 #define MACHINE_MADAM_XBUS_ADDR UINT32_C(0x03300540)
@@ -130,6 +135,13 @@
 #define MACHINE_DSP_EI_BASE UINT32_C(0x03301c00)
 #define MACHINE_DSP_SAMPLE_COUNT UINT32_C(0x03301c04)
 #define MACHINE_CLIO_XBUS_IRQ UINT32_C(0x20000000)
+/* Expansion-bus interrupt 2: raised when an identify response is queued. It is
+   a FIQ source once its mask bank 0 bit is set and CPSR F is clear. */
+#define MACHINE_CLIO_XBUS_BUS_IRQ UINT32_C(0x00000004)
+/* Only pending bits 2 (expansion bus) and 29 (expansion DMA) are FIQ sources.
+   Exact bit equality: no other pending bit is delivered. */
+#define MACHINE_CLIO_FIQ_SOURCES                                               \
+  (MACHINE_CLIO_XBUS_BUS_IRQ | MACHINE_CLIO_XBUS_IRQ)
 #define MACHINE_WORK_HZ UINT64_C(12500000)
 #define MACHINE_FIELD_DENOM UINT64_C(60000)
 #define MACHINE_FIELD_NUMERATOR (MACHINE_WORK_HZ * UINT64_C(1001))
@@ -181,6 +193,9 @@ struct machine {
   uint32_t madam_msysbits;
   uint32_t madam_sltime;
   uint32_t madam_mctl;
+  /* The latched expansion-abort cause (bit 2 is the CLIO timeout). A zero
+     write clears it; a nonzero write keeps its refusal. */
+  uint32_t madam_abort_bits;
   uint32_t stored_words[MACHINE_STORED_WORDS];
   uint32_t clio_set_clear[MACHINE_CLIO_SET_CLEAR_BANKS];
   /* Volatile. There is no persistence or save-memory export. */
@@ -208,8 +223,17 @@ struct machine {
   int xbus_dma_address_written;
   int xbus_dma_programmed;
   uint8_t xbus_selected;
+  /* Per-unit presence override. 0xFF means no override, so the fitted map
+     below decides; a stored 0 or 1 overrides it. */
+  int8_t xbus_presence[256];
   uint8_t xbus_command[7];
   size_t xbus_command_length;
+  /* Authored poll/status model: the low nibble of the poll byte is the stored
+     enables, and a queued identify response drains one byte per read. */
+  uint8_t xbus_poll_enables;
+  uint8_t xbus_status[12];
+  size_t xbus_status_length;
+  size_t xbus_status_cursor;
   uint32_t sector_lba;
   uint32_t sector_destination;
   uint32_t sector_length;
@@ -371,6 +395,7 @@ static void reset_device_state(machine *instance) {
   instance->madam_msysbits = MACHINE_MADAM_MSYSBITS_RESET;
   instance->madam_sltime = MACHINE_MADAM_SLTIME_FIELDS;
   instance->madam_mctl = UINT32_C(0);
+  instance->madam_abort_bits = UINT32_C(0);
   (void)memset(instance->stored_words, 0, sizeof(instance->stored_words));
   (void)memset(instance->clio_set_clear, 0, sizeof(instance->clio_set_clear));
   (void)memset(instance->nvram, 0, sizeof(instance->nvram));
@@ -394,8 +419,13 @@ static void reset_device_state(machine *instance) {
   instance->xbus_dma_address_written = 0;
   instance->xbus_dma_programmed = 0;
   instance->xbus_selected = UINT8_C(0xff);
+  (void)memset(instance->xbus_presence, 0xff, sizeof(instance->xbus_presence));
   (void)memset(instance->xbus_command, 0, sizeof(instance->xbus_command));
   instance->xbus_command_length = (size_t)0;
+  instance->xbus_poll_enables = UINT8_C(0);
+  (void)memset(instance->xbus_status, 0, sizeof(instance->xbus_status));
+  instance->xbus_status_length = (size_t)0;
+  instance->xbus_status_cursor = (size_t)0;
   instance->sector_lba = UINT32_C(0);
   instance->sector_destination = UINT32_C(0);
   instance->sector_length = UINT32_C(0);
@@ -430,6 +460,13 @@ static void try_start_sector(machine *instance);
 static void parse_sector_command(machine *instance);
 static void switch_mode(machine *instance, uint32_t control);
 static int saved_status_slot(const machine *instance, unsigned *out_index);
+static machine_bus_status failed_bus_status(machine_status status);
+static void enter_exception(machine *instance, uint32_t mode, uint32_t vector,
+                            uint32_t link, uint32_t extra_mask,
+                            machine_exception_kind kind, uint32_t address,
+                            uint64_t tick, uint32_t instruction_address,
+                            machine_observer_fn observer,
+                            void *observer_context);
 
 /* A data access of the given width, which the event keeps only when it was
    refused. */
@@ -454,6 +491,11 @@ static void emit_access(machine_observer_fn observer, void *context,
   event.fetch_from_dram = 0;
   event.access = bus_status == MACHINE_BUS_OK ? MACHINE_ACCESS_NONE : width;
   event.mode = UINT32_C(0); /* Set by tag_mode. */
+  event.exception = MACHINE_EXCEPTION_NONE;
+  event.from_mode = UINT32_C(0);
+  event.to_mode = UINT32_C(0);
+  event.vector = UINT32_C(0);
+  event.saved_address = UINT32_C(0);
   observer(context, &event);
 }
 
@@ -489,6 +531,43 @@ static void emit_fetch(const machine *instance, machine_observer_fn observer,
       cpu_ram(instance, instance->mapping, address).region == RAM_DRAM;
   event.access = MACHINE_ACCESS_NONE;
   event.mode = UINT32_C(0); /* Set by tag_mode. */
+  event.exception = MACHINE_EXCEPTION_NONE;
+  event.from_mode = UINT32_C(0);
+  event.to_mode = UINT32_C(0);
+  event.vector = UINT32_C(0);
+  event.saved_address = UINT32_C(0);
+  observer(context, &event);
+}
+
+/* An exception entry or return. The mode is tagged by tag_mode after the
+   switch, so `mode` is the target (entry) or restored (return) mode and
+   from_mode/to_mode are authoritative. */
+static void emit_exception(const machine *instance, machine_observer_fn observer,
+                           void *context, machine_exception_kind kind,
+                           uint64_t tick, uint32_t instruction_address,
+                           uint32_t address, uint32_t from_mode,
+                           uint32_t to_mode, uint32_t vector,
+                           uint32_t saved_address) {
+  machine_event event;
+  if (observer == NULL) {
+    return;
+  }
+  event.kind = MACHINE_EVENT_EXCEPTION;
+  event.tick = tick;
+  event.instruction_address = instruction_address;
+  event.address = address;
+  event.value = UINT32_C(0);
+  event.bus_status = MACHINE_BUS_OK;
+  event.mapping_before = instance->mapping;
+  event.mapping_after = instance->mapping;
+  event.fetch_from_dram = 0;
+  event.access = MACHINE_ACCESS_NONE;
+  event.mode = UINT32_C(0); /* Set by tag_mode. */
+  event.exception = kind;
+  event.from_mode = from_mode;
+  event.to_mode = to_mode;
+  event.vector = vector;
+  event.saved_address = saved_address;
   observer(context, &event);
 }
 
@@ -536,7 +615,6 @@ static int stored_word(uint32_t address, size_t *out_slot,
     uint32_t address;
     uint32_t writable;
   } singles[MACHINE_STORED_SINGLE_WORDS] = {
-      {MACHINE_MADAM_ABORT_BITS, UINT32_C(0)},
       {MACHINE_CLIO_CSYSBITS, MACHINE_CLIO_CSYSBITS_FIELDS},
       {MACHINE_CLIO_VINT1, MACHINE_CLIO_VINT1_FIELDS},
       {MACHINE_CLIO_SLACK, MACHINE_CLIO_SLACK_FIELDS},
@@ -582,6 +660,48 @@ static int set_clear_word(uint32_t address, size_t *out_slot, int *out_clear) {
     }
   }
   return 0;
+}
+
+/* Authored model (public 1994 Portfolio OS header, 2026-12-18): the low nibble
+   of the poll byte carries the stored enables and the high nibble the status.
+   STAT_VALID is set while the queued identify response has bytes left;
+   READ_VALID, WRIT_VALID and MEDIA_ACCESS stay clear because there is no data
+   FIFO and no disc. The bit positions are facts from that header; the exact
+   composer value is a labelled assumption. */
+static uint8_t xbus_poll_byte(const machine *instance) {
+  uint8_t value = instance->xbus_poll_enables & UINT8_C(0x0f);
+  if (instance->xbus_status_cursor < instance->xbus_status_length) {
+    value |= UINT8_C(0x10); /* STAT_VALID: response bytes remain. */
+  }
+  return value;
+}
+
+/* Side-effect-free: the bus read, the execution-layer commit and inspection
+   all peek here; only the execution layer moves the cursor. */
+static uint8_t xbus_status_peek(const machine *instance) {
+  return instance->xbus_status_cursor < instance->xbus_status_length
+             ? instance->xbus_status[instance->xbus_status_cursor]
+             : UINT8_C(0);
+}
+
+/* Any address in the command window reads the queued status byte. */
+static int in_xbus_command_window(uint32_t address) {
+  return address >= MACHINE_XBUS_COMMAND && address < MACHINE_XBUS_END;
+}
+
+/* The fitted-unit map is a labelled assumption: unit 0, 0x0F and 0x8F are
+   present and every other unit is absent. 0xFF means no selection, so the bus
+   is idle and reads normally. A stored override wins. */
+static int xbus_unit_present(const machine *instance, uint8_t unit) {
+  int override;
+  if (unit == UINT8_C(0xff)) {
+    return 1;
+  }
+  override = (int)instance->xbus_presence[unit];
+  if (override >= 0) {
+    return override;
+  }
+  return unit == UINT8_C(0) || unit == UINT8_C(0x0f) || unit == UINT8_C(0x8f);
 }
 
 static machine_status read_word_at(const machine *instance, uint32_t address,
@@ -704,7 +824,22 @@ static machine_status read_word_at(const machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_XBUS_POLL) {
-    *out_value = (uint32_t)instance->sector_result;
+    if (!xbus_unit_present(instance, instance->xbus_selected)) {
+      return MACHINE_STATUS_DATA_ABORT;
+    }
+    *out_value = (uint32_t)xbus_poll_byte(instance);
+    return MACHINE_STATUS_OK;
+  }
+  /* The command aperture is dual-ported: a read peeks the queued status byte.
+     The execution layer commits the cursor, so a word read and a byte read
+     both consume one byte and inspection consumes none. */
+  if (in_xbus_command_window(address)) {
+    *out_value = (uint32_t)xbus_status_peek(instance);
+    return MACHINE_STATUS_OK;
+  }
+  /* The abort cause is a plain field: only the execution layer latches it. */
+  if (address == MACHINE_MADAM_ABORT_BITS) {
+    *out_value = instance->madam_abort_bits;
     return MACHINE_STATUS_OK;
   }
   if (set_clear_word(address, &slot, &clear)) {
@@ -974,7 +1109,16 @@ static machine_status write_word_at(machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   if (address == MACHINE_XBUS_SELECT) {
-    instance->xbus_selected = (uint8_t)value;
+    uint8_t selected = (uint8_t)value;
+    /* XBUS-10: a re-select of the unit already selected retains only the
+       queued identify response and its read cursor. Every other reset below
+       still applies. A different unit drops the queued response. The enables
+       and the bit-2 latch are deliberately left alone (labelled choices). */
+    if (selected != instance->xbus_selected) {
+      instance->xbus_status_length = (size_t)0;
+      instance->xbus_status_cursor = (size_t)0;
+    }
+    instance->xbus_selected = selected;
     instance->xbus_command_length = (size_t)0;
     instance->xbus_dma_address = UINT32_C(0);
     instance->xbus_dma_length = UINT32_C(0);
@@ -994,12 +1138,13 @@ static machine_status write_word_at(machine *instance, uint32_t address,
     return MACHINE_STATUS_OK;
   }
   /* Assumption (from the public 1994 Portfolio OS header, 2026-12-18): a word
-     store of any value to the poll word is accepted with no effect and counted
-     inert. The existing word and byte reads of the poll window still return
-     the sector result. Byte, block and unaligned stores and the neighbouring
-     words keep their typed refusals. */
+     store to the poll word stores its low nibble as the enables. The status
+     bits are read-only, and MEDIA_ACCESS is write-one-to-clear with nothing to
+     clear, so a bit-7 write is not stored and reads back clear. The store is
+     no longer counted inert. Byte, block and unaligned stores and the
+     neighbouring words keep their typed refusals. */
   if (address == MACHINE_XBUS_POLL) {
-    count_inert(instance);
+    instance->xbus_poll_enables = (uint8_t)(value & UINT32_C(0x0f));
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);
@@ -1024,6 +1169,15 @@ static machine_status write_word_at(machine *instance, uint32_t address,
         parse_sector_command(instance);
       }
     }
+    emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
+               instruction_address, address, value, MACHINE_BUS_OK,
+               instance->mapping, instance->mapping);
+    return MACHINE_STATUS_OK;
+  }
+  /* A zero write clears the latched abort cause; a nonzero write keeps its
+     existing unmapped refusal (the write-to-clear value is an assumption). */
+  if (address == MACHINE_MADAM_ABORT_BITS && value == UINT32_C(0)) {
+    instance->madam_abort_bits = UINT32_C(0);
     emit_event(observer, observer_context, MACHINE_EVENT_WRITE, tick,
                instruction_address, address, value, MACHINE_BUS_OK,
                instance->mapping, instance->mapping);
@@ -1098,10 +1252,43 @@ static void try_start_sector(machine *instance) {
   instance->sector_deadline = instance->ticks + UINT64_C(17);
 }
 
+/* The authored identify response, from the 1994 xbusdevice.c layout: tag,
+   manufacturer, device, revision, flags, driver-table size and final status.
+   The byte positions are facts from that public layout; the values are a
+   labelled assumption, not measured hardware. Identify proper is unclaimed. */
+static const uint8_t xbus_identify_response[12] = {
+    UINT8_C(0x83), UINT8_C(0x00), UINT8_C(0x10), UINT8_C(0x00),
+    UINT8_C(0x01), UINT8_C(0x00), UINT8_C(0x00), UINT8_C(0x00),
+    UINT8_C(0x00), UINT8_C(0x00), UINT8_C(0x00), UINT8_C(0xe1)};
+
+/* A complete seven-byte 0x83 identify. It completes for selected unit zero
+   only (an authored choice: the response describes a CD-ROM and 0x0F/0x8F are
+   the special buffer); any other selected unit is rejected. The response is
+   queued immediately and expansion-bus interrupt 2 is raised. */
+static void complete_identify(machine *instance) {
+  if (instance->xbus_selected != UINT8_C(0)) {
+    instance->sector_result = MACHINE_SECTOR_REJECTED;
+    return;
+  }
+  (void)memcpy(instance->xbus_status, xbus_identify_response,
+               sizeof(xbus_identify_response));
+  instance->xbus_status_length = (size_t)12;
+  instance->xbus_status_cursor = (size_t)0;
+  instance->sector_result = MACHINE_SECTOR_IDLE;
+  raise_interrupt(instance, MACHINE_CLIO_XBUS_BUS_IRQ);
+}
+
 static void parse_sector_command(machine *instance) {
   const uint8_t *command = instance->xbus_command;
   uint32_t lba;
   uint32_t count;
+  /* The 0x83 identify is dispatched separately; the 0x10 READ path below stays
+     byte-for-byte unchanged. */
+  if (command[0] == UINT8_C(0x83) &&
+      instance->xbus_command_length == MACHINE_SECTOR_COMMAND_SIZE) {
+    complete_identify(instance);
+    return;
+  }
   if (instance->xbus_selected != UINT8_C(0) ||
       instance->xbus_command_length != MACHINE_SECTOR_COMMAND_SIZE ||
       command[0] != UINT8_C(0x10) || command[4] != UINT8_C(1)) {
@@ -1147,9 +1334,16 @@ static machine_status read_byte_at(const machine *instance, uint32_t address,
   }
   if (address >= MACHINE_XBUS_POLL &&
       address - MACHINE_XBUS_POLL < UINT32_C(4)) {
-    unsigned shift = (unsigned)(UINT32_C(3) -
-                                (address - MACHINE_XBUS_POLL)) * 8U;
-    *out_value = (uint8_t)((uint32_t)instance->sector_result >> shift);
+    unsigned shift;
+    if (!xbus_unit_present(instance, instance->xbus_selected)) {
+      return MACHINE_STATUS_DATA_ABORT;
+    }
+    shift = (unsigned)(UINT32_C(3) - (address - MACHINE_XBUS_POLL)) * 8U;
+    *out_value = (uint8_t)((uint32_t)xbus_poll_byte(instance) >> shift);
+    return MACHINE_STATUS_OK;
+  }
+  if (in_xbus_command_window(address)) {
+    *out_value = xbus_status_peek(instance);
     return MACHINE_STATUS_OK;
   }
   return MACHINE_STATUS_DATA_UNMAPPED;
@@ -1158,6 +1352,15 @@ static machine_status read_byte_at(const machine *instance, uint32_t address,
 static machine_status write_byte_at(machine *instance, uint32_t address,
                                     uint8_t value) {
   if (address == MACHINE_XBUS_SELECT) {
+    /* XBUS-10: mirror the word path. A re-select of the unit already selected
+       retains only the queued identify response and its read cursor; a
+       different unit drops it. Every other reset below still applies. The
+       enables and the bit-2 latch are deliberately left alone (labelled
+       choices). */
+    if (value != instance->xbus_selected) {
+      instance->xbus_status_length = (size_t)0;
+      instance->xbus_status_cursor = (size_t)0;
+    }
     instance->xbus_selected = value;
     instance->xbus_command_length = (size_t)0;
     instance->xbus_dma_address = UINT32_C(0);
@@ -1868,12 +2071,27 @@ static machine_status execute_single_transfer(
                access_status == MACHINE_STATUS_OK ? value : UINT32_C(0),
                access_status == MACHINE_STATUS_OK
                    ? MACHINE_BUS_OK
-                   : (access_status == MACHINE_STATUS_DATA_UNALIGNED
-                          ? MACHINE_BUS_UNALIGNED
-                          : MACHINE_BUS_UNMAPPED),
+                   : failed_bus_status(access_status),
                instance->mapping, instance->mapping, byte != 0U ? MACHINE_ACCESS_BYTE : MACHINE_ACCESS_WORD);
+    if (access_status == MACHINE_STATUS_DATA_ABORT) {
+      /* A poll read of a selected absent unit enters the data-abort exception
+         before any destination write or writeback. */
+      instance->madam_abort_bits |= MACHINE_MADAM_ABORT_CLIOT;
+      enter_exception(instance, MACHINE_PSR_MODE_ABT, UINT32_C(0x10),
+                      instruction_address + UINT32_C(8),
+                      MACHINE_PSR_IRQ_DISABLE, MACHINE_EXCEPTION_DATA_ABORT,
+                      address, tick, instruction_address, observer,
+                      observer_context);
+      return MACHINE_STATUS_OK;
+    }
     if (access_status != MACHINE_STATUS_OK) {
       return access_status;
+    }
+    /* The command window is dual-ported: a successful load consumes one
+       status byte, whatever the access width. */
+    if (in_xbus_command_window(address) &&
+        instance->xbus_status_cursor < instance->xbus_status_length) {
+      instance->xbus_status_cursor += (size_t)1;
     }
     if (destination == 15U) {
       next_pc = value;
@@ -1944,6 +2162,9 @@ static machine_status classify_block_store(const machine *instance,
 static machine_bus_status failed_bus_status(machine_status status) {
   if (status == MACHINE_STATUS_DATA_UNALIGNED) {
     return MACHINE_BUS_UNALIGNED;
+  }
+  if (status == MACHINE_STATUS_DATA_ABORT) {
+    return MACHINE_BUS_ABORT;
   }
   return status == MACHINE_STATUS_READ_ONLY ? MACHINE_BUS_READ_ONLY
                                             : MACHINE_BUS_UNMAPPED;
@@ -2018,6 +2239,7 @@ static machine_status execute_block_transfer(
   int returns =
       psr != 0U && load != 0U && (list & UINT32_C(0x8000)) != 0U;
   uint32_t saved = UINT32_C(0);
+  size_t cursor0 = instance->xbus_status_cursor;
 
   /* The S bit is accepted only on a privileged load, in two forms. Without
      R15 it loads the user bank and takes no writeback. With R15 it is an
@@ -2086,7 +2308,23 @@ static machine_status execute_block_transfer(
                                              : failed_bus_status(status),
                  instance->mapping, instance->mapping, MACHINE_ACCESS_BLOCK);
       if (status != MACHINE_STATUS_OK) {
+        /* A failed block load consumes nothing: restore the pre-load cursor
+           before the terminal stop or the abort. */
+        instance->xbus_status_cursor = cursor0;
+        if (status == MACHINE_STATUS_DATA_ABORT) {
+          instance->madam_abort_bits |= MACHINE_MADAM_ABORT_CLIOT;
+          enter_exception(instance, MACHINE_PSR_MODE_ABT, UINT32_C(0x10),
+                          instruction_address + UINT32_C(8),
+                          MACHINE_PSR_IRQ_DISABLE,
+                          MACHINE_EXCEPTION_DATA_ABORT, address, tick,
+                          instruction_address, observer, observer_context);
+          return MACHINE_STATUS_OK;
+        }
         return status;
+      }
+      if (in_xbus_command_window(address) &&
+          instance->xbus_status_cursor < instance->xbus_status_length) {
+        instance->xbus_status_cursor += (size_t)1;
       }
       values[index] = value;
     }
@@ -2203,6 +2441,46 @@ static int saved_status_slot(const machine *instance, unsigned *out_index) {
          mode_index(instance->cpsr_control & MACHINE_PSR_MODE, out_index);
 }
 
+/* One exception entry for the software interrupt, the data abort and the
+   future FIQ. The status is read before the bank switch; the link register
+   and saved status are written after it, into the target bank. */
+static void enter_exception(machine *instance, uint32_t mode, uint32_t vector,
+                            uint32_t link, uint32_t extra_mask,
+                            machine_exception_kind kind, uint32_t address,
+                            uint64_t tick, uint32_t instruction_address,
+                            machine_observer_fn observer,
+                            void *observer_context) {
+  uint32_t saved = instance->cpsr_flags | instance->cpsr_control;
+  uint32_t from_mode = instance->cpsr_control & MACHINE_PSR_MODE;
+  unsigned slot = 0U;
+  switch_mode(instance, (instance->cpsr_control & ~MACHINE_PSR_MODE) | mode |
+                            extra_mask);
+  (void)saved_status_slot(instance, &slot);
+  instance->registers[14] = link;
+  instance->spsr[slot] = saved;
+  instance->spsr_written[slot] = 1;
+  instance->pc = vector;
+  emit_exception(instance, observer, observer_context, kind, tick,
+                 instruction_address, address, from_mode, mode, vector, link);
+}
+
+/* The matching return for SUBS pc, lr, #imm. The saved status is restored
+   through the bank switch, so the banked registers follow it, and PC takes the
+   target. */
+static void leave_exception(machine *instance, uint32_t saved, uint32_t target,
+                            uint64_t tick, uint32_t instruction_address,
+                            machine_observer_fn observer,
+                            void *observer_context) {
+  uint32_t from_mode = instance->cpsr_control & MACHINE_PSR_MODE;
+  instance->cpsr_flags = saved & MACHINE_CPSR_FLAGS;
+  switch_mode(instance, saved);
+  instance->pc = target;
+  emit_exception(instance, observer, observer_context,
+                 MACHINE_EXCEPTION_RETURN, tick, instruction_address,
+                 UINT32_C(0), from_mode, saved & MACHINE_PSR_MODE, UINT32_C(0),
+                 target);
+}
+
 /* MSR SPSR. A partial write needs an earlier full one. */
 static machine_status write_spsr(machine *instance, uint32_t field,
                                  uint32_t value) {
@@ -2239,6 +2517,7 @@ static machine_status execute_swap(machine *instance, uint32_t word,
   uint32_t stored;
   uint32_t loaded = UINT32_C(0);
   machine_status status;
+  size_t cursor0 = instance->xbus_status_cursor;
   if (register_n == 15U || destination == 15U || register_m == 15U) {
     return MACHINE_STATUS_UNSUPPORTED;
   }
@@ -2253,12 +2532,31 @@ static machine_status execute_swap(machine *instance, uint32_t word,
                                           : failed_bus_status(status),
               instance->mapping, instance->mapping, MACHINE_ACCESS_WORD);
   if (status != MACHINE_STATUS_OK) {
+    if (status == MACHINE_STATUS_DATA_ABORT) {
+      /* The read aborted: restore the cursor and enter the exception before
+         the store and the destination write. */
+      instance->xbus_status_cursor = cursor0;
+      instance->madam_abort_bits |= MACHINE_MADAM_ABORT_CLIOT;
+      enter_exception(instance, MACHINE_PSR_MODE_ABT, UINT32_C(0x10),
+                      instruction_address + UINT32_C(8),
+                      MACHINE_PSR_IRQ_DISABLE, MACHINE_EXCEPTION_DATA_ABORT,
+                      address, tick, instruction_address, observer,
+                      observer_context);
+      return MACHINE_STATUS_OK;
+    }
     return status;
+  }
+  /* A successful command-window read consumes one status byte; a failed write
+     restores the pre-swap cursor so the swap consumes nothing. */
+  if (in_xbus_command_window(address) &&
+      instance->xbus_status_cursor < instance->xbus_status_length) {
+    instance->xbus_status_cursor += (size_t)1;
   }
   *out_stage = MACHINE_STAGE_DATA_WRITE;
   status = write_word_at(instance, address, stored, observer, observer_context,
                          tick, instruction_address);
   if (status != MACHINE_STATUS_OK) {
+    instance->xbus_status_cursor = cursor0;
     return status;
   }
   instance->registers[destination] = loaded;
@@ -2287,18 +2585,13 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     return MACHINE_STATUS_OK;
   }
 
-  /* SWI. The status is read before the bank switch, and the link register and
-     saved status are written after it, into the supervisor bank. */
+  /* SWI. The shared entry reads the old status before the bank switch and
+     writes the link register and saved status after it. */
   if ((word & UINT32_C(0x0f000000)) == UINT32_C(0x0f000000)) {
-    uint32_t saved = instance->cpsr_flags | instance->cpsr_control;
-    unsigned slot = 0U;
-    switch_mode(instance, (instance->cpsr_control & ~MACHINE_PSR_MODE) |
-                              MACHINE_PSR_MODE_SVC | MACHINE_PSR_IRQ_DISABLE);
-    (void)saved_status_slot(instance, &slot);
-    instance->registers[14] = next_pc;
-    instance->spsr[slot] = saved;
-    instance->spsr_written[slot] = 1;
-    instance->pc = UINT32_C(0x00000008);
+    enter_exception(instance, MACHINE_PSR_MODE_SVC, UINT32_C(0x00000008),
+                    next_pc, MACHINE_PSR_IRQ_DISABLE, MACHINE_EXCEPTION_SWI,
+                    UINT32_C(0x00000008), tick, instruction_address, observer,
+                    observer_context);
     return MACHINE_STATUS_OK;
   }
 
@@ -2316,6 +2609,24 @@ static machine_status execute_instruction(machine *instance, uint32_t word,
     instance->cpsr_flags = saved & MACHINE_CPSR_FLAGS;
     switch_mode(instance, saved);
     instance->pc = next_pc;
+    return MACHINE_STATUS_OK;
+  }
+
+  /* SUBS pc, lr, #imm: the data-abort retry (#8) and the FIQ return (#4). Only
+     the immediate SUB form with Rn=14, Rd=15, S=1. The saved status must have
+     been written for the current mode; every other S-bit PC write, including
+     a shifted MOVS pc, lr, stays refused by the blanket rule below. */
+  if ((word & UINT32_C(0x0ffff000)) == UINT32_C(0x025ef000)) {
+    unsigned slot;
+    uint32_t saved;
+    uint32_t target;
+    if (!saved_status_slot(instance, &slot) || !instance->spsr_written[slot]) {
+      return MACHINE_STATUS_UNSUPPORTED;
+    }
+    saved = instance->spsr[slot];
+    target = instance->registers[14] - (word & UINT32_C(0xfff));
+    leave_exception(instance, saved, target, tick, instruction_address,
+                    observer, observer_context);
     return MACHINE_STATUS_OK;
   }
 
@@ -2502,7 +2813,9 @@ machine_status machine_reset(machine *instance) {
 }
 
 /* The emit helpers do not see the instance, so the mode is added here. No
-   instruction changes mode before it emits an event. */
+   instruction changes mode before it emits an event, except an exception: that
+   event is emitted after the switch, so its mode is the target (entry) or
+   restored (return) mode and from_mode/to_mode are authoritative. */
 typedef struct mode_tap {
   const machine *instance;
   machine_observer_fn observer;
@@ -2514,6 +2827,16 @@ static void tag_mode(void *context, const machine_event *event) {
   machine_event tagged = *event;
   tagged.mode = tap->instance->cpsr_control & MACHINE_PSR_MODE;
   tap->observer(tap->context, &tagged);
+}
+
+/* A FIQ is deliverable only when a source bit is pending, unmasked in mask
+   bank 0 (a set bit unmasks) and CPSR F is clear. The helper reads state only:
+   entry does not acknowledge, so the pending word is never written here. */
+static int fiq_deliverable(const machine *instance) {
+  uint32_t pending = instance->clio_irq_pending & MACHINE_CLIO_FIQ_SOURCES;
+  uint32_t unmasked = instance->clio_set_clear[0] & MACHINE_CLIO_FIQ_SOURCES;
+  return (pending & unmasked) != UINT32_C(0) &&
+         (instance->cpsr_control & MACHINE_PSR_FIQ_DISABLE) == UINT32_C(0);
 }
 
 machine_status machine_advance_observed(machine *instance, uint64_t budget,
@@ -2554,11 +2877,21 @@ machine_status machine_advance_observed(machine *instance, uint64_t budget,
   }
 
   while (used < budget) {
-    uint32_t instruction_address = instance->pc;
+    uint32_t instruction_address;
     uint32_t instruction = UINT32_C(0);
     uint64_t tick = instance->ticks;
     machine_status status;
     machine_stage stage = MACHINE_STAGE_FETCH;
+    /* The FIQ check runs once at the instruction boundary, before the next
+       fetch. Entry consumes no tick; the vector fetch is the next tick. */
+    if (fiq_deliverable(instance)) {
+      enter_exception(instance, MACHINE_PSR_MODE_FIQ, UINT32_C(0x1c),
+                      instance->pc + UINT32_C(4),
+                      MACHINE_PSR_FIQ_DISABLE | MACHINE_PSR_IRQ_DISABLE,
+                      MACHINE_EXCEPTION_FIQ, UINT32_C(0x1c), instance->ticks,
+                      instance->pc, observer, observer_context);
+    }
+    instruction_address = instance->pc;
     status = read_word_at(instance, instruction_address, &instruction);
     emit_fetch(instance, observer, observer_context, tick, instruction_address,
                status == MACHINE_STATUS_OK ? instruction : UINT32_C(0),
@@ -2602,6 +2935,15 @@ machine_status machine_set_logical_a(machine *instance, int pressed) {
     return MACHINE_STATUS_INVALID;
   }
   instance->pending_a = pressed;
+  return MACHINE_STATUS_OK;
+}
+
+machine_status machine_set_xbus_unit(machine *instance, uint8_t unit,
+                                     int present) {
+  if (instance == NULL || (present != 0 && present != 1)) {
+    return MACHINE_STATUS_INVALID;
+  }
+  instance->xbus_presence[unit] = (int8_t)present;
   return MACHINE_STATUS_OK;
 }
 
@@ -2713,6 +3055,8 @@ const char *machine_status_name(machine_status status) {
     return "budget";
   case MACHINE_STATUS_CLOCK_OVERFLOW:
     return "clock-overflow";
+  case MACHINE_STATUS_DATA_ABORT:
+    return "data-abort";
   default:
     return "unknown";
   }

@@ -4,11 +4,11 @@ cd "$(git rev-parse --show-toplevel)"
 
 mode=${1:-full}
 if [ "$#" -gt 2 ]; then
-  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--game-quick|--sector-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-game-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+  echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--game-quick|--second-quick|--sector-quick|--exception-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-game-fixture OUTPUT|--write-second-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
   exit 2
 fi
 case "$mode" in
-  --write-play-fixture|--write-game-fixture|--write-stock-fixture|--write-sector-fixture)
+  --write-play-fixture|--write-game-fixture|--write-second-fixture|--write-stock-fixture|--write-sector-fixture)
     if [ "$#" -ne 2 ]; then
       echo "fixture export requires one output path" >&2
       exit 2
@@ -55,11 +55,25 @@ compile_game() {
     -o "$task_dir/game_witness"
 }
 
+compile_second() {
+  # Intentional word splitting supplies the compiler flag list.
+  # shellcheck disable=SC2086
+  "$cc" $strict_flags -O2 src/machine.c tests/second_witness.c \
+    -o "$task_dir/second_witness"
+}
+
 compile_sector() {
   # Intentional word splitting supplies the compiler flag list.
   # shellcheck disable=SC2086
   "$cc" $strict_flags -O2 src/machine.c tests/sector_witness.c \
     -o "$task_dir/sector_witness"
+}
+
+compile_exception() {
+  # Intentional word splitting supplies the compiler flag list.
+  # shellcheck disable=SC2086
+  "$cc" $strict_flags -O2 src/machine.c tests/exception_witness.c \
+    -o "$task_dir/exception_witness"
 }
 
 compile_libretro_sources() {
@@ -265,8 +279,7 @@ game_fixture_pin() {
   [ "$game_actual" = "$game_expected" ] ||
     { echo "game fixture digest drifted from the pinned value" >&2; exit 1; }
   if [ "$compare_only" -eq 0 ]; then
-    for site in tools/check-libretro-preview.sh docs/device-witnesses.md \
-      docs/libretro-preview.md; do
+    for site in docs/device-witnesses.md; do
       grep -Fq "$game_expected" "$site" ||
         { echo "game fixture digest missing from $site" >&2; exit 1; }
     done
@@ -291,6 +304,56 @@ game_fixture_pin_control() {
   grep -Fq 'game fixture digest drifted from the pinned value' "$pin_log" ||
     { echo "game fixture pin control: a wrong digest did not name the drift" >&2; exit 1; }
   echo "game fixture pin control: pass"
+}
+
+# The exported second fixture is pinned in this record until plan 28-02 admits
+# it as preview content. The optional expected digest compares only, so the
+# negative control can plant a wrong value without touching the record.
+second_fixture_pin() {
+  second_expected=5f8d06a184d49aaa9a2023dc2cc6177a62a57f087b0fe40300bdb8f271a21681
+  second_compare_only=0
+  if [ "$#" -gt 0 ]; then
+    second_expected=$1
+    second_compare_only=1
+  fi
+  "$task_dir/second_witness" --write-fixture "$task_dir/second-pin.td3diag"
+  if command -v sha256sum > /dev/null 2>&1; then
+    second_actual=$(sha256sum "$task_dir/second-pin.td3diag" | awk '{print $1}')
+  elif command -v shasum > /dev/null 2>&1; then
+    second_actual=$(shasum -a 256 "$task_dir/second-pin.td3diag" | awk '{print $1}')
+  else
+    echo "second fixture pin: skipped (neither sha256sum nor shasum is available)"
+    return 0
+  fi
+  [ "$second_actual" = "$second_expected" ] ||
+    { echo "second fixture digest drifted from the pinned value" >&2; exit 1; }
+  if [ "$second_compare_only" -eq 0 ]; then
+    for site in tools/check-libretro-preview.sh docs/device-witnesses.md \
+      docs/libretro-preview.md; do
+      grep -Fq "$second_expected" "$site" ||
+        { echo "second fixture digest missing from $site" >&2; exit 1; }
+    done
+  fi
+  echo "second fixture pin: pass"
+}
+
+# A planted wrong digest must still be refused with the named drift sentence, so
+# a weakened comparison cannot leave the canonical gate green. Needs the witness
+# built first. A host with no SHA-256 tool skips both the pin and this control.
+second_fixture_pin_control() {
+  pin_log=$task_dir/second-pin-control.log
+  if (second_fixture_pin 0000000000000000000000000000000000000000000000000000000000000000) \
+    > "$pin_log" 2>&1; then
+    if grep -Fq 'second fixture pin: skipped' "$pin_log"; then
+      echo "second fixture pin control: skipped (neither sha256sum nor shasum is available)"
+      return 0
+    fi
+    echo "second fixture pin control: a wrong digest was accepted" >&2
+    exit 1
+  fi
+  grep -Fq 'second fixture digest drifted from the pinned value' "$pin_log" ||
+    { echo "second fixture pin control: a wrong digest did not name the drift" >&2; exit 1; }
+  echo "second fixture pin control: pass"
 }
 
 # commit_planted REPOSITORY [MESSAGE]
@@ -361,6 +424,7 @@ trace_media_control() {
 trace_smoke() {
   compile_witness
   compile_trace
+  compile_exception
 
   # One hand-written transcript per name in tests/transcripts, each compared
   # with two runs of the guest that boot_witness writes for that name.
@@ -423,9 +487,8 @@ trace_smoke() {
   #   authored model, so the line records that the window was touched.
   # xbus-poll-write: a refused byte store to the poll word counts, and its line
   #   carries the width the machine reports, ahead of the data fault.
-  # xbus-poll-write-inert: a word store to the poll word is accepted with no
-  #   effect and counted inert, so the line carries no width and the count
-  #   reaches one.
+  # xbus-poll-write-inert: a word store to the poll word stores its low-nibble
+  #   enables, so the line carries no width and no count line is printed.
   # xbus-control-read: a word read of the control register below the select
   #   window prints one control line with its value, and no access line.
   # xbus-control-byte: a refused byte read of the control register still prints
@@ -433,10 +496,29 @@ trace_smoke() {
   # xbus-command-word: the word-width identify sequence. A select store, a
   #   control read, seven command word stores and a poll read print the access,
   #   control, command and status lines in that order; the command line carries
-  #   no value or width and the status line carries the modeled sector result.
+  #   no value or width and the status line carries the modeled poll byte, not
+  #   the sector result.
   # xbus-below, -above: the word before the select window and the first word
   #   after the command window print no access line.
   # xbus-irq, xbus-irq-none: see trace_media_control, which runs them.
+  # xbus-identify: the word-width 0x83 identify. The select, command and status
+  #   lines print in order, then the identify line on the seventh command byte,
+  #   the status-valid line on the poll read and the status-read line on the
+  #   first command read. The identify raises bit 2; nothing delivers it.
+  # data-abort: a poll read of selected absent unit one enters the data abort at
+  #   0x10; the handler selects a present unit and returns with SUBS pc, lr, #8,
+  #   so the retried poll succeeds. The select write is the first expansion
+  #   access, so the refused read is visible through data-abort-entry rather
+  #   than expansion-access; no terminal data-fault line appears.
+  # data-abort-status: a command write precedes the aborting poll, so the first
+  #   poll read after a command prints expansion-status with bus=abort and no
+  #   value. The handler selects a present unit and returns, and the retried
+  #   poll succeeds.
+  # xbus-identify-refused: six accepted command bytes then a refused unaligned
+  #   word store in the command window. The machine appends nothing for the
+  #   refused store, so no identify line prints.
+  # data-abort-jump: a branch to the abort vector with no abort. No delivery
+  #   line prints, so a vector fetch is not reported as an exception.
   # kernel-create-skip, -create-loop: the creation address counts only after a
   #   C entry, and only once.
   # kernel-operator-early: the operator entry counts only after a C entry. This
@@ -467,6 +549,22 @@ trace_smoke() {
     xbus-poll-write-inert \
     xbus-control-read xbus-control-byte xbus-command-word xbus-below xbus-above; do
     "$task_dir/boot_witness" "--write-$name" "$task_dir/$name.bin"
+    "$task_dir/trace-firmware" "$task_dir/$name.bin" > "$task_dir/$name.out"
+    "$task_dir/trace-firmware" "$task_dir/$name.bin" \
+      > "$task_dir/$name-repeat.out"
+    check_transcript "tests/transcripts/$name.txt" "$task_dir/$name.out"
+    check_transcript "tests/transcripts/$name.txt" "$task_dir/$name-repeat.out"
+    if grep -qF "$task_dir" "$task_dir/$name.out" "$task_dir/$name-repeat.out"
+    then
+      echo "trace disclosed a host path" >&2
+      exit 1
+    fi
+  done
+  # The exception witness exports: each fixture runs twice and both runs must
+  # match the pinned transcript, as above.
+  for name in xbus-identify xbus-identify-refused data-abort data-abort-status \
+    data-abort-jump fiq fiq-jump; do
+    "$task_dir/exception_witness" "--write-$name" "$task_dir/$name.bin"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" > "$task_dir/$name.out"
     "$task_dir/trace-firmware" "$task_dir/$name.bin" \
       > "$task_dir/$name-repeat.out"
@@ -724,8 +822,8 @@ try_preview_control() {
   mkdir -p "$try_repo/tools" "$try_repo/src" "$try_repo/fixtures" \
     "$try_repo/tests" "$try_repo/third_party/libretro"
   for file in tools/check.sh src/machine.c src/machine.h \
-    src/libretro_preview.c fixtures/play_image.h fixtures/game_image.h \
-    fixtures/stock_image.h tests/play_witness.c tests/game_witness.c \
+    src/libretro_preview.c fixtures/play_image.h fixtures/second_image.h \
+    fixtures/stock_image.h tests/play_witness.c tests/second_witness.c \
     third_party/libretro/libretro.h; do
     cp "$file" "$try_repo/$file"
   done
@@ -829,7 +927,7 @@ try_preview_control() {
     /*/.local/try/"${content##*/}") ;;
     *) try_fail 'content argument' ;;
   esac
-  "$task_dir/game_witness" --write-fixture "$task_dir/try-expected.bin"
+  "$task_dir/second_witness" --write-fixture "$task_dir/try-expected.bin"
   cmp "$task_dir/try-expected.bin" "$content" || try_fail 'exported diagnostic'
   # Intentional word splitting supplies the compiler flag list.
   # shellcheck disable=SC2086
@@ -849,7 +947,7 @@ try_preview_control() {
     chmod +x "$task_dir/$1"
   }
   try_compiler try-no-core -shared
-  try_compiler try-no-fixture tests/game_witness.c
+  try_compiler try-no-fixture tests/second_witness.c
   # Run by a relative path with a decoy in CDPATH, then through relative and
   # absolute symlinks.
   mkdir -p "$task_dir/try-decoy/tools" "$task_dir/try links"
@@ -1187,7 +1285,7 @@ deck_helper_control() {
   cp packaging/threedeuce_libretro.info "$deck_pkg/$info_name"
   # A placeholder core: this control never loads it in a frontend.
   printf 'placeholder core; no frontend loads it here\n' > "$deck_pkg/$core_name"
-  "$task_dir/game_witness" --write-fixture "$deck_pkg/$fixture_name"
+  "$task_dir/second_witness" --write-fixture "$deck_pkg/$fixture_name"
   cp docs/libretro-preview.md "$deck_pkg/INSTALL.md"
   cp tools/deck-preview.sh "$deck_pkg/threedeuce-deck.sh"
   cp packaging/es_systems.threedeuce.xml "$deck_pkg/es_systems.threedeuce.xml"
@@ -1432,12 +1530,16 @@ case "$mode" in
     compile_trace
     compile_play
     compile_game
+    compile_second
     compile_sector
+    compile_exception
     "$cc" $strict_flags -fsyntax-only src/libretro_preview.c
     "$task_dir/boot_witness"
     "$task_dir/play_witness"
     "$task_dir/game_witness"
+    "$task_dir/second_witness"
     "$task_dir/sector_witness"
+    "$task_dir/exception_witness"
     trace_smoke
     if [ "$(uname -s)" = Darwin ]; then
       try_preview_control
@@ -1470,18 +1572,28 @@ case "$mode" in
     game_fixture_pin
     game_fixture_pin_control
     ;;
+  --second-quick)
+    compile_second
+    "$task_dir/second_witness" --quick
+    second_fixture_pin
+    second_fixture_pin_control
+    ;;
   --sector-quick)
     compile_sector
     "$task_dir/sector_witness"
     ;;
+  --exception-quick)
+    compile_exception
+    "$task_dir/exception_witness"
+    ;;
   --try-check)
     compile_play
-    compile_game
+    compile_second
     try_preview_control
     ;;
   --deck-check)
     compile_play
-    compile_game
+    compile_second
     deck_helper_control
     ;;
   --write-play-fixture)
@@ -1499,6 +1611,14 @@ case "$mode" in
     fi
     compile_game
     "$task_dir/game_witness" --write-fixture "$2"
+    ;;
+  --write-second-fixture)
+    if [ "$#" -ne 2 ]; then
+      echo "usage: tools/check.sh --write-second-fixture OUTPUT" >&2
+      exit 2
+    fi
+    compile_second
+    "$task_dir/second_witness" --write-fixture "$2"
     ;;
   --write-stock-fixture)
     if [ "$#" -ne 2 ]; then
@@ -1529,7 +1649,9 @@ case "$mode" in
     compile_trace
     compile_play
     compile_game
+    compile_second
     compile_sector
+    compile_exception
     compile_libretro_sources
     "$cc" $strict_flags -fsyntax-only tools/measure-rtf.c
     "$task_dir/boot_witness"
@@ -1537,7 +1659,11 @@ case "$mode" in
     "$task_dir/game_witness"
     game_fixture_pin
     game_fixture_pin_control
+    "$task_dir/second_witness"
+    second_fixture_pin
+    second_fixture_pin_control
     "$task_dir/sector_witness"
+    "$task_dir/exception_witness"
 
     # The sanitizer build repeats the same finite, guest-budgeted source-only
     # cases with fail-fast AddressSanitizer and UndefinedBehaviorSanitizer.
@@ -1569,11 +1695,27 @@ case "$mode" in
       "$task_dir/game_witness-sanitized"
     # shellcheck disable=SC2086
     "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
+      -fsanitize=address,undefined src/machine.c tests/second_witness.c \
+      -o "$task_dir/second_witness-sanitized"
+    ASAN_OPTIONS=halt_on_error=1 \
+      UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+      "$task_dir/second_witness-sanitized"
+    # shellcheck disable=SC2086
+    "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
       -fsanitize=address,undefined src/machine.c tests/sector_witness.c \
       -o "$task_dir/sector_witness-sanitized"
     ASAN_OPTIONS=halt_on_error=1 \
       UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
       "$task_dir/sector_witness-sanitized"
+    # The exception witness repeats the entry, return, presence and abort
+    # controls under both sanitizers.
+    # shellcheck disable=SC2086
+    "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
+      -fsanitize=address,undefined src/machine.c tests/exception_witness.c \
+      -o "$task_dir/exception_witness-sanitized"
+    ASAN_OPTIONS=halt_on_error=1 \
+      UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+      "$task_dir/exception_witness-sanitized"
     # The preview core and its ABI test, for the held frame, silence and
     # admission paths that only the adapter has.
     # shellcheck disable=SC2086
@@ -1584,7 +1726,7 @@ case "$mode" in
     "$cc" $strict_flags -O1 -g -fno-omit-frame-pointer \
       -fsanitize=address,undefined tests/libretro_preview_abi.c -ldl \
       -o "$task_dir/preview-abi-sanitized"
-    "$task_dir/game_witness" --write-fixture "$task_dir/preview.td3diag"
+    "$task_dir/second_witness" --write-fixture "$task_dir/preview.td3diag"
     ASAN_OPTIONS=halt_on_error=1 \
       UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
       "$task_dir/preview-abi-sanitized" "$task_dir/preview-sanitized.so" \
@@ -1593,7 +1735,9 @@ case "$mode" in
     # Static analysis runs on the core and all host-side consumers. Analyzer
     # reports are confined to the task-owned temporary directory.
     for source in src/machine.c tests/boot_witness.c tests/play_witness.c \
-      tests/game_witness.c tests/sector_witness.c tools/trace-firmware.c \
+      tests/game_witness.c tests/second_witness.c tests/sector_witness.c \
+      tests/exception_witness.c \
+      tools/trace-firmware.c \
       src/libretro_preview.c tests/libretro_preview_abi.c tools/measure-rtf.c; do
       analyze_source "$source"
     done
@@ -1623,7 +1767,7 @@ case "$mode" in
     echo "gate-time-seconds=$((end_time - start_time))"
     ;;
   *)
-    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--game-quick|--sector-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-game-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
+    echo "usage: tools/check.sh [--platform|--rtf|--boot-quick|--boot-trace-check|--play-quick|--game-quick|--second-quick|--sector-quick|--exception-quick|--try-check|--deck-check|--write-play-fixture OUTPUT|--write-game-fixture OUTPUT|--write-second-fixture OUTPUT|--write-stock-fixture OUTPUT|--write-sector-fixture OUTPUT]" >&2
     exit 2
     ;;
 esac

@@ -40,7 +40,8 @@ typedef enum machine_status {
   MACHINE_STATUS_DATA_UNALIGNED,
   MACHINE_STATUS_READ_ONLY,
   MACHINE_STATUS_BUDGET,
-  MACHINE_STATUS_CLOCK_OVERFLOW
+  MACHINE_STATUS_CLOCK_OVERFLOW,
+  MACHINE_STATUS_DATA_ABORT
 } machine_status;
 
 typedef enum machine_stage {
@@ -61,14 +62,27 @@ typedef enum machine_event_kind {
   MACHINE_EVENT_FETCH = 0,
   MACHINE_EVENT_MAPPING,
   MACHINE_EVENT_READ,
-  MACHINE_EVENT_WRITE
+  MACHINE_EVENT_WRITE,
+  MACHINE_EVENT_EXCEPTION
 } machine_event_kind;
+
+/* The exception an event reports. NONE on every non-exception event. RETURN
+   marks the SUBS pc, lr, #imm return; MOVS pc, lr and LDM ... ^ keep their
+   fetch-keyed lines and emit no return event. */
+typedef enum machine_exception_kind {
+  MACHINE_EXCEPTION_NONE = 0,
+  MACHINE_EXCEPTION_SWI,
+  MACHINE_EXCEPTION_DATA_ABORT,
+  MACHINE_EXCEPTION_FIQ,
+  MACHINE_EXCEPTION_RETURN
+} machine_exception_kind;
 
 typedef enum machine_bus_status {
   MACHINE_BUS_OK = 0,
   MACHINE_BUS_UNMAPPED,
   MACHINE_BUS_UNALIGNED,
-  MACHINE_BUS_READ_ONLY
+  MACHINE_BUS_READ_ONLY,
+  MACHINE_BUS_ABORT
 } machine_bus_status;
 
 /* The width of a refused data access. */
@@ -95,6 +109,16 @@ typedef struct machine_event {
   machine_access access;
   /* The processor mode, CPSR bits 4:0, when the event was emitted. */
   uint32_t mode;
+  /* Set only on an exception event. NONE on every other event. */
+  machine_exception_kind exception;
+  /* The mode the exception was taken from and the mode it entered (entry) or
+     restored (return). Zero on every other event. */
+  uint32_t from_mode;
+  uint32_t to_mode;
+  /* The exception vector; zero for a return. */
+  uint32_t vector;
+  /* The link address saved on entry, or the return target on return. */
+  uint32_t saved_address;
 } machine_event;
 
 typedef void (*machine_observer_fn)(void *context,
@@ -177,8 +201,12 @@ machine_status machine_reset(machine *instance);
 
 /* One tick is one attempted instruction, including failed fetch/decode/data
    attempts. Observer callbacks are synchronous, bounded by guest work, and
-   must not re-enter this instance. Budget exhaustion is resumable; guest
-   faults are sticky until reset or a successful firmware load. */
+   must not re-enter this instance. Budget exhaustion is resumable. Every guest
+   fault is sticky until reset or a successful firmware load, except the poll
+   read of a selected absent expansion unit: that raises a data abort and the
+   run continues in the abort handler. Exception entry consumes no extra tick;
+   the vector fetch is the next tick. A fetch from that poll window is still a
+   terminal fetch stop, not an exception. */
 machine_status machine_advance(machine *instance, uint64_t budget,
                                machine_observer_fn observer,
                                void *observer_context,
@@ -196,6 +224,12 @@ machine_status machine_advance_observed(machine *instance, uint64_t budget,
 /* Replaces pending logical A state; the Player Bus packet changes only at a
    subsequent field latch. */
 machine_status machine_set_logical_a(machine *instance, int pressed);
+
+/* Overrides the fitted expansion-unit map for one unit. `present` must be 0 or
+   1. The map is a labelled assumption: unit 0, 0x0F and 0x8F are fitted and
+   every other unit is absent; 0xFF (no selection) reads as present and idle. */
+machine_status machine_set_xbus_unit(machine *instance, uint8_t unit,
+                                     int present);
 
 /* Provider context and callback code remain caller-owned and must stay valid
    while attached. The provider is synchronous, non-reentrant, and may not

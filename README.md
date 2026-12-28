@@ -13,15 +13,14 @@ installed in an Applications folder:
 tools/try-preview.sh
 ```
 
-The game opens with a blue marker and 0 and 0: the number at the top left is
-your score and the number at the top right is your streak. Press RetroPad A
-(keyboard X by default) when the marker turns amber. A green marker is a hit:
-the score and streak increase and a rising cue plays. A red marker is a miss:
-the streak returns to 0 and a falling cue plays. To restart, hold A for about
-half a second while the marker is blue after at least one hit or miss; the score
-and streak return to 0 with no confirmation. To use a RetroArch installed elsewhere, set `THREEDEUCE_RETROARCH`
-to its program. Extra arguments go to RetroArch. Relative paths, in the variable
-or the arguments, start from the directory you run the command in.
+The screen opens with a blue charge marker, an amber target window, score 0 at
+the top left and lives 3 at the top right. Hold RetroPad A (keyboard X by
+default) to fill the meter; release inside the amber window to score with a
+rising cue; release outside to lose a life with a falling cue; three misses end
+the run; hold A after the run ends to restart. To use a RetroArch installed
+elsewhere, set `THREEDEUCE_RETROARCH` to its program. Extra arguments go to
+RetroArch. Relative paths, in the variable or the arguments, start from the
+directory you run the command in.
 
 The build output stays in the ignored `.local/try` directory, and compiler
 messages go to `.local/try/build.log`. Without `--stock` this runs the authored

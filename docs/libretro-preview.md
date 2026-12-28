@@ -1,6 +1,7 @@
 # Threedeuce libretro preview
 
-This is a local Linux x86-64 preview package for the authored diagnostic guest.
+This is a local Linux x86-64 preview package for the authored hold-and-release
+guest.
 It is not a general Opera emulator or a retail-game compatibility claim. It
 contains a distinct `threedeuce_libretro.so` core, matching core info, the
 authored `td3diag` fixture, the `threedeuce-deck.sh` launch script, the
@@ -35,13 +36,13 @@ For a manual local install, place `threedeuce_libretro.so` in RetroArch's Core
 Directory and `threedeuce_libretro.info` in its Core Info Directory. Set those
 in **Settings → Directory**; keep the matching filenames. Then use **Load
 Core** to select Threedeuce and **Load Content** to select
-`threedeuce-diagnostic.td3diag`. The game opens with a blue marker, score 0 at
-the top left and streak 0 at the top right. Press RetroPad A when the marker
-turns amber: a green marker is a hit, with a rising cue and a higher score and
-streak; a red marker is a miss, with a falling cue and a streak reset. Hold A
-for about half a second while the marker is blue, after at least one hit or miss,
-to restart. The package contains the authored reaction game, not OEM firmware,
-retail games, saves, or external assets.
+`threedeuce-diagnostic.td3diag`. The screen opens with a blue charge marker,
+an amber target window, score 0 at the top left and lives 3 at the top right.
+Hold RetroPad A to fill the meter; release inside the amber window to score
+with a rising cue; release outside to lose a life with a falling cue; three
+misses end the run; hold A after the run ends to restart. The package contains
+the authored hold-and-release timing game, not OEM firmware, retail games,
+saves, or external assets.
 
 The core can take exactly a 1 MiB image only when the owner sets a separate
 local stock option that this package neither contains nor enables; the package
@@ -79,11 +80,12 @@ For ES-DE, merge the entry's `<system>` block into
 `~/ES-DE/custom_systems/es_systems.xml` after making a backup, and never
 overwrite an EmuDeck-managed file.
 
-On the Deck setup the owner reported, a press of physical Xbox B (RetroPad A
-logical; keyboard X in a desktop preview) when the marker turns amber is a green hit with a rising cue;
-holding A while the marker is blue, after at least one hit or miss, restarts,
-and the hold's starting press shows the early miss first. View + Menu returns to
-ES-DE.
+RetroPad A is the logical hold input: hold it to fill the meter and release
+inside the amber window to score, or release outside to lose a life. Three
+misses end the run; hold A after the run ends to restart. The earlier Deck
+session used physical Xbox B for RetroPad A; the phase-28 pass did not re-verify
+the physical mapping or the View + Menu return. Use the command-line launch and
+the report template if the entry does not return to ES-DE.
 
 The package is authored-only: it carries no firmware, and the helper unsets
 `THREEDEUCE_PREVIEW_STOCK` on every run. The helper checks only the `.td3diag`
@@ -97,7 +99,7 @@ not exercised by this install.
 | Component | Provenance | License and rights |
 | --- | --- | --- |
 | `libretro.h` used to build the core | RetroArch commit `69a4f0ea1e8aaf442ae4858f2e7f2b31a1776576`; SHA-256 `bd3398d29c3763d18617087020ff56b5450a48a63123403a4b674f8e79947acb` | The upstream header's MIT-style notice below applies to this header only. |
-| `threedeuce-diagnostic.td3diag` | Generated from this repository's original `fixtures/game_image.h` (source-checkout context; neither the fixture header nor the generator script is in this package) by the source checkout's `tools/check.sh --write-game-fixture`; SHA-256 `2ec3ec563690fbacf934e10efb44a501571011262077d35111fefd68c4a679d2` | Authored Threedeuce reaction game; contains no OEM firmware, retail software, or third-party guest assets. |
+| `threedeuce-diagnostic.td3diag` | Generated from this repository's original `fixtures/second_image.h` (source-checkout context; neither the fixture header nor the generator script is in this package) by the source checkout's `tools/check.sh --write-second-fixture`; SHA-256 `5f8d06a184d49aaa9a2023dc2cc6177a62a57f087b0fe40300bdb8f271a21681` | Authored Threedeuce hold-and-release timing game; contains no OEM firmware, retail software, or third-party guest assets. |
 | Core adapter, core info, and install notes | This repository | Threedeuce project source. The package is a local preview artifact, not a public release. |
 
 The diagnostic is an original test program created for Threedeuce. Its known
