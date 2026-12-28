@@ -1665,6 +1665,19 @@ case "$mode" in
     "$task_dir/sector_witness"
     "$task_dir/exception_witness"
 
+    # Analysis and the trace transcripts run before the slower sanitizer pass,
+    # so their failures show early.
+    # Static analysis runs on the core and all host-side consumers. Analyzer
+    # reports are confined to the task-owned temporary directory.
+    for source in src/machine.c tests/boot_witness.c tests/play_witness.c \
+      tests/game_witness.c tests/second_witness.c tests/sector_witness.c \
+      tests/exception_witness.c \
+      tools/trace-firmware.c \
+      src/libretro_preview.c tests/libretro_preview_abi.c tools/measure-rtf.c; do
+      analyze_source "$source"
+    done
+    trace_smoke
+
     # The sanitizer build repeats the same finite, guest-budgeted source-only
     # cases with fail-fast AddressSanitizer and UndefinedBehaviorSanitizer.
     # Intentional word splitting supplies the compiler flag list.
@@ -1732,16 +1745,6 @@ case "$mode" in
       "$task_dir/preview-abi-sanitized" "$task_dir/preview-sanitized.so" \
       "$task_dir/preview.td3diag"
 
-    # Static analysis runs on the core and all host-side consumers. Analyzer
-    # reports are confined to the task-owned temporary directory.
-    for source in src/machine.c tests/boot_witness.c tests/play_witness.c \
-      tests/game_witness.c tests/second_witness.c tests/sector_witness.c \
-      tests/exception_witness.c \
-      tools/trace-firmware.c \
-      src/libretro_preview.c tests/libretro_preview_abi.c tools/measure-rtf.c; do
-      analyze_source "$source"
-    done
-    trace_smoke
     trace_stock_control
     try_preview_control
     deck_helper_control
